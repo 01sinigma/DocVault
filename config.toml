@@ -1,0 +1,208 @@
+[paths]
+inbox_dir = "data/inbox"
+extra_inbox_dirs = [
+    "INBOX_DROP_HERE",
+]
+originals_dir = "data/originals"
+archive_dir = "data/archive"
+parsed_dir = "data/parsed"
+db_path = "data/db/harness.db"
+quarantine_dir = "data/quarantine"
+backups_dir = "data/backups"
+logs_dir = "data/logs"
+obsidian_export_dir = "data/obsidian_vault"
+wheelhouse_dir = "wheelhouse"
+ocria_cache_dir = "models/ocria-nano"
+embedder_cache_dir = "models/embedder"
+reranker_cache_dir = "models/reranker"
+llm_dir = "models/llm"
+mcp_configs_dir = "generated_mcp_configs"
+
+[ocr]
+backend = "ocria-nano"
+max_pages = 100
+extract_tables = true
+extract_entities = true
+enable_vlm_page_screenshots = true
+min_chars_per_page = 30
+
+[embeddings]
+model_name = "intfloat/multilingual-e5-small"
+dimensions = 384
+
+[llm]
+active_profile = "external_agent"
+local_gguf_read_only = true
+
+[llm.profiles.external_agent]
+kind = "none"
+description = "Без локальной LLM: парсинг OCRia-nano + Regex + FTS5 + векторы. Анализ выполняет внешний агент по MCP."
+
+[llm.profiles.local_gguf]
+kind = "openai_compatible"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen2.5-3b-instruct-q4_k_m"
+hf_repo = "Qwen/Qwen2.5-3B-Instruct-GGUF"
+hf_filename = "qwen2.5-3b-instruct-q4_k_m.gguf"
+api_key = "local-no-key"
+llama_server_port = 8080
+llama_server_threads = 4
+llama_server_ctx = 8192
+quality_warning = "Упрощённая локальная модель (Qwen2.5-3B) — возможны неточности, рекомендуется перепроверка внешним агентом."
+
+[llm.profiles.ollama]
+kind = "openai_compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:7b"
+api_key = "ollama"
+quality_warning = ""
+
+[llm.profiles.openai_api]
+kind = "openai_compatible"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+api_key = ""
+quality_warning = ""
+
+[topics]
+default_topic = "Без_темы"
+categories = [
+    "Договоры",
+    "Финансы",
+    "Госорганы_и_Справки",
+    "Техдокументация",
+    "Кадры",
+    "Переписка",
+    "Справочники",
+    "Без_темы",
+]
+
+[sorting]
+auto_sort_by_keywords = true
+create_topic_subfolders_in_drop = true
+keep_original_copy = true
+canonical_rename = true
+auto_export_obsidian = true
+semantic_link_threshold = 0.78
+semantic_link_top_k = 3
+
+[sorting.rules]
+"Договоры" = [
+    "договор",
+    "контракт",
+    "соглашен",
+    "аренд",
+    "vertrag",
+    "mietvertrag",
+    "arbeitsvertrag",
+    "vereinbarung",
+    "nebenkosten",
+    "contract",
+    "agreement",
+]
+"Финансы" = [
+    "сч[её]т",
+    "плат[её]ж",
+    "выписк",
+    "квитанц",
+    "упд",
+    "акт выполненных",
+    "iban",
+    "rechnung",
+    "kontoauszug",
+    "saldo",
+    "leistungsnachweis",
+    "invoice",
+    "receipt",
+]
+"Госорганы_и_Справки" = [
+    "справк",
+    "паспорт",
+    "свидетельств",
+    "налог",
+    "фнс",
+    "jobcenter",
+    "finanzamt",
+    "steuer-?id",
+    "w-idnr",
+    "bescheid",
+    "antrag",
+    "meldebestätigung",
+    "aufenthaltstitel",
+    "krankenkasse",
+    "aktenzeichen",
+    "bg-?nr",
+]
+"Кадры" = [
+    "резюме",
+    "диплом",
+    "сертификат",
+    "трудов",
+    "приказ о при",
+    "lebenslauf",
+    "\\bcv\\b",
+    "zeugnis",
+    "zertifikat",
+]
+"Техдокументация" = [
+    "инструкц",
+    "спецификац",
+    "руководств",
+    "черт[её]ж",
+    "архитектур",
+    "manual",
+    "specification",
+    "datasheet",
+]
+"Переписка" = [
+    "уведомлен",
+    "претенз",
+    "запрос",
+    "ответ на",
+    "письмо",
+    "mahnung",
+    "zahlungserinnerung",
+    "anhörung",
+]
+
+[security]
+enforce_local_only_in_mcp = true
+allow_offline_mcp_override = true
+export_local_only_to_obsidian = false
+restrict_ingest_sensitive_paths = true
+encrypt_vault = false
+master_key_env = "HARNESS_MASTER_KEY"
+
+[server]
+web_host = "127.0.0.1"
+web_port = 8765
+watch_interval_sec = 2
+backup_keep_count = 3
+
+[reranker]
+enabled = true
+backend = "fastembed"
+model_name = "BAAI/bge-reranker-v2-m3-int8"
+llama_rerank_url = "http://127.0.0.1:8080/v1/rerank"
+candidate_pool = 25
+
+[ner]
+enabled = false
+model_name = "fastino/gliner2.5-multi-v1"
+threshold = 0.4
+labels = [
+    "organization",
+    "person",
+    "deadline",
+    "doctor",
+    "clinic",
+    "project",
+    "address",
+]
+
+[performance]
+model_idle_ttl_sec = 180
+ingest_sequential = true
+chunk_max_chars = 1400
+chunk_overlap_chars = 200

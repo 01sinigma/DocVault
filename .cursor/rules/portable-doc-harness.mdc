@@ -1,0 +1,12 @@
+---
+description: Portable Document & Shared Memory Harness unified agent protocol
+alwaysApply: true
+---
+
+Обязательно следуйте `AGENTS.md` и `AGENT_RULES.md`:
+1. Проектный MCP `portable-doc-harness` настроен в `.cursor/mcp.json` и `.mcp.json`.
+2. При старте вызывайте `get_harness_status()`, `scan_inboxes_now()` и `list_needs_review()`.
+3. Анализируйте документы и сохраняйте результат за один шаг через `update_document_analysis(..., topic="Тема/Подтема", doc_date=..., canonical_name=..., tags=[...], related_doc_ids=[...])` (новые темы/подпапки создаются автоматически).
+4. Важные факты, решения и дедлайны из диалога сохраняйте **немедленно в том же ходе** через `memory_save(...)`, что сразу обновляет `data/obsidian_vault/`.
+5. Для полноты поиска используйте 5 узких инструментов (`find_exact`, `find_by_date`, `search_documents`, `get_graph_context`, `get_page_image` + `list_tags`) и КАЖДЫЙ факт подтверждайте ссылкой из `evidence` (`archive_uri`/`original_uri`, `web_ui_url` `/?doc=...&page=N`, `doc_id`, страница, цитата; если не найдено — так и пишите).
+6. Приватность (онлайн vs оффлайн): в облачном режиме данные `standard` уходят провайдеру LLM; файлы `local_only` / `INBOX_DROP_HERE/_PRIVATE/` скрыты и запрещены к чтению с диска (для 100% локальных оффлайн-харнесов есть `offline_local_mcp.json`). Перед `define_tag` вызывайте `preview_tag_rule`; `list_needs_review()` разбирайте по 10–20 файлов.

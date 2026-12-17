@@ -1,0 +1,38 @@
+# Python & OS virtual environments
+.venv*/
+.python-*/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# OS & backups
+.DS_Store
+Thumbs.db
+*.bak
+
+# Heavy models, wheels, and vendor binaries (downloaded or prepared locally)
+models/
+!models/.gitkeep
+!models/**/.gitkeep
+wheelhouse/
+!wheelhouse/.gitkeep
+vendor/
+
+# Personal user documents, DB, parsed files, logs, and generated local configs
+data/
+!data/.gitkeep
+!data/**/.gitkeep
+INBOX_DROP_HERE/
+generated_mcp_configs/
+.mcp.json
+.cursor/mcp.json
+.vscode/mcp.json
+*.tokenade-original
+.tokenade/
+.mcp.json.*
+.cursor/mcp.json.*
+.vscode/mcp.json.*

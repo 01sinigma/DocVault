@@ -1,0 +1,15 @@
+---
+description: Протокол работы внешнего AI-агента с документами, INBOX_DROP_HERE, Markdown, таблицами, динамическими и международными тегами, VLM-страницами, версионностью, графом Obsidian, приватностью и общей памятью через MCP portable-doc-harness.
+---
+
+# Протокол работы с Portable Document Harness (MCP)
+
+При работе с инструментами MCP-сервера `portable-doc-harness` соблюдайте полный протокол из [AGENT_RULES.md](../../AGENT_RULES.md):
+
+1. **Старт сессии и Zero User Burden:** начинайте с `get_harness_status()`, `list_needs_review()` и `list_needs_vlm_pages()`. Если `pending_inbox_files > 0`, сразу вызовите `scan_inboxes_now()`. Не просите пользователя вручную запускать команды.
+2. **Трёхпроходная проверка и Cross-Corroboration:** (1) `memory_search` + `find_exact` (включая `IBAN`, `BG-Nr/Aktenzeichen`, `Steuer-ID`, ИНН, телефоны, русские триграммы); (2) `search_hybrid` + `get_document_tables` (`markdown`/`csv_text`); (3) `get_document_passport`, `get_related_documents`, `read_document_pages` / `get_document_markdown`. Ключевые цифры перепроверяйте по ≥2 источникам.
+3. **Proactive Drafting Protocol:** для писем/заявлений/ответов ведомствам автономно поднимайте из памяти и архива реквизиты (`ФИО`, адрес, `ИНН`/`Steuer-ID`, `IBAN`, `BG-Nr`, историю переписки), предлагайте готовый текст с пометкой `(Recommended)` и уточняйте свежие изменения 1–2 вопросами.
+4. **Динамические теги и проверка старых:** создавайте новые правила через `preview_tag_rule(...)` → `define_tag(...)` (`rescan_existing=True`), проверяйте старые `auto`/`needs_review` через `list_tags(...)` и `upsert_and_review_tags(...)`.
+5. **VLM-страницы, раскладка и Obsidian:** расшифровку сложных сканов сохраняйте через `update_page_markdown(...)`; анализ закрепляйте через `update_document_analysis(...)` (`high:external_agent`, перенос в `data/archive/<topic>/`); замены версий — `mark_document_superseded(...)`; экспорт чистого графа связей — `export_obsidian_vault()`.
+6. **Пачки, живая память во время диалога и приватность (Онлайн vs Оффлайн):** крупные пачки (`list_needs_review()`) разбирайте по **10–20 файлов** (через субагентов Elephant & Goldfish). Важные факты и дедлайны сохраняйте **немедленно в том же ходе** через `memory_save(...)` (сразу обновляется `data/obsidian_vault/Memory/`). Записи `draft:local_llm` перепроверяйте; при облачном агенте данные `standard` уходят провайдеру LLM, а `local_only` (`INBOX_DROP_HERE/_PRIVATE/`) запрещено читать/обходить с диска (для 100% локальных оффлайн-моделей предусмотрен `offline_local_mcp.json`).
+7. **Доказательства (Evidence-First), 5 инструментов и канонизация:** оригиналы лежат в `data/originals/`, архивные копии именуются `YYYY-MM-DD_<Тема>_<Суть>.ext`; перед `define_tag(..., rescan_existing=True)` проверяйте правило в `preview_tag_rule`. При поиске используйте `find_exact`, `find_by_date`, `search_documents`, `get_graph_context`, `get_page_image` (+ `list_tags`) и КАЖДЫЙ факт в ответе сопровождайте проверяемой ссылкой из `evidence` (`archive_uri`/`original_uri`, `web_ui_url` `/?doc=...&page=N`, `doc_id`, страница, цитата; без домыслов).
