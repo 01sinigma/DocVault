@@ -845,7 +845,7 @@ def generate_mcp_configs(cfg) -> Path:
     paths = client_mcp_paths()
 
     agent_prompt = (
-        f"Подключи локальный архив документов portable-doc-harness по MCP и проверь его готовность.\n"
+        f"Подключи локальный архив документов DocVault (portable-doc-harness) по MCP и проверь его готовность.\n"
         f"Папка проекта: {root_str}\n\n"
         f"Сделай по шагам:\n"
         f"1. Если окружение '{py_bin}' ещё не создано (например, после переноса на новый ПК), установи его командой:\n"
@@ -861,7 +861,7 @@ def generate_mcp_configs(cfg) -> Path:
     (out_dir / "PASTE_TO_AGENT_PROMPT.txt").write_text(agent_prompt, encoding="utf-8")
 
     connect_md = (
-        f"# Как подключить portable-doc-harness на этом компьютере\n\n"
+        f"# Как подключить DocVault (`portable-doc-harness`) на этом компьютере\n\n"
         f"## Способ 1: Отправить агенту одно сообщение (он всё настроит сам)\n"
         f"Скопируйте содержимое файла `{out_dir / 'PASTE_TO_AGENT_PROMPT.txt'}` и отправьте вашему AI-агенту.\n\n"
         f"## Способ 2: Автоматическая регистрация одной командой\n"
@@ -894,7 +894,7 @@ def print_mcp_instructions(cfg, out_dir: Path) -> None:
     else:
         web_cmd = "./start.sh"
     _print("\n" + "=" * 70)
-    _print("ГОТОВО! ПРОЕКТНЫЙ MCP ВСТРОЕН, КАК ПОДКЛЮЧИТЬ И ПОЛЬЗОВАТЬСЯ HARNESS:")
+    _print("ГОТОВО! DOCVAULT (PORTABLE DOCUMENT HARNESS) НАСТРОЕН, КАК ПОДКЛЮЧИТЬ:")
     _print("=" * 70)
     _print("Проектные MCP-конфиги уже созданы внутри папки проекта (без глобальной записи в ~/):")
     _print(f"  • {cfg.root_dir / '.mcp.json'} (Claude Code / Antigravity / MCP — cloud-safe, скрывает local_only)")

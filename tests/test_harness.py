@@ -1744,3 +1744,124 @@ def test_ingest_sensitive_path_guard_and_mcp_unregister(env):
     doc_rep = harness_setup.run_doctor(env.cfg)
     assert doc_rep["ok"] is True
     assert "global_mcp_registered" in doc_rep and "latest_backup" in doc_rep
+
+
+def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
+    import re
+    import shutil
+    import subprocess
+    from fastapi.testclient import TestClient
+    from src import web_ui
+    from src.ingest import ingest_file
+    from src.llm_router import LLMRouter
+
+    router = LLMRouter(env.cfg)
+    client = TestClient(web_ui.app)
+
+    # 1. HTML markers + node --check
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    html = r_html.text
+    for marker in (
+        "DocVault",
+        "Portable Document",
+        "tab-overview",
+        "tab-private",
+        "tab-graph",
+        "loadGraph",
+        "URLSearchParams",
+        "togglePageRender",
+        "uploadPrivate",
+        "focusInGraph",
+        "toggleTheme",
+    ):
+        assert marker in html, f"missing UI marker: {marker}"
+
+    if shutil.which("node"):
+        scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
+        assert scripts
+        js_file = env.tmp_path / "ui_check.js"
+        js_file.write_text("\n".join(scripts), encoding="utf-8")
+        proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+
+    # 2. Seed one standard doc and one local_only doc
+    std_file = env.tmp_path / "contract_std.txt"
+    std_file.write_text("Договор № DV-100 от 2026-05-10 на сумму 1200 EUR.", encoding="utf-8")
+    res_std = ingest_file(std_file, env.cfg, env.db, env.parser, env.embedder, router, forced_topic="Договоры", privacy_level="standard")
+    std_id = res_std["doc_id"]
+
+    priv_file = env.tmp_path / "blood_priv.txt"
+    priv_file.write_text("Результаты анализа крови от 2026-06-15. Врач: Dr. Weber.", encoding="utf-8")
+    res_priv = ingest_file(priv_file, env.cfg, env.db, env.parser, env.embedder, router, forced_topic="Медицина", privacy_level="local_only")
+    priv_id = res_priv["doc_id"]
+
+    # 3. Document privacy filter
+    r_docs_priv = client.get("/api/documents?privacy=local_only")
+    assert r_docs_priv.status_code == 200
+    priv_ids = [d["doc_id"] for d in r_docs_priv.json()]
+    assert priv_id in priv_ids and std_id not in priv_ids
+
+    # 4. Memory CRUD with privacy_level & doc_id link
+    r_mem_create = client.post(
+        "/api/memory",
+        json={"topic": "Медицина", "fact": "Витамин D ниже нормы", "doc_id": priv_id, "privacy_level": "local_only"},
+    )
+    assert r_mem_create.status_code == 200
+    mem_id = r_mem_create.json()["memory_id"]
+
+    r_mem_list = client.get("/api/memory?privacy=local_only")
+    assert r_mem_list.status_code == 200
+    items = r_mem_list.json()
+    assert any(m["id"] == mem_id and m["doc_id"] == priv_id and m["privacy_level"] == "local_only" for m in items)
+
+    r_mem_upd = client.post(
+        f"/api/memory/{mem_id}",
+        json={"topic": "Медицина", "fact": "Витамин D нормализован", "privacy_level": "local_only"},
+    )
+    assert r_mem_upd.status_code == 200 and r_mem_upd.json()["ok"] is True
+    assert any(
+        m["id"] == mem_id and "нормализован" in m["fact"]
+        for m in client.get("/api/memory?privacy=local_only").json()
+    )
+
+    # 5. Events + Quick note privacy + Date search
+    r_evt = client.post(
+        "/api/events",
+        json={"title": "Контроль анализов", "event_date": "2026-07-01", "doc_id": priv_id, "privacy_level": "local_only"},
+    )
+    assert r_evt.status_code == 200
+
+    r_note = client.post(
+        "/api/notes/quick",
+        json={"title": "Личная заметка", "content": "Запись на приём 2026-07-02", "topic": "Медицина", "privacy_level": "local_only"},
+    )
+    assert r_note.status_code == 200
+    assert r_note.json()["ok"] is True
+    assert env.db.get_document_passport(r_note.json()["doc_id"], allow_local_only=True)["privacy_level"] == "local_only"
+
+    r_evts_priv = client.get("/api/events?privacy=local_only&include_past=true")
+    assert r_evts_priv.status_code == 200
+    assert any(e["title"] == "Контроль анализов" and e["doc_id"] == priv_id for e in r_evts_priv.json())
+
+    r_by_date = client.get("/api/search/by-date?date_from=2026-06-01&date_to=2026-07-15")
+    assert r_by_date.status_code == 200
+    assert any(e["title"] == "Контроль анализов" for e in r_by_date.json()["events"])
+
+    # 6. Document detail cross-links (relations, memories, events) & Graph counts
+    r_detail = client.get(f"/api/documents/{priv_id}")
+    assert r_detail.status_code == 200
+    detail = r_detail.json()
+    assert "relations" in detail and "memories" in detail and "events" in detail
+    assert any(m["id"] == mem_id for m in detail["memories"])
+    assert any(e["title"] == "Контроль анализов" for e in detail["events"])
+
+    r_graph = client.get("/api/graph")
+    assert r_graph.status_code == 200
+    priv_node = next(n for n in r_graph.json()["nodes"] if n["id"] == priv_id)
+    assert priv_node["memory_count"] >= 1 and priv_node["event_count"] >= 1
+
+    # 7. Memory delete
+    r_del = client.delete(f"/api/memory/{mem_id}")
+    assert r_del.status_code == 200 and r_del.json()["ok"] is True
+    assert all(m["id"] != mem_id for m in client.get("/api/memory").json())

@@ -1206,6 +1206,7 @@ class HarnessDB:
         topic: str | None = None,
         limit: int = 100,
         allow_local_only: bool = True,
+        privacy_level: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._connect() as conn:
             sql = """
@@ -1224,6 +1225,9 @@ class HarnessDB:
                 params.append(topic)
             if not allow_local_only:
                 sql += " AND privacy_level != 'local_only'"
+            elif privacy_level in {"standard", "local_only"}:
+                sql += " AND privacy_level = ?"
+                params.append(privacy_level)
             sql += " ORDER BY updated_at DESC LIMIT ?"
             params.append(limit)
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -1579,11 +1583,14 @@ class HarnessDB:
         topic: str | None = None,
         limit: int = 15,
         allow_local_only: bool = True,
+        doc_id: str | None = None,
+        privacy_level: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._connect() as conn:
             sql = """
                 SELECT m.id, m.topic, m.doc_id, m.fact, m.author_agent, m.quality_tier, m.quality_warning,
-                       COALESCE(m.privacy_level, 'standard') AS privacy_level, m.embedding_blob, m.created_at
+                       COALESCE(m.privacy_level, 'standard') AS privacy_level, m.embedding_blob, m.created_at,
+                       COALESCE(d.filename, '') AS doc_filename, COALESCE(d.topic, '') AS doc_topic
                 FROM memory_log m
                 LEFT JOIN documents d ON d.doc_id = m.doc_id
                 WHERE 1=1
@@ -1592,7 +1599,14 @@ class HarnessDB:
             if topic:
                 sql += " AND m.topic = ?"
                 params.append(topic)
+            if doc_id:
+                sql += " AND m.doc_id = ?"
+                params.append(doc_id)
             if not allow_local_only:
+                sql += " AND COALESCE(m.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
+            elif privacy_level == "local_only":
+                sql += " AND (COALESCE(m.privacy_level, 'standard') = 'local_only' OR COALESCE(d.privacy_level, 'standard') = 'local_only')"
+            elif privacy_level == "standard":
                 sql += " AND COALESCE(m.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
             sql += " ORDER BY m.id DESC LIMIT 500"
             rows = conn.execute(sql, params).fetchall()
@@ -1608,6 +1622,8 @@ class HarnessDB:
                 "id": r["id"],
                 "topic": r["topic"],
                 "doc_id": r["doc_id"],
+                "doc_filename": r["doc_filename"],
+                "doc_topic": r["doc_topic"],
                 "fact": r["fact"],
                 "author_agent": r["author_agent"],
                 "quality_tier": r["quality_tier"],
@@ -1628,6 +1644,78 @@ class HarnessDB:
 
         scored.sort(key=lambda x: x[0], reverse=True)
         return [item for _s, item in scored[:limit]]
+
+    def update_memory(
+        self,
+        memory_id: int,
+        *,
+        topic: str | None = None,
+        fact: str | None = None,
+        privacy_level: str | None = None,
+        embedding: np.ndarray | None = None,
+        actor: str = "web_ui_user",
+    ) -> dict[str, Any]:
+        if privacy_level is not None and privacy_level not in {"standard", "local_only"}:
+            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM memory_log WHERE id = ?", (int(memory_id),)).fetchone()
+            if not row:
+                return {"ok": False, "error": f"Memory {memory_id} not found"}
+            new_topic = topic.strip() if topic is not None and topic.strip() else row["topic"]
+            new_fact = fact.strip() if fact is not None and fact.strip() else row["fact"]
+            new_priv = privacy_level if privacy_level is not None else (row["privacy_level"] or "standard")
+            new_blob = serialize_f32(embedding) if embedding is not None else row["embedding_blob"]
+            conn.execute(
+                """
+                UPDATE memory_log
+                SET topic = ?, fact = ?, privacy_level = ?, embedding_blob = ?
+                WHERE id = ?
+                """,
+                (new_topic, new_fact, new_priv, new_blob, int(memory_id)),
+            )
+            conn.commit()
+            doc_id = row["doc_id"] or ""
+            created_at = row["created_at"]
+            author_agent = row["author_agent"]
+            quality_tier = row["quality_tier"]
+        self.log_history(
+            event_type="memory_updated",
+            doc_id=doc_id,
+            actor=actor,
+            privacy_level=new_priv,
+            details={"memory_id": int(memory_id), "topic": new_topic, "privacy_level": new_priv},
+        )
+        return {
+            "ok": True,
+            "memory": {
+                "id": int(memory_id),
+                "topic": new_topic,
+                "doc_id": doc_id,
+                "fact": new_fact,
+                "author_agent": author_agent,
+                "quality_tier": quality_tier,
+                "privacy_level": new_priv,
+                "created_at": created_at,
+            },
+        }
+
+    def delete_memory(self, memory_id: int, *, actor: str = "web_ui_user") -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT doc_id, privacy_level FROM memory_log WHERE id = ?", (int(memory_id),)).fetchone()
+            if not row:
+                return False
+            cur = conn.execute("DELETE FROM memory_log WHERE id = ?", (int(memory_id),))
+            conn.commit()
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.log_history(
+                event_type="memory_deleted",
+                doc_id=row["doc_id"] or "",
+                actor=actor,
+                privacy_level=row["privacy_level"] or "standard",
+                details={"memory_id": int(memory_id)},
+            )
+        return deleted
 
     def log_history(
         self,
@@ -1856,11 +1944,13 @@ class HarnessDB:
         days_ahead: int | None = None,
         include_past: bool = False,
         allow_local_only: bool = True,
+        doc_id: str | None = None,
+        privacy_level: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         sql = """
-            SELECT e.*
+            SELECT e.*, COALESCE(d.filename, '') AS doc_filename
             FROM events e
             LEFT JOIN documents d ON d.doc_id = e.doc_id
             WHERE 1=1
@@ -1872,6 +1962,9 @@ class HarnessDB:
         if category:
             sql += " AND e.category = ?"
             params.append(category)
+        if doc_id:
+            sql += " AND e.doc_id = ?"
+            params.append(doc_id)
         if not include_past:
             sql += " AND e.event_date >= ?"
             params.append(today_str)
@@ -1882,6 +1975,10 @@ class HarnessDB:
             sql += " AND e.event_date <= ?"
             params.append(end_str)
         if not allow_local_only:
+            sql += " AND COALESCE(e.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
+        elif privacy_level == "local_only":
+            sql += " AND (COALESCE(e.privacy_level, 'standard') = 'local_only' OR COALESCE(d.privacy_level, 'standard') = 'local_only')"
+        elif privacy_level == "standard":
             sql += " AND COALESCE(e.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
         sql += " ORDER BY e.event_date ASC, e.event_time ASC, e.id ASC LIMIT ?"
         params.append(limit)
@@ -2988,6 +3085,14 @@ class HarnessDB:
             rel_rows = conn.execute(
                 "SELECT source_doc_id, target_doc_id, relation_type, shared_value, confidence FROM relations ORDER BY id ASC"
             ).fetchall()
+            mem_counts = {
+                r["doc_id"]: int(r["c"])
+                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM memory_log WHERE doc_id != '' GROUP BY doc_id").fetchall()
+            }
+            ev_counts = {
+                r["doc_id"]: int(r["c"])
+                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM events WHERE doc_id != '' GROUP BY doc_id").fetchall()
+            }
 
         directed_types = {"supersedes", "has_attachment", "attachment_of"}
         seen: set[tuple[str, str, str, str]] = set()
@@ -3042,6 +3147,8 @@ class HarnessDB:
                 "superseded_by": r["superseded_by"] or "",
                 "privacy_level": r["privacy_level"],
                 "degree": degree.get(r["doc_id"], 0),
+                "memory_count": mem_counts.get(r["doc_id"], 0),
+                "event_count": ev_counts.get(r["doc_id"], 0),
             }
             for r in doc_rows
         ]

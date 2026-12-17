@@ -41,7 +41,7 @@ from .logging_utils import log_event, read_recent_logs
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
 from .parser import extract_entities, extract_markdown_tables, render_pdf_page_png
 
-app = FastAPI(title="Portable Document Harness")
+app = FastAPI(title="DocVault — Portable Document Harness")
 
 _EMBEDDER_CACHE: dict[tuple[str, str, int], LocalEmbedder] = {}
 
@@ -55,6 +55,13 @@ class MemoryRequest(BaseModel):
     topic: str
     fact: str
     doc_id: str = ""
+    privacy_level: str = "standard"
+
+
+class MemoryUpdateRequest(BaseModel):
+    topic: str | None = None
+    fact: str | None = None
+    privacy_level: str | None = None
 
 
 class ProfileSwitchRequest(BaseModel):
@@ -141,6 +148,7 @@ class EventCreateRequest(BaseModel):
     notes: str = ""
     doc_id: str = ""
     reminder_days: int = 3
+    privacy_level: str = "standard"
 
 
 class EventStatusRequest(BaseModel):
@@ -154,6 +162,7 @@ class QuickNoteRequest(BaseModel):
     topic: str = "Заметки"
     note_type: str = "note"
     event_date: str = ""
+    privacy_level: str = "standard"
 
 
 def _get_embedder(cfg: HarnessConfig) -> LocalEmbedder:
@@ -202,7 +211,9 @@ def _read_doc_markdown_text(cfg: HarnessConfig, db: HarnessDB, passport: dict[st
 def api_status() -> dict[str, Any]:
     cfg, db, _, llm = _runtime()
     tier, warn = llm.quality_metadata()
+    priv_dir = str(cfg.extra_inbox_dirs[0] / "_PRIVATE") if cfg.extra_inbox_dirs else ""
     return {
+        "brand": "DocVault",
         "active_profile": cfg.active_llm_profile_name,
         "available_profiles": list(cfg.raw.get("llm", {}).get("profiles", {}).keys()),
         "quality_tier": tier,
@@ -212,9 +223,15 @@ def api_status() -> dict[str, Any]:
         "topics": cfg.topic_categories,
         "quarantine_count": len(list_quarantine_files(cfg)),
         "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
+        "private_inbox_dir": priv_dir,
+        "originals_dir": str(cfg.originals_dir),
+        "archive_dir": str(cfg.archive_dir),
         "pending_inbox_files": count_pending_inbox_files(cfg),
         "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
         "obsidian_export_dir": str(cfg.obsidian_export_dir),
+        "encrypt_vault": cfg.encrypt_vault,
+        "enforce_local_only_in_mcp": cfg.enforce_local_only_in_mcp,
+        "reranker_enabled": cfg.reranker_enabled,
         "stats": db.get_stats(),
     }
 
@@ -320,9 +337,13 @@ def api_export_obsidian(include_local_only: bool | None = Query(default=None)) -
 
 
 @app.get("/api/documents")
-def api_documents(topic: str | None = Query(default=None)) -> list[dict[str, Any]]:
+def api_documents(
+    topic: str | None = Query(default=None),
+    privacy: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
     _, db, _, _ = _runtime()
-    return db.list_documents(topic=topic or None, limit=200, allow_local_only=True)
+    priv = privacy if privacy in {"standard", "local_only"} else None
+    return db.list_documents(topic=topic or None, limit=200, allow_local_only=True, privacy_level=priv)
 
 
 @app.get("/api/documents/{doc_id}")
@@ -331,6 +352,9 @@ def api_document_detail(doc_id: str) -> dict[str, Any]:
     passport = db.get_document_passport(doc_id, allow_local_only=True)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
+    passport["relations"] = db.get_related_documents(doc_id, allow_local_only=True)
+    passport["memories"] = db.memory_search("", doc_id=doc_id, limit=50, allow_local_only=True)
+    passport["events"] = db.list_events(doc_id=doc_id, include_past=True, limit=50, allow_local_only=True)
     passport["tables"] = db.get_tables(doc_id, allow_local_only=True)
     max_p = max(5, int(passport.get("page_count") or 10))
     pages = db.read_pages(doc_id, 1, max_p, allow_local_only=True)
@@ -883,16 +907,49 @@ def api_search_hybrid(q: str = Query(...), topic: str | None = Query(default=Non
     return db.search_hybrid(q, vec, topic=topic or None, limit=15, include_inactive=False, allow_local_only=True)
 
 
+@app.get("/api/search/by-date")
+def api_search_by_date(
+    exact_date: str = Query(default=""),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+) -> dict[str, Any]:
+    _, db, _, _ = _runtime()
+    return db.find_by_date(
+        exact_date=exact_date,
+        date_from=date_from,
+        date_to=date_to,
+        include_events=True,
+        include_documents=True,
+        allow_local_only=True,
+    )
+
+
 @app.get("/api/memory")
-def api_memory(q: str = Query(default="")) -> list[dict[str, Any]]:
+def api_memory(
+    q: str = Query(default=""),
+    topic: str | None = Query(default=None),
+    doc_id: str | None = Query(default=None),
+    privacy: str | None = Query(default=None),
+    limit: int = Query(default=100),
+) -> list[dict[str, Any]]:
     _, db, embedder, _ = _runtime()
     vec = embedder.embed_query(q) if q.strip() else None
-    return db.memory_search(q, query_embedding=vec, limit=30)
+    priv = privacy if privacy in {"standard", "local_only"} else None
+    return db.memory_search(
+        q,
+        query_embedding=vec,
+        topic=topic or None,
+        doc_id=doc_id or None,
+        privacy_level=priv,
+        limit=limit,
+        allow_local_only=True,
+    )
 
 
 @app.post("/api/memory")
 def api_memory_add(req: MemoryRequest) -> dict[str, Any]:
     cfg, db, embedder, _ = _runtime()
+    priv = "local_only" if req.privacy_level == "local_only" else "standard"
     vec = embedder.embed_passages([req.fact])[0]
     mem_id = db.memory_save(
         topic=req.topic,
@@ -900,10 +957,57 @@ def api_memory_add(req: MemoryRequest) -> dict[str, Any]:
         doc_id=req.doc_id,
         author_agent="web_ui_user",
         quality_tier="high:external_agent",
+        privacy_level=priv,
         embedding=vec,
     )
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
     _seal(cfg)
-    return {"ok": True, "memory_id": mem_id}
+    return {"ok": True, "memory_id": mem_id, "privacy_level": priv}
+
+
+@app.post("/api/memory/{memory_id}")
+def api_memory_update(memory_id: int, req: MemoryUpdateRequest) -> dict[str, Any]:
+    cfg, db, embedder, _ = _runtime()
+    emb = embedder.embed_passages([req.fact])[0] if (req.fact is not None and req.fact.strip()) else None
+    try:
+        res = db.update_memory(
+            memory_id,
+            topic=req.topic,
+            fact=req.fact,
+            privacy_level=req.privacy_level,
+            embedding=emb,
+            actor="web_ui_user",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Memory not found"))
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
+    _seal(cfg)
+    return res
+
+
+@app.delete("/api/memory/{memory_id}")
+def api_memory_delete(memory_id: int) -> dict[str, Any]:
+    cfg, db, _, _ = _runtime()
+    ok = db.delete_memory(memory_id, actor="web_ui_user")
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
+    _seal(cfg)
+    return {"ok": True, "deleted": memory_id}
 
 
 @app.get("/api/history")
@@ -992,19 +1096,26 @@ def api_list_events(
     category: str | None = Query(default=None),
     days_ahead: int | None = Query(default=None),
     include_past: bool = Query(default=False),
+    doc_id: str | None = Query(default=None),
+    privacy: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
     _, db, _, _ = _runtime()
+    priv = privacy if privacy in {"standard", "local_only"} else None
     return db.list_events(
         status=status or None,
         category=category or None,
         days_ahead=days_ahead,
         include_past=include_past,
+        doc_id=doc_id or None,
+        privacy_level=priv,
+        allow_local_only=True,
     )
 
 
 @app.post("/api/events")
 def api_add_event(req: EventCreateRequest) -> dict[str, Any]:
     cfg, db, _, _ = _runtime()
+    priv = "local_only" if req.privacy_level == "local_only" else "standard"
     try:
         ev = db.add_event(
             title=req.title,
@@ -1016,6 +1127,7 @@ def api_add_event(req: EventCreateRequest) -> dict[str, Any]:
             notes=req.notes,
             doc_id=req.doc_id,
             reminder_days=req.reminder_days,
+            privacy_level=priv,
             created_by="web_ui_user",
         )
         _seal(cfg)
@@ -1056,6 +1168,7 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
 
     cfg, db, embedder, llm = _runtime()
     _, _, parser, _, _ = build_pipeline(cfg)
+    priv = "local_only" if req.privacy_level == "local_only" else "standard"
     safe_stem = re.sub(r"[^\w\-]+", "_", (req.title or "note").strip(), flags=re.UNICODE).strip("_")[:60] or "note"
     md_body = f"# {req.title}\n\nТип: {req.note_type}\n\n{req.content.strip()}\n"
     with tempfile.TemporaryDirectory(prefix="pdh_note_") as td:
@@ -1070,6 +1183,7 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
             llm,
             move_from_inbox=False,
             forced_topic=req.topic or "Заметки",
+            privacy_level=priv,
         )
     ev = None
     if req.event_date.strip():
@@ -1079,6 +1193,7 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
             category=req.note_type or "note",
             notes=req.content[:400],
             doc_id=res.get("doc_id", ""),
+            privacy_level=priv,
             created_by="web_ui_user",
         )
     _seal(cfg)
@@ -1142,272 +1257,646 @@ HTML_PAGE = """<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8" />
-<title>Portable Doc Harness</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DocVault — Portable Document &amp; Memory Archive</title>
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-  header { background: #1e293b; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font-size: 18px; }
-  .wrap { max-width: 1320px; margin: 20px auto; padding: 0 20px; }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-  .subcard { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 14px; margin-top: 12px; }
-  .dropzone { border: 2px dashed #475569; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; background: #162033; transition: border-color 0.15s; }
-  .dropzone.drag { border-color: #60a5fa; background: #1e293b; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-left: 4px; }
-  .badge-high, .badge-verified { background: #14532d; color: #86efac; }
-  .badge-draft, .badge-needs_review, .badge-proposed { background: #78350f; color: #fde68a; }
-  .badge-raw, .badge-auto { background: #334155; color: #cbd5e1; }
-  .badge-priv, .badge-rejected { background: #7f1d1d; color: #fecaca; }
-  .badge-old { background: #475569; color: #cbd5e1; }
-  .badge-vlm { background: #581c87; color: #e9d5ff; }
-  .badge-tbl { background: #1e3a8a; color: #bfdbfe; }
-  .warn { background: #451a03; border: 1px solid #b45309; color: #fde68a; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px; }
-  .okbanner { background: #052e16; border: 1px solid #15803d; color: #86efac; padding: 12px 16px; border-radius: 8px; margin-bottom: 14px; font-size: 14px; }
-  input, select, textarea, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 7px 11px; font-size: 13px; }
-  button { background: #2563eb; border-color: #2563eb; cursor: pointer; font-weight: 600; }
-  button:hover { background: #1d4ed8; }
-  button.sec { background: #334155; border-color: #475569; }
-  button.ok { background: #166534; border-color: #15803d; padding: 4px 8px; font-size: 12px; }
-  button.bad { background: #991b1b; border-color: #b91c1c; padding: 4px 8px; font-size: 12px; }
+  :root {
+    --bg: #0b1120;
+    --bg-elev: #111827;
+    --card: #162033;
+    --subcard: #0e1627;
+    --border: #26354d;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+    --cyan: #06b6d4;
+    --ok: #10b981;
+    --ok-bg: rgba(16, 185, 129, 0.15);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --bad: #ef4444;
+    --bad-bg: rgba(239, 68, 68, 0.16);
+    --vlm-bg: rgba(168, 85, 247, 0.18);
+    --vlm: #d8b4fe;
+    --code-bg: #090f1c;
+    --shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  }
+  [data-theme="light"] {
+    --bg: #f1f5f9;
+    --bg-elev: #ffffff;
+    --card: #ffffff;
+    --subcard: #f8fafc;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-soft: rgba(37, 99, 235, 0.1);
+    --cyan: #0891b2;
+    --ok: #047857;
+    --ok-bg: rgba(16, 185, 129, 0.12);
+    --warn: #b45309;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --bad: #b91c1c;
+    --bad-bg: rgba(239, 68, 68, 0.12);
+    --vlm-bg: rgba(147, 51, 234, 0.12);
+    --vlm: #7e22ce;
+    --code-bg: #f1f5f9;
+    --shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    min-height: 100vh;
+  }
+  .sidebar {
+    width: 256px;
+    flex-shrink: 0;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    gap: 14px;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px;
+    cursor: pointer;
+  }
+  .brand-title { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; }
+  .brand-sub { font-size: 11px; color: var(--muted); }
+  .quick-find {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--subcard);
+    color: var(--muted);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .quick-find:hover { border-color: var(--accent); color: var(--text); }
+  .kbd { background: var(--card); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-size: 11px; }
+  .nav-group { display: flex; flex-direction: column; gap: 3px; }
+  .nav-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 6px 10px 2px; font-weight: 700; }
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text);
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .nav-btn:hover { background: var(--accent-soft); }
+  .nav-btn.active { background: var(--accent); color: #ffffff; font-weight: 600; }
+  .nav-btn.active .pill { background: rgba(255, 255, 255, 0.22); color: #ffffff; }
+  .pill { background: var(--card); color: var(--muted); border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; }
+  .pill-priv { background: var(--bad-bg); color: var(--bad); }
+  .main-shell { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .topbar {
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 22px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .topbar-title { font-size: 16px; font-weight: 700; }
+  .content { padding: 18px 22px 48px; max-width: 1360px; width: 100%; margin: 0 auto; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+    transition: transform 0.12s, border-color 0.12s;
+  }
+  .kpi:hover { transform: translateY(-1px); border-color: var(--accent); }
+  .kpi-val { font-size: 24px; font-weight: 800; margin-top: 4px; }
+  .kpi-lbl { font-size: 12px; color: var(--muted); }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  code, pre { overflow-wrap: anywhere; word-break: break-word; }
+  .subcard {
+    background: var(--subcard);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 14px;
+    margin-top: 12px;
+  }
+  .item-card {
+    background: var(--subcard);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 13px;
+    margin-bottom: 9px;
+  }
+  .item-card:hover { border-color: var(--accent); }
+  .dropzone {
+    border: 2px dashed var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+    background: var(--subcard);
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .dropzone.drag { border-color: var(--accent); background: var(--accent-soft); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; margin-left: 4px; }
+  .badge-high, .badge-verified { background: var(--ok-bg); color: var(--ok); }
+  .badge-draft, .badge-needs_review, .badge-proposed { background: var(--warn-bg); color: var(--warn); }
+  .badge-raw, .badge-auto { background: var(--accent-soft); color: var(--muted); }
+  .badge-priv, .badge-rejected { background: var(--bad-bg); color: var(--bad); }
+  .badge-old { background: var(--accent-soft); color: var(--muted); }
+  .badge-vlm { background: var(--vlm-bg); color: var(--vlm); }
+  .badge-tbl { background: var(--accent-soft); color: var(--accent); }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; background: var(--accent-soft); color: var(--text); border: 1px solid var(--border); margin-right: 4px; }
+  .warn { background: var(--warn-bg); border: 1px solid var(--warn); color: var(--warn); padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; }
+  .okbanner { background: var(--ok-bg); border: 1px solid var(--ok); color: var(--ok); padding: 12px 16px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; }
+  input, select, textarea, button {
+    background: var(--subcard);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 13px;
+  }
+  button { background: var(--accent); border-color: var(--accent); color: #ffffff; cursor: pointer; font-weight: 600; }
+  button:hover { background: var(--accent-hover); }
+  button.sec { background: var(--subcard); border-color: var(--border); color: var(--text); }
+  button.sec:hover { border-color: var(--accent); background: var(--accent-soft); }
+  button.ok { background: #059669; border-color: #059669; color: #ffffff; padding: 5px 9px; font-size: 12px; }
+  button.bad { background: #dc2626; border-color: #dc2626; color: #ffffff; padding: 5px 9px; font-size: 12px; }
   button.mini { padding: 4px 8px; font-size: 12px; }
-  .tabs button { margin-right: 6px; margin-bottom: 6px; }
-  pre { background: #0b1220; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; border: 1px solid #1e293b; }
-  .md-view { background: #0b1220; padding: 16px; border-radius: 8px; border: 1px solid #334155; max-height: 520px; overflow-y: auto; line-height: 1.55; }
-  .md-view h1, .md-view h2, .md-view h3, .md-view h4 { color: #93c5fd; margin: 12px 0 6px; }
+  pre, code { background: var(--code-bg); border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { padding: 12px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; border: 1px solid var(--border); }
+  code { padding: 1px 5px; font-size: 12px; }
+  .md-view { background: var(--code-bg); padding: 16px; border-radius: 10px; border: 1px solid var(--border); max-height: 540px; overflow-y: auto; line-height: 1.6; }
+  .md-view h1, .md-view h2, .md-view h3, .md-view h4 { color: var(--accent); margin: 12px 0 6px; }
   .md-view table, table.data-tbl { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 13px; }
-  .md-view th, .md-view td, table.data-tbl th, table.data-tbl td { border: 1px solid #334155; padding: 6px 8px; text-align: left; }
-  .md-view th, table.data-tbl th { background: #1e293b; color: #e2e8f0; }
-  .doc-item { border-bottom: 1px solid #334155; padding: 10px 6px; cursor: pointer; }
-  .doc-item:hover { background: #263349; }
-  .muted { color: #94a3b8; font-size: 13px; }
-  .tag-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #1e293b; flex-wrap: wrap; }
-  a.btn-link { color: #93c5fd; text-decoration: none; font-size: 13px; padding: 6px 10px; border: 1px solid #475569; border-radius: 6px; background: #0f172a; display: inline-block; }
-  a.btn-link:hover { background: #1e293b; }
-  img.vlm-shot { max-width: 100%; border: 1px solid #475569; border-radius: 8px; margin-top: 8px; }
-  mark.hl { background: #f59e0b; color: #0f172a; padding: 0 3px; border-radius: 3px; font-weight: 600; }
-  .tag-chip { cursor: pointer; text-decoration: underline dotted #60a5fa; }
+  .md-view th, .md-view td, table.data-tbl th, table.data-tbl td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+  .md-view th, table.data-tbl th { background: var(--card); }
+  .doc-item { border-bottom: 1px solid var(--border); padding: 10px 8px; cursor: pointer; border-radius: 8px; }
+  .doc-item:hover { background: var(--accent-soft); }
+  .muted { color: var(--muted); font-size: 13px; }
+  .tag-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  a.btn-link { color: var(--accent); text-decoration: none; font-size: 12px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--subcard); display: inline-block; font-weight: 600; }
+  a.btn-link:hover { border-color: var(--accent); background: var(--accent-soft); }
+  img.vlm-shot { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }
+  mark.hl { background: #f59e0b; color: #0f172a; padding: 0 3px; border-radius: 3px; font-weight: 700; }
+  .tag-chip { cursor: pointer; text-decoration: underline dotted var(--accent); }
+  .toast-stack { position: fixed; right: 18px; bottom: 18px; z-index: 999; display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
+  .toast { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); color: var(--text); padding: 10px 14px; border-radius: 10px; box-shadow: var(--shadow); font-size: 13px; }
+  .toast.ok { border-left-color: var(--ok); }
+  .toast.err { border-left-color: var(--bad); }
+  .toast.warn { border-left-color: var(--warn); }
+  .graph-stage { background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; position: relative; }
+  @media (max-width: 880px) {
+    body { flex-direction: column; }
+    .sidebar { width: 100%; height: auto; position: static; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div>
-    <h1>Portable Document &amp; Memory Harness</h1>
-    <div id="stats" class="muted">Загрузка...</div>
+<aside class="sidebar">
+  <div class="brand" onclick="showTab('overview')">
+    <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-label="DocVault">
+      <rect width="32" height="32" rx="8" fill="#2563eb"/>
+      <path d="M9 8.5C9 7.67 9.67 7 10.5 7H19L23 11V23.5C23 24.33 22.33 25 21.5 25H10.5C9.67 25 9 24.33 9 23.5V8.5Z" fill="#0f172a" stroke="#93c5fd" stroke-width="1.5"/>
+      <path d="M18.5 7V11.5H23" stroke="#93c5fd" stroke-width="1.5"/>
+      <circle cx="16" cy="17.5" r="3" fill="#38bdf8"/>
+      <path d="M16 14.5V12.5M16 22.5V20.5M13 17.5H11M21 17.5H19" stroke="#38bdf8" stroke-width="1.3" stroke-linecap="round"/>
+    </svg>
+    <div>
+      <div class="brand-title">DocVault</div>
+      <div class="brand-sub">Portable Document &amp; Memory Harness</div>
+    </div>
   </div>
-  <div class="row">
-    <a class="btn-link" href="/api/export/registry.xlsx" download="harness_registry.xlsx">Реестр (.xlsx)</a>
-    <a class="btn-link" href="/api/export/registry.csv" download="harness_registry.csv">Реестр (.csv)</a>
-    <button class="sec" onclick="exportObsidian()">Граф Obsidian</button>
-    <button class="sec" onclick="checkIntegrity()">Целостность</button>
-    <button class="sec" onclick="runBackup()">Бэкап БД</button>
-    <button class="bad" onclick="safeEject()">Извлечь флешку (Стоп)</button>
-    <label class="muted">LLM:</label>
-    <select id="profileSelect" onchange="switchProfile()"></select>
+
+  <div class="quick-find" onclick="showTab('search'); setTimeout(() => document.getElementById('searchQuery').focus(), 40)">
+    <span>Быстрый поиск...</span>
+    <span class="kbd">⌘K</span>
   </div>
-</header>
 
-<div class="wrap">
-  <div id="banner" class="warn" style="display:none;"></div>
-  <div id="ejectBanner" class="okbanner" style="display:none;"></div>
+  <div class="nav-group">
+    <div class="nav-label">Рабочее пространство</div>
+    <button id="tabbtn-overview" class="nav-btn active" onclick="showTab('overview')"><span>Обзор</span></button>
+    <button id="tabbtn-docs" class="nav-btn" onclick="showTab('docs')"><span>Документы</span><span id="navCountDocs" class="pill">0</span></button>
+    <button id="tabbtn-private" class="nav-btn" onclick="showTab('private')"><span>Личное (local_only)</span><span id="navCountPrivate" class="pill pill-priv">0</span></button>
+    <button id="tabbtn-graph" class="nav-btn" onclick="showTab('graph')"><span>Граф связей</span><span id="navCountGraph" class="pill">0</span></button>
+    <button id="tabbtn-memory" class="nav-btn" onclick="showTab('memory')"><span>Общая память</span><span id="navCountMemory" class="pill">0</span></button>
+    <button id="tabbtn-events" class="nav-btn" onclick="showTab('events')"><span>Встречи и Заметки</span><span id="navCountEvents" class="pill">0</span></button>
+  </div>
 
-  <div id="dropZone" class="dropzone">
+  <div class="nav-group">
+    <div class="nav-label">Инструменты</div>
+    <button id="tabbtn-search" class="nav-btn" onclick="showTab('search')"><span>Поиск (Точный / Смысл / Дата)</span></button>
+    <button id="tabbtn-tags" class="nav-btn" onclick="showTab('tags')"><span>Теги и правила</span><span id="navCountTags" class="pill">0</span></button>
+    <button id="tabbtn-chat" class="nav-btn" onclick="showTab('chat')"><span>Локальный чат</span></button>
+    <button id="tabbtn-quarantine" class="nav-btn" onclick="showTab('quarantine')"><span>Карантин</span><span id="qBadge" class="pill">0</span></button>
+    <button id="tabbtn-history" class="nav-btn" onclick="showTab('history')"><span>История и Логи</span></button>
+    <button id="tabbtn-connect" class="nav-btn" onclick="showTab('connect')"><span>Подключить MCP</span></button>
+  </div>
+
+  <div class="muted" id="sidebarStats" style="margin-top:auto; padding:8px; border-top:1px solid var(--border); font-size:11px;">Загрузка...</div>
+</aside>
+
+<div class="main-shell">
+  <header class="topbar">
+    <div>
+      <div id="pageTitle" class="topbar-title">Обзор DocVault</div>
+      <div id="stats" class="muted">Загрузка статистики...</div>
+    </div>
     <div class="row">
-      <input type="file" id="fileInput" multiple />
-      <select id="uploadTopic"><option value="">Автосортировка</option></select>
-      <label class="muted" title="Скрыть от облачных AI-агентов через MCP; видно только в Web UI и доверенном оффлайн-MCP"><input type="checkbox" id="uploadPrivate" /> Приватный (local_only)</label>
-      <button onclick="uploadSelectedFiles()">Загрузить файлы (PDF / Office / .xls / .rtf / EML / ZIP)</button>
-      <button class="sec" onclick="scanInboxes()">Сканировать INBOX</button>
-      <span id="uploadStatus" class="muted">Или перетащите пачку файлов сюда / положите в INBOX_DROP_HERE/ (_PRIVATE/ для личных) или data/inbox/</span>
+      <a class="btn-link" href="/api/export/registry.xlsx" download="docvault_registry.xlsx">Реестр .xlsx</a>
+      <a class="btn-link" href="/api/export/registry.csv" download="docvault_registry.csv">Реестр .csv</a>
+      <button class="sec mini" onclick="exportObsidian()">Граф Obsidian</button>
+      <button class="sec mini" onclick="checkIntegrity()">Целостность</button>
+      <button class="sec mini" onclick="runBackup()">Бэкап БД</button>
+      <button class="bad mini" onclick="safeEject()">Извлечь флешку</button>
+      <label class="muted">LLM:</label>
+      <select id="profileSelect" onchange="switchProfile()"></select>
+      <button id="themeBtn" class="sec mini" onclick="toggleTheme()" title="Переключить тему">☀️</button>
     </div>
-  </div>
+  </header>
 
-  <div class="tabs" style="margin-bottom: 14px;">
-    <button id="tabbtn-docs" onclick="showTab('docs')">Документы и Markdown</button>
-    <button id="tabbtn-graph" class="sec" onclick="showTab('graph')">Граф связей</button>
-    <button id="tabbtn-tags" class="sec" onclick="showTab('tags')">Теги и правила</button>
-    <button id="tabbtn-search" class="sec" onclick="showTab('search')">Поиск (Теги / Смысл)</button>
-    <button id="tabbtn-quarantine" class="sec" onclick="showTab('quarantine')">Карантин <span id="qBadge"></span></button>
-    <button id="tabbtn-memory" class="sec" onclick="showTab('memory')">Общая память</button>
-    <button id="tabbtn-events" class="sec" onclick="showTab('events')">Встречи и Заметки</button>
-    <button id="tabbtn-chat" class="sec" onclick="showTab('chat')">Локальный чат</button>
-    <button id="tabbtn-history" class="sec" onclick="showTab('history')">История</button>
-    <button id="tabbtn-connect" class="sec" onclick="showTab('connect')">Подключить агента (MCP)</button>
-  </div>
+  <main class="content">
+    <div id="banner" class="warn" style="display:none;"></div>
+    <div id="ejectBanner" class="okbanner" style="display:none;"></div>
 
-  <div id="tab-docs" class="card">
-    <div class="row" style="margin-bottom: 12px;">
-      <select id="topicFilter" onchange="loadDocs()"><option value="">Все темы</option></select>
-      <button class="sec" onclick="loadDocs()">Обновить</button>
-    </div>
-    <div id="docsList"></div>
-    <div id="docDetail" style="margin-top:16px;"></div>
-  </div>
-
-  <div id="tab-graph" class="card" style="display:none;">
-    <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+    <div id="dropZone" class="dropzone">
       <div class="row">
-        <select id="graphTopicFilter" onchange="loadGraph()"><option value="">Все темы</option></select>
-        <select id="graphRelFilter" onchange="loadGraph()"><option value="">Все типы связей</option></select>
-        <button class="sec" onclick="loadGraph()">Обновить граф</button>
-        <button onclick="rebuildSemanticRelations()">Пересчитать смысловые связи</button>
+        <input type="file" id="fileInput" multiple />
+        <select id="uploadTopic"><option value="">Автосортировка по теме</option></select>
+        <label class="muted" title="Скрыть от облачных AI-агентов через MCP; видно только в DocVault UI и оффлайн-MCP"><input type="checkbox" id="uploadPrivate" /> Личный (local_only)</label>
+        <button onclick="uploadSelectedFiles()">Загрузить файлы</button>
+        <button class="sec" onclick="scanInboxes()">Сканировать INBOX</button>
+        <span id="uploadStatus" class="muted">Перетащите PDF / Office / .xls / .rtf / .ics / EML / ZIP или кладите в INBOX_DROP_HERE/ (_PRIVATE/ для личных)</span>
       </div>
-      <div id="graphStats" class="muted">Загрузка графа...</div>
     </div>
-    <div style="background:#0b1220; border:1px solid #334155; border-radius:8px; overflow:hidden;">
-      <svg id="graphSvg" viewBox="0 0 960 520" style="width:100%; height:480px; display:block;"></svg>
-    </div>
-    <div id="graphNodeDetail" class="subcard" style="margin-top:12px;">
-      <span class="muted">Нажмите на любой узел графа, чтобы увидеть его связи и открыть документ.</span>
-    </div>
-    <div class="subcard" style="margin-top:10px;">
-      <strong>Связи между документами (<span id="graphEdgesCount">0</span>):</strong>
-      <div id="graphEdgesList" class="muted" style="max-height:220px; overflow-y:auto; margin-top:6px;"></div>
-    </div>
-  </div>
 
-  <div id="tab-tags" class="card" style="display:none;">
-    <div class="row" style="justify-content:space-between; margin-bottom:12px;">
-      <h3 style="margin:0;">Динамические теги документов и таблиц</h3>
-      <button onclick="recheckAllTags()">Перепроверить старые теги по архиву</button>
-    </div>
-    <div class="subcard">
-      <strong>+ Новый тип тега (можно без Regex — по примеру или по колонкам таблиц):</strong>
-      <div class="row" style="margin-top:8px;">
-        <input id="newDefType" placeholder="Код (латиницей, напр. project_code)" style="width:190px;" />
-        <input id="newDefLabel" placeholder="Название (напр. Код проекта)" style="width:180px;" />
-        <input id="newDefExample" placeholder="Пример (напр. КД-2026-15)" style="width:180px;" />
-        <input id="newDefRegex" placeholder="Regex (заполнится сам или вручную)" style="flex:1; min-width:180px;" />
-        <input id="newDefHints" placeholder="Колонки таблиц (через запятую)" style="flex:1; min-width:180px;" />
-        <label class="muted"><input type="checkbox" id="newDefLink" checked /> Связывать документы</label>
-        <button class="sec" onclick="previewTagDef()">Предпросмотр</button>
-        <button onclick="createTagDef()">Создать и просканировать</button>
-      </div>
-      <div id="tagDefStatus" class="muted" style="margin-top:8px;"></div>
-      <div id="tagPreviewBox" class="muted" style="margin-top:6px;"></div>
-    </div>
-    <div class="subcard">
-      <strong>Активные правила тегов:</strong>
-      <div id="tagDefsList" class="muted" style="margin-top:6px;"></div>
-    </div>
-    <div class="subcard">
-      <div class="row" style="margin-bottom:10px;">
-        <strong>Проверка тегов:</strong>
-        <select id="tagFilterStatus" onchange="loadAllTags()">
-          <option value="">Все статусы</option>
-          <option value="needs_review">Требуют проверки (needs_review)</option>
-          <option value="auto">Авто (auto)</option>
-          <option value="verified">Подтверждены (verified)</option>
-          <option value="rejected">Отклонены (rejected)</option>
-        </select>
-        <select id="tagFilterType" onchange="loadAllTags()"><option value="">Все типы</option></select>
-        <label class="muted"><input type="checkbox" id="tagOnlyTables" onchange="loadAllTags()" /> Только из таблиц</label>
-        <button class="sec mini" onclick="loadAllTags()">Обновить</button>
-      </div>
-      <div id="allTagsList"></div>
-    </div>
-  </div>
-
-  <div id="tab-search" class="card" style="display:none;">
-    <div class="row" style="margin-bottom:12px;">
-      <input id="searchQuery" style="flex:1;" placeholder="Телефон (+7...), ИНН, БИК, артикул, номер договора или смысловой запрос..." />
-      <button onclick="runExact()">Точный поиск</button>
-      <button class="sec" onclick="runHybrid()">Смысловой + Гибрид</button>
-    </div>
-    <div id="searchResults"></div>
-  </div>
-
-  <div id="tab-quarantine" class="card" style="display:none;">
-    <div class="row" style="justify-content:space-between; margin-bottom:12px;">
-      <h3 style="margin:0;">Карантин (битые или запароленные файлы)</h3>
-      <button class="sec mini" onclick="loadQuarantine()">Обновить</button>
-    </div>
-    <div id="quarantineList" class="muted">Загрузка...</div>
-  </div>
-
-  <div id="tab-memory" class="card" style="display:none;">
-    <div class="row" style="margin-bottom:12px;">
-      <input id="memTopic" placeholder="Тема" style="width:160px;" />
-      <input id="memFact" placeholder="Сохранить факт в общую память..." style="flex:1;" />
-      <button onclick="saveMemory()">Сохранить</button>
-    </div>
-    <div id="memoryList"></div>
-  </div>
-
-  <div id="tab-chat" class="card" style="display:none;">
-    <div class="row" style="margin-bottom:12px;">
-      <input id="chatInput" style="flex:1;" placeholder="Задать вопрос по документам..." />
-      <button onclick="sendChat()">Спросить</button>
-    </div>
-    <div id="chatOutput"></div>
-  </div>
-
-  <div id="tab-history" class="card" style="display:none;">
-    <div class="subcard">
-      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-        <strong>Журнал логов (<span id="logDirLabel">data/logs/</span>)</strong>
-        <div class="row">
-          <select id="logFileSelect" onchange="loadLogs()">
-            <option value="harness.log">harness.log</option>
-            <option value="install.log">install.log</option>
-            <option value="llama_server.log">llama_server.log</option>
-          </select>
-          <button class="sec mini" onclick="loadLogs()">Обновить логи</button>
+    <section id="tab-overview">
+      <div id="kpiGrid" class="kpi-grid"></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <strong>Ближайшие визиты и дедлайны</strong>
+            <button class="sec mini" onclick="showTab('events')">Все события →</button>
+          </div>
+          <div id="ovEvents"></div>
+        </div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <strong>Свежая память</strong>
+            <button class="sec mini" onclick="showTab('memory')">Вся память →</button>
+          </div>
+          <div id="ovMemory"></div>
         </div>
       </div>
-      <pre id="logsBox" style="max-height:240px; overflow-y:auto;">Загрузка логов...</pre>
-    </div>
-    <h4 style="margin:12px 0 8px;">Аудит-история БД</h4>
-    <div id="historyList"></div>
-  </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <strong>Ожидают глубокого анализа / недавние документы</strong>
+            <button class="sec mini" onclick="showTab('docs')">Все документы →</button>
+          </div>
+          <div id="ovDocs"></div>
+        </div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+            <strong>Хранилище, оригиналы и приватность</strong>
+            <button class="sec mini" onclick="showTab('private')">Личный раздел →</button>
+          </div>
+          <div id="ovPaths" class="muted"></div>
+        </div>
+      </div>
+    </section>
 
-  <div id="tab-events" class="card" style="display:none;">
-    <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-      <h3 style="margin:0;">Встречи, визиты к врачу, дедлайны и быстрые заметки</h3>
-      <a class="btn-link" href="/api/events/calendar.ics" download="harness_events.ics">Скачать календарь (.ics)</a>
-    </div>
-    <div class="subcard">
-      <strong>+ Запланировать визит / встречу / дедлайн:</strong>
-      <div class="row" style="margin-top:8px;">
-        <input id="evTitle" placeholder="Название (напр. Визит к Dr. Müller)" style="flex:1; min-width:200px;" />
-        <input id="evDate" type="date" />
-        <input id="evTime" placeholder="14:30" style="width:80px;" />
-        <select id="evCategory">
-          <option value="doctor">Врач</option>
-          <option value="meeting">Встреча</option>
-          <option value="deadline">Дедлайн</option>
-          <option value="call">Звонок</option>
+    <section id="tab-docs" class="card" style="display:none;">
+      <div class="row" style="margin-bottom: 12px;">
+        <select id="topicFilter" onchange="loadDocs()"><option value="">Все темы</option></select>
+        <select id="docPrivacyFilter" onchange="loadDocs()">
+          <option value="">Любая приватность</option>
+          <option value="standard">Только обычные (standard)</option>
+          <option value="local_only">Только личные (local_only)</option>
         </select>
-        <input id="evPlace" placeholder="Адрес / клиника" style="width:180px;" />
-        <button onclick="addEvent()">Добавить событие</button>
+        <input id="docTextFilter" oninput="renderDocsList()" placeholder="Фильтр по имени файла или описанию..." style="flex:1; min-width:200px;" />
+        <button class="sec" onclick="loadDocs()">Обновить</button>
       </div>
-    </div>
-    <div class="subcard">
-      <strong>+ Быстрая заметка без файла (сразу индексируется и связывается):</strong>
-      <div class="row" style="margin-top:8px;">
-        <input id="qnTitle" placeholder="Заголовок заметки" style="width:220px;" />
-        <input id="qnTopic" placeholder="Тема (напр. Медицина/Врачи)" value="Заметки" style="width:190px;" />
-        <input id="qnContent" placeholder="Текст заметки, телефоны, назначения..." style="flex:1; min-width:240px;" />
-        <button onclick="createQuickNote()">Сохранить заметку</button>
-      </div>
-    </div>
-    <div id="eventsList" style="margin-top:10px;"></div>
-  </div>
+      <div id="docsList"></div>
+      <div id="docDetail" style="margin-top:16px;"></div>
+    </section>
 
-  <div id="tab-connect" class="card" style="display:none;">
-    <h3 style="margin-top:0;">Подключение AI-агента (MCP)</h3>
-    <div id="connectBox" class="muted">Загрузка конфигурации...</div>
-  </div>
+    <section id="tab-private" style="display:none;">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <h3 style="margin:0 0 4px;">Личное пространство (<code>local_only</code>)</h3>
+            <div id="privStatusLine" class="muted">Загрузка статуса защиты...</div>
+          </div>
+          <div class="row">
+            <button class="sec mini" onclick="document.getElementById('uploadPrivate').checked=true; document.getElementById('fileInput').click()">+ Загрузить личный файл</button>
+            <button class="sec mini" onclick="loadPrivateVault()">Обновить</button>
+          </div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <strong>Приватные документы (<code>local_only</code>)</strong>
+          <div id="privDocsList" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <strong>Личная память (<code>local_only</code>)</strong>
+          <div class="row" style="margin:8px 0;">
+            <input id="privMemTopic" placeholder="Тема" value="Личное" style="width:120px;" />
+            <input id="privMemFact" placeholder="Добавить личный факт..." style="flex:1;" />
+            <button class="mini" onclick="savePrivateMemory()">Сохранить</button>
+          </div>
+          <div id="privMemList"></div>
+        </div>
+      </div>
+      <div class="card">
+        <strong>Личные визиты, заметки и дедлайны (<code>local_only</code>)</strong>
+        <div id="privEventsList" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <section id="tab-graph" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <div class="row">
+          <select id="graphTopicFilter" onchange="loadGraph()"><option value="">Все темы</option></select>
+          <select id="graphRelFilter" onchange="loadGraph()"><option value="">Все типы связей</option></select>
+          <button class="sec mini" onclick="loadGraph()">Обновить</button>
+          <button class="mini" onclick="rebuildSemanticRelations()">Пересчитать смысловые связи</button>
+        </div>
+        <div class="row">
+          <button class="sec mini" onclick="graphZoom(1.2)">+ Зум</button>
+          <button class="sec mini" onclick="graphZoom(0.83)">− Зум</button>
+          <button class="sec mini" onclick="graphReset()">Сброс</button>
+          <span id="graphStats" class="muted">Загрузка графа...</span>
+        </div>
+      </div>
+      <div id="graphLegend" class="row muted" style="margin-bottom:8px; font-size:12px;"></div>
+      <div class="graph-stage">
+        <svg id="graphSvg" viewBox="0 0 960 520" style="width:100%; height:480px; display:block; cursor:grab;"></svg>
+      </div>
+      <div id="graphNodeDetail" class="subcard" style="margin-top:12px;">
+        <span class="muted">Нажмите на любой узел графа (или перетащите поле мышкой / крутите колёсико для зума), чтобы увидеть связи, память, события и открыть оригинал.</span>
+      </div>
+      <div class="subcard" style="margin-top:10px;">
+        <strong>Связи между документами (<span id="graphEdgesCount">0</span>):</strong>
+        <div id="graphEdgesList" class="muted" style="max-height:220px; overflow-y:auto; margin-top:6px;"></div>
+      </div>
+    </section>
+
+    <section id="tab-memory" class="card" style="display:none;">
+      <div class="subcard" style="margin-top:0; margin-bottom:12px;">
+        <strong>+ Новая запись в общую память</strong>
+        <div class="row" style="margin-top:8px;">
+          <input id="memTopic" placeholder="Тема" style="width:140px;" />
+          <select id="memDocSelect" style="max-width:220px;"><option value="">Без привязки к файлу</option></select>
+          <input id="memFact" placeholder="Факт, решение, договорённость, реквизит..." style="flex:1; min-width:220px;" />
+          <label class="muted"><input type="checkbox" id="memPrivate" /> Личное (local_only)</label>
+          <button onclick="saveMemory()">Сохранить</button>
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:12px;">
+        <input id="memSearchInput" placeholder="Поиск по памяти (смысл + текст)..." style="flex:1; min-width:200px;" />
+        <select id="memFilterPrivacy" onchange="loadMemory()">
+          <option value="">Вся память</option>
+          <option value="standard">Только обычная</option>
+          <option value="local_only">Только личная (local_only)</option>
+        </select>
+        <button class="sec" onclick="loadMemory()">Найти / Обновить</button>
+      </div>
+      <div id="memoryList"></div>
+    </section>
+
+    <section id="tab-events" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h3 style="margin:0;">Встречи, визиты к врачу, дедлайны и быстрые заметки</h3>
+        <a class="btn-link" href="/api/events/calendar.ics" download="docvault_events.ics">Скачать календарь (.ics)</a>
+      </div>
+      <div class="subcard">
+        <strong>+ Запланировать визит / встречу / дедлайн:</strong>
+        <div class="row" style="margin-top:8px;">
+          <input id="evTitle" placeholder="Название (напр. Визит к Dr. Müller)" style="flex:1; min-width:200px;" />
+          <input id="evDate" type="date" />
+          <input id="evTime" placeholder="14:30" style="width:80px;" />
+          <select id="evCategory">
+            <option value="doctor">Врач</option>
+            <option value="meeting">Встреча</option>
+            <option value="deadline">Дедлайн</option>
+            <option value="call">Звонок</option>
+          </select>
+          <input id="evPlace" placeholder="Адрес / клиника" style="width:170px;" />
+          <select id="evDocSelect" style="max-width:200px;"><option value="">Без файла</option></select>
+          <label class="muted"><input type="checkbox" id="evPrivate" /> Личное</label>
+          <button onclick="addEvent()">Добавить событие</button>
+        </div>
+      </div>
+      <div class="subcard">
+        <strong>+ Быстрая заметка без файла (сразу индексируется и связывается):</strong>
+        <div class="row" style="margin-top:8px;">
+          <input id="qnTitle" placeholder="Заголовок заметки" style="width:200px;" />
+          <input id="qnTopic" placeholder="Тема (напр. Медицина/Врачи)" value="Заметки" style="width:180px;" />
+          <input id="qnContent" placeholder="Текст заметки, телефоны, назначения..." style="flex:1; min-width:220px;" />
+          <label class="muted"><input type="checkbox" id="qnPrivate" /> Личное</label>
+          <button onclick="createQuickNote()">Сохранить заметку</button>
+        </div>
+      </div>
+      <div id="eventsList" style="margin-top:12px;"></div>
+    </section>
+
+    <section id="tab-search" class="card" style="display:none;">
+      <div class="row" style="margin-bottom:10px;">
+        <input id="searchQuery" style="flex:1; min-width:240px;" placeholder="Телефон (+7...), ИНН, IBAN, номер договора или смысловой запрос..." />
+        <button onclick="runExact()">Точный поиск</button>
+        <button class="sec" onclick="runHybrid()">Смысловой + Гибрид</button>
+      </div>
+      <div class="row" style="margin-bottom:12px;">
+        <span class="muted">По датам:</span>
+        <input id="searchDateFrom" type="date" />
+        <span class="muted">—</span>
+        <input id="searchDateTo" type="date" />
+        <button class="sec mini" onclick="runByDate()">Найти по датам</button>
+      </div>
+      <div id="searchResults"></div>
+    </section>
+
+    <section id="tab-tags" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+        <h3 style="margin:0;">Динамические теги документов и таблиц</h3>
+        <button onclick="recheckAllTags()">Перепроверить старые теги по архиву</button>
+      </div>
+      <div class="subcard">
+        <strong>+ Новый тип тега (можно без Regex — по примеру или по колонкам таблиц):</strong>
+        <div class="row" style="margin-top:8px;">
+          <input id="newDefType" placeholder="Код (латиницей, напр. project_code)" style="width:180px;" />
+          <input id="newDefLabel" placeholder="Название (напр. Код проекта)" style="width:170px;" />
+          <input id="newDefExample" placeholder="Пример (напр. КД-2026-15)" style="width:170px;" />
+          <input id="newDefRegex" placeholder="Regex (заполнится сам или вручную)" style="flex:1; min-width:170px;" />
+          <input id="newDefHints" placeholder="Колонки таблиц (через запятую)" style="flex:1; min-width:170px;" />
+          <label class="muted"><input type="checkbox" id="newDefLink" checked /> Связывать документы</label>
+          <button class="sec" onclick="previewTagDef()">Предпросмотр</button>
+          <button onclick="createTagDef()">Создать и просканировать</button>
+        </div>
+        <div id="tagDefStatus" class="muted" style="margin-top:8px;"></div>
+        <div id="tagPreviewBox" class="muted" style="margin-top:6px;"></div>
+      </div>
+      <div class="subcard">
+        <strong>Активные правила тегов:</strong>
+        <div id="tagDefsList" class="muted" style="margin-top:6px;"></div>
+      </div>
+      <div class="subcard">
+        <div class="row" style="margin-bottom:10px;">
+          <strong>Проверка тегов:</strong>
+          <select id="tagFilterStatus" onchange="loadAllTags()">
+            <option value="">Все статусы</option>
+            <option value="needs_review">Требуют проверки (needs_review)</option>
+            <option value="auto">Авто (auto)</option>
+            <option value="verified">Подтверждены (verified)</option>
+            <option value="rejected">Отклонены (rejected)</option>
+          </select>
+          <select id="tagFilterType" onchange="loadAllTags()"><option value="">Все типы</option></select>
+          <label class="muted"><input type="checkbox" id="tagOnlyTables" onchange="loadAllTags()" /> Только из таблиц</label>
+          <button class="sec mini" onclick="loadAllTags()">Обновить</button>
+        </div>
+        <div id="allTagsList"></div>
+      </div>
+    </section>
+
+    <section id="tab-chat" class="card" style="display:none;">
+      <div class="row" style="margin-bottom:12px;">
+        <input id="chatInput" style="flex:1;" placeholder="Задать вопрос локальной или подключённой LLM по документам..." />
+        <button onclick="sendChat()">Спросить</button>
+      </div>
+      <div id="chatOutput"></div>
+    </section>
+
+    <section id="tab-quarantine" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+        <h3 style="margin:0;">Карантин (битые или запароленные файлы)</h3>
+        <button class="sec mini" onclick="loadQuarantine()">Обновить</button>
+      </div>
+      <div id="quarantineList" class="muted">Загрузка...</div>
+    </section>
+
+    <section id="tab-history" class="card" style="display:none;">
+      <div class="subcard" style="margin-top:0;">
+        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+          <strong>Журнал логов (<span id="logDirLabel">data/logs/</span>)</strong>
+          <div class="row">
+            <select id="logFileSelect" onchange="loadLogs()">
+              <option value="harness.log">harness.log</option>
+              <option value="install.log">install.log</option>
+              <option value="llama_server.log">llama_server.log</option>
+            </select>
+            <button class="sec mini" onclick="loadLogs()">Обновить логи</button>
+          </div>
+        </div>
+        <pre id="logsBox" style="max-height:240px; overflow-y:auto;">Загрузка логов...</pre>
+      </div>
+      <h4 style="margin:14px 0 8px;">Аудит-история БД</h4>
+      <div id="historyList"></div>
+    </section>
+
+    <section id="tab-connect" class="card" style="display:none;">
+      <h3 style="margin-top:0;">Подключение AI-агента к DocVault (MCP)</h3>
+      <div id="connectBox" class="muted">Загрузка конфигурации...</div>
+    </section>
+  </main>
 </div>
 
+<div id="toastStack" class="toast-stack"></div>
+
 <script>
+const TAB_IDS = ['overview','docs','private','graph','memory','events','search','tags','chat','quarantine','history','connect'];
+const TAB_TITLES = {
+  overview: 'Обзор DocVault',
+  docs: 'Документы, Оригиналы и Markdown',
+  private: 'Личное пространство (local_only)',
+  graph: 'Интерактивный граф связей',
+  memory: 'Общая память между агентами',
+  events: 'Встречи, визиты и быстрые заметки',
+  search: 'Поиск (Точный / Смысл / Даты)',
+  tags: 'Динамические теги и правила',
+  chat: 'Локальный чат по архиву',
+  quarantine: 'Карантин файлов',
+  history: 'История аудита и логи',
+  connect: 'Подключение агента (MCP)',
+};
 let CURRENT_DOC = null;
 let CURRENT_MD_MODE = 'rendered';
 let CURRENT_HL = '';
 let CURRENT_FOCUS_PAGE = null;
 let TOPICS_LIST = [];
+let DOCS_CACHE = [];
+let GRAPH_CACHE = { nodes: [], edges: [] };
+let GRAPH_POS = {};
+let GRAPH_SELECTED = null;
+let GRAPH_VIEW = { x: 0, y: 0, w: 960, h: 520 };
+let GRAPH_DRAG = null;
 
 function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function showToast(msg, kind = 'info') {
+  const stack = document.getElementById('toastStack');
+  if (!stack) return;
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  const btn = document.getElementById('themeBtn');
+  if (btn) btn.textContent = theme === 'light' ? '🌙' : '☀️';
+  try { localStorage.setItem('docvault_theme', theme); } catch (_) {}
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'light' ? 'dark' : 'light');
 }
 function badge(tier) {
   if (!tier) return '';
@@ -1426,6 +1915,16 @@ function extraBadges(d) {
   if (d.needs_vlm_pages_count > 0) out += `<span class="badge badge-vlm">VLM стр: ${d.needs_vlm_pages_count}</span>`;
   return out;
 }
+function docLinksBar(docId, pageNum) {
+  if (!docId) return '';
+  const pg = pageNum || 1;
+  return `
+    <span class="row" style="gap:6px; display:inline-flex;">
+      <button class="sec mini" onclick="openDoc('${esc(docId)}', ${pageNum ? pg : 'null'})">Открыть${pageNum ? ' стр.' + pg : ''}</button>
+      <a class="btn-link" href="/api/documents/${encodeURIComponent(docId)}/original?inline=1" target="_blank">Оригинал</a>
+      <button class="sec mini" onclick="focusInGraph('${esc(docId)}')">В графе</button>
+    </span>`;
+}
 function applyHighlight(escapedHtml) {
   if (!CURRENT_HL || CURRENT_HL.length < 2) return escapedHtml;
   const target = esc(CURRENT_HL).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
@@ -1442,7 +1941,7 @@ function renderSimpleMarkdown(md) {
     const raw = lines[i];
     const trim = raw.trim();
     if (trim.startsWith('<!--')) {
-      html += `<div class="muted" style="margin-top:10px; border-top:1px dashed #334155; padding-top:6px;">${esc(trim.replace(/<!--|-->/g, '').trim())}</div>`;
+      html += `<div class="muted" style="margin-top:10px; border-top:1px dashed var(--border); padding-top:6px;">${esc(trim.replace(/<!--|-->/g, '').trim())}</div>`;
       i++;
       continue;
     }
@@ -1481,11 +1980,17 @@ function renderSimpleMarkdown(md) {
   return html || '<div class="muted">Пустой Markdown</div>';
 }
 function showTab(name) {
-  for (const t of ['docs','graph','tags','search','quarantine','memory','events','chat','history','connect']) {
-    document.getElementById('tab-'+t).style.display = (t === name) ? 'block' : 'none';
-    const btn = document.getElementById('tabbtn-'+t);
-    if (btn) btn.classList.toggle('sec', t !== name);
+  for (const t of TAB_IDS) {
+    const sec = document.getElementById('tab-' + t);
+    if (sec) sec.style.display = (t === name) ? 'block' : 'none';
+    const btn = document.getElementById('tabbtn-' + t);
+    if (btn) btn.classList.toggle('active', t === name);
   }
+  const pt = document.getElementById('pageTitle');
+  if (pt) pt.textContent = TAB_TITLES[name] || 'DocVault';
+  if (name === 'overview') loadOverview();
+  if (name === 'docs') loadDocs();
+  if (name === 'private') loadPrivateVault();
   if (name === 'graph') loadGraph();
   if (name === 'tags') { loadTagDefs(); loadAllTags(); }
   if (name === 'quarantine') loadQuarantine();
@@ -1494,57 +1999,140 @@ function showTab(name) {
   if (name === 'history') loadHistory();
   if (name === 'connect') loadConnectInfo();
 }
+function populateDocSelects() {
+  const opts = `<option value="">Без привязки к файлу</option>` +
+    DOCS_CACHE.map(d => `<option value="${esc(d.doc_id)}">${esc(d.filename)} [${esc(d.topic)}]</option>`).join('');
+  for (const id of ['memDocSelect', 'evDocSelect']) {
+    const el = document.getElementById(id);
+    if (el) {
+      const prev = el.value;
+      el.innerHTML = opts;
+      el.value = prev;
+    }
+  }
+}
 async function loadStatus() {
   const s = await (await fetch('/api/status')).json();
   TOPICS_LIST = s.topics || [];
+  const st = s.stats || {};
   document.getElementById('stats').innerText =
-    `Документов: ${s.stats.documents} | Страниц: ${s.stats.pages} | Таблиц: ${s.stats.tables} | Тегов: ${s.stats.tags || 0} (проверить: ${s.stats.tags_needs_review || 0}) | Связей: ${s.stats.relations} | VLM-стр: ${s.stats.needs_vlm_pages}`;
-  document.getElementById('qBadge').innerText = s.quarantine_count > 0 ? `(${s.quarantine_count})` : '';
+    `Документов: ${st.documents} | Личных: ${st.local_only_docs || 0} | Память: ${st.memories || 0} | События: ${st.events_planned || 0} | Связи: ${st.relations || 0}`;
+  document.getElementById('sidebarStats').innerHTML =
+    `Реранкер: <b>${s.reranker_enabled ? 'ВКЛ' : 'ВЫКЛ'}</b><br/>` +
+    `Шифрование: <b>${s.encrypt_vault ? 'AES-256' : 'ВЫКЛ'}</b><br/>` +
+    `MCP-защита: <b>${s.enforce_local_only_in_mcp ? 'cloud-safe' : 'открыто'}</b>`;
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = String(v ?? 0); };
+  setTxt('navCountDocs', st.documents || 0);
+  setTxt('navCountPrivate', st.local_only_docs || 0);
+  setTxt('navCountGraph', st.relations || 0);
+  setTxt('navCountMemory', st.memories || 0);
+  setTxt('navCountEvents', st.events_planned || 0);
+  setTxt('navCountTags', st.tags || 0);
+  setTxt('qBadge', s.quarantine_count || 0);
+
   const sel = document.getElementById('profileSelect');
   sel.innerHTML = s.available_profiles.map(p => `<option value="${esc(p)}" ${p===s.active_profile?'selected':''}>${esc(p)}</option>`).join('');
   const tf = document.getElementById('topicFilter');
-  const cur = tf.value;
-  tf.innerHTML = `<option value="">Все темы</option>` + TOPICS_LIST.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
-  tf.value = cur;
+  if (tf) {
+    const cur = tf.value;
+    tf.innerHTML = `<option value="">Все темы</option>` + TOPICS_LIST.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+    tf.value = cur;
+  }
   const ut = document.getElementById('uploadTopic');
   if (ut) {
     const ucur = ut.value;
-    ut.innerHTML = `<option value="">Автосортировка</option>` + TOPICS_LIST.filter(t => t !== 'Без_темы').map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+    ut.innerHTML = `<option value="">Автосортировка по теме</option>` + TOPICS_LIST.filter(t => t !== 'Без_темы').map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
     ut.value = ucur;
   }
   if (s.pending_inbox_files > 0) {
-    document.getElementById('uploadStatus').innerText = `Во входящих папках (INBOX_DROP_HERE/ и data/inbox/) ждут файлы: ${s.pending_inbox_files} шт. — нажмите «Сканировать INBOX».`;
+    document.getElementById('uploadStatus').innerText = `Во входящих папках ждут файлы: ${s.pending_inbox_files} шт. — нажмите «Сканировать INBOX».`;
   }
   const b = document.getElementById('banner');
   if (s.quality_warning) { b.style.display = 'block'; b.innerText = `[${s.quality_tier}] ${s.quality_warning}`; }
   else { b.style.display = 'none'; }
+  window._STATUS_CACHE = s;
+  return s;
+}
+async function loadOverview() {
+  const [s, events, mems, docs] = await Promise.all([
+    loadStatus(),
+    fetch('/api/events?days_ahead=30').then(r => r.json()),
+    fetch('/api/memory?limit=6').then(r => r.json()),
+    fetch('/api/documents').then(r => r.json()),
+  ]);
+  DOCS_CACHE = docs;
+  populateDocSelects();
+  const st = s.stats || {};
+  document.getElementById('kpiGrid').innerHTML = `
+    <div class="kpi" onclick="showTab('docs')"><div class="kpi-lbl">Всего документов</div><div class="kpi-val">${st.documents || 0}</div></div>
+    <div class="kpi" onclick="showTab('private')"><div class="kpi-lbl">Личные (local_only)</div><div class="kpi-val" style="color:var(--bad);">${st.local_only_docs || 0}</div></div>
+    <div class="kpi" onclick="showTab('memory')"><div class="kpi-lbl">Факты памяти</div><div class="kpi-val" style="color:var(--cyan);">${st.memories || 0}</div></div>
+    <div class="kpi" onclick="showTab('events')"><div class="kpi-lbl">Ближайшие визиты</div><div class="kpi-val" style="color:var(--ok);">${st.events_planned || 0}</div></div>
+    <div class="kpi" onclick="showTab('graph')"><div class="kpi-lbl">Связи в графе</div><div class="kpi-val" style="color:var(--accent);">${st.relations || 0}</div></div>
+  `;
+  document.getElementById('ovEvents').innerHTML = (events || []).slice(0, 5).map(e => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>${esc(e.event_date)} ${esc(e.event_time || '')}</strong> — ${esc(e.title)} <span class="tag">${esc(e.category)}</span> ${e.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''}</div>
+        ${docLinksBar(e.doc_id, null)}
+      </div>
+      ${e.location || e.person_or_org ? `<div class="muted" style="margin-top:4px;">${esc(e.person_or_org || '')} ${esc(e.location || '')}</div>` : ''}
+    </div>
+  `).join('') || '<div class="muted">Нет запланированных событий на ближайшие 30 дней.</div>';
+
+  document.getElementById('ovMemory').innerHTML = (mems || []).slice(0, 5).map(m => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>[${esc(m.topic)}]</strong> ${m.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''} ${badge(m.quality_tier)}</div>
+        ${docLinksBar(m.doc_id, null)}
+      </div>
+      <div style="margin-top:5px;">${esc(m.fact)}</div>
+    </div>
+  `).join('') || '<div class="muted">Память пока пуста.</div>';
+
+  document.getElementById('ovDocs').innerHTML = (docs || []).slice(0, 6).map(d => `
+    <div class="doc-item" onclick="openDoc('${esc(d.doc_id)}')">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>${esc(d.filename)}</strong> <span class="muted">· ${esc(d.topic)}</span> ${badge(d.quality_tier)} ${extraBadges(d)}</div>
+        <a class="btn-link" onclick="event.stopPropagation()" href="/api/documents/${encodeURIComponent(d.doc_id)}/original?inline=1" target="_blank">Оригинал</a>
+      </div>
+      <div class="muted">${esc(d.summary || 'Ожидает анализа')}</div>
+    </div>
+  `).join('') || '<div class="muted">Архив пуст — загрузите файлы вверху.</div>';
+
+  document.getElementById('ovPaths').innerHTML = `
+    <div style="margin-bottom:6px;">• <strong>Обычный импорт:</strong> <code>${esc((s.inbox_dirs || []).join(' | '))}</code></div>
+    <div style="margin-bottom:6px;">• <strong>Приватный импорт (сразу local_only):</strong> <code>${esc(s.private_inbox_dir || 'INBOX_DROP_HERE/_PRIVATE')}</code></div>
+    <div style="margin-bottom:6px;">• <strong>Оригиналы (неприкосновенные):</strong> <code>${esc(s.originals_dir || 'data/originals')}</code></div>
+    <div style="margin-bottom:6px;">• <strong>Отсортированный архив:</strong> <code>${esc(s.archive_dir || 'data/archive')}</code></div>
+    <div>• <strong>Граф Obsidian:</strong> <code>${esc(s.obsidian_export_dir || 'data/obsidian_vault')}</code></div>
+  `;
 }
 async function runBackup() {
   const res = await (await fetch('/api/backup', {method:'POST'})).json();
-  alert('WAL сброшен, резервная копия создана: ' + res.backup_path);
+  showToast('WAL сброшен, бэкап создан: ' + res.backup_path, 'ok');
 }
 async function checkIntegrity() {
   const r = await (await fetch('/api/integrity')).json();
-  alert([
-    `Целостность: ${r.ok ? 'OK' : 'ОШИБКА'}`,
-    `SQLite PRAGMA: ${r.integrity_check} | FK нарушений: ${r.fk_violations}`,
-    `Документов: ${r.documents} | Страниц: ${r.pages} (FTS5: ${r.pages_fts}, триграммы: ${r.pages_fts_trigram}, vec: ${r.vec_pages ?? '-'})`,
-    `Потерянных файлов на диске: ${(r.missing_files || []).length}`
-  ].join('\\n'));
+  showToast(
+    `Целостность: ${r.ok ? 'OK' : 'ОШИБКА'} | Документов: ${r.documents} | Страниц: ${r.pages} | Потеряно файлов: ${(r.missing_files || []).length}`,
+    r.ok ? 'ok' : 'err'
+  );
 }
 async function exportObsidian() {
   const res = await (await fetch('/api/export/obsidian', {method:'POST'})).json();
-  alert(`Граф Obsidian обновлён: ${res.documents_exported} док., ${res.links_written} связей.\\nПапка: ${res.vault_dir}`);
+  showToast(`Граф Obsidian обновлён: ${res.documents_exported} док., ${res.links_written} связей.`, 'ok');
 }
 async function scanInboxes() {
   const st = document.getElementById('uploadStatus');
-  st.innerText = 'Сканирую INBOX_DROP_HERE/ и data/inbox/ ...';
+  st.innerText = 'Сканирую INBOX_DROP_HERE/ (_PRIVATE/ включительно) и data/inbox/ ...';
   const res = await (await fetch('/api/inbox/scan', {method:'POST'})).json();
   st.innerText = `Готово: обработано файлов из INBOX: ${res.processed}.`;
-  await loadStatus(); await loadDocs();
+  showToast(`INBOX отсканирован: ${res.processed} файл(ов)`, 'ok');
+  await refreshAllViews();
 }
 async function safeEject() {
-  if (!confirm('Сбросить WAL, сделать резервную копию и остановить сервер для извлечения флешки?')) return;
+  if (!confirm('Сбросить WAL, сделать резервную копию и остановить сервер для безопасного извлечения флешки?')) return;
   const res = await (await fetch('/api/eject', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -1553,11 +2141,26 @@ async function safeEject() {
   const eb = document.getElementById('ejectBanner');
   eb.style.display = 'block';
   eb.innerText = res.message + ' Бэкап: ' + res.backup_path;
+  showToast('Сервер подготовлен к извлечению флешки', 'ok');
 }
 async function switchProfile() {
   const profile = document.getElementById('profileSelect').value;
   await fetch('/api/profile', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({profile})});
   await loadStatus();
+  showToast('Профиль LLM переключён: ' + profile, 'info');
+}
+async function refreshAllViews() {
+  await loadStatus();
+  await loadDocs();
+  const active = TAB_IDS.find(t => {
+    const el = document.getElementById('tab-' + t);
+    return el && el.style.display !== 'none';
+  });
+  if (active === 'overview') await loadOverview();
+  if (active === 'private') await loadPrivateVault();
+  if (active === 'memory') await loadMemory();
+  if (active === 'events') await loadEvents();
+  if (active === 'graph') await loadGraph();
 }
 async function uploadFilesList(fileList) {
   const files = Array.from(fileList || []);
@@ -1578,7 +2181,8 @@ async function uploadFilesList(fileList) {
     if (res.status === 'ingested' || res.status === 'zip_unpacked' || res.status === 'duplicate') ok++;
   }
   st.innerText = `Готово: обработано ${files.length} файл(ов), успешно: ${ok}.`;
-  await loadStatus(); await loadDocs();
+  showToast(`Загружено файлов: ${ok} из ${files.length}`, 'ok');
+  await refreshAllViews();
 }
 function uploadSelectedFiles() {
   uploadFilesList(document.getElementById('fileInput').files);
@@ -1594,14 +2198,30 @@ function uploadSelectedFiles() {
   });
 })();
 async function loadDocs() {
-  const topic = document.getElementById('topicFilter').value;
-  const docs = await (await fetch('/api/documents?topic=' + encodeURIComponent(topic))).json();
-  document.getElementById('docsList').innerHTML = docs.map(d =>
-    `<div class="doc-item" onclick="CURRENT_HL=''; viewDoc('${esc(d.doc_id)}')">
-      <div><strong>${esc(d.filename)}</strong> — <span class="muted">${esc(d.topic)} | ${d.page_count} стр.</span> ${badge(d.quality_tier)} ${extraBadges(d)}</div>
+  const topic = document.getElementById('topicFilter') ? document.getElementById('topicFilter').value : '';
+  const priv = document.getElementById('docPrivacyFilter') ? document.getElementById('docPrivacyFilter').value : '';
+  const docs = await (await fetch('/api/documents?topic=' + encodeURIComponent(topic) + '&privacy=' + encodeURIComponent(priv))).json();
+  DOCS_CACHE = docs;
+  populateDocSelects();
+  renderDocsList();
+}
+function renderDocsList() {
+  const q = (document.getElementById('docTextFilter') ? document.getElementById('docTextFilter').value : '').trim().toLowerCase();
+  const list = q ? DOCS_CACHE.filter(d => (d.filename + ' ' + (d.summary || '') + ' ' + (d.original_filename || '')).toLowerCase().includes(q)) : DOCS_CACHE;
+  const box = document.getElementById('docsList');
+  if (!box) return;
+  box.innerHTML = list.map(d => `
+    <div class="doc-item" onclick="CURRENT_HL=''; viewDoc('${esc(d.doc_id)}')">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>${esc(d.filename)}</strong> — <span class="muted">${esc(d.topic)} · ${d.page_count} стр.</span> ${badge(d.quality_tier)} ${extraBadges(d)}</div>
+        <div class="row" onclick="event.stopPropagation()">
+          <a class="btn-link" href="/api/documents/${encodeURIComponent(d.doc_id)}/original?inline=1" target="_blank">Оригинал</a>
+          <button class="sec mini" onclick="focusInGraph('${esc(d.doc_id)}')">В графе</button>
+        </div>
+      </div>
       <div class="muted">${esc(d.summary || '')}</div>
-    </div>`
-  ).join('') || '<div class="muted">Архив пуст. Загрузите файлы вверху или положите в INBOX_DROP_HERE/ / data/inbox/</div>';
+    </div>
+  `).join('') || '<div class="muted">Документы по выбранному фильтру не найдены.</div>';
 }
 async function togglePrivacy(docId, currentLevel) {
   const next = currentLevel === 'local_only' ? 'standard' : 'local_only';
@@ -1610,7 +2230,9 @@ async function togglePrivacy(docId, currentLevel) {
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({privacy_level: next})
   });
-  await loadStatus(); await loadDocs(); await viewDoc(docId);
+  showToast(`Приватность изменена на ${next}`, 'ok');
+  await refreshAllViews();
+  await viewDoc(docId);
 }
 async function saveDocMetadata(docId) {
   const topic = document.getElementById('editDocTopic').value;
@@ -1620,7 +2242,9 @@ async function saveDocMetadata(docId) {
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({topic, summary})
   });
-  await loadStatus(); await loadDocs(); await viewDoc(docId);
+  showToast('Паспорт документа сохранён', 'ok');
+  await refreshAllViews();
+  await viewDoc(docId);
 }
 async function savePageMarkdown(docId, pageNum) {
   const txt = document.getElementById(`pageMdEdit_${pageNum}`).value;
@@ -1631,8 +2255,9 @@ async function savePageMarkdown(docId, pageNum) {
   });
   const data = await r.json();
   if (data.ok) {
+    showToast(`Страница ${pageNum} переиндексирована`, 'ok');
     await loadStatus();
-    await viewDoc(docId);
+    await viewDoc(docId, pageNum);
   }
 }
 function setMdMode(mode) {
@@ -1653,17 +2278,16 @@ function renderDocMarkdownBox() {
   } else if (CURRENT_MD_MODE === 'pages') {
     const pages = CURRENT_DOC.pages || [];
     box.innerHTML = pages.map(p => `
-      <div class="subcard" id="pageCard_${p.page_num}" style="${p.page_num === CURRENT_FOCUS_PAGE ? 'outline: 2px solid #38bdf8;' : ''}">
+      <div class="subcard" id="pageCard_${p.page_num}" style="${p.page_num === CURRENT_FOCUS_PAGE ? 'outline: 2px solid var(--accent);' : ''}">
         <div class="row" style="justify-content:space-between;">
           <div><strong>Страница ${p.page_num}</strong> ${p.needs_vlm_ocr ? '<span class="badge badge-vlm">needs_vlm_ocr (сложный скан)</span>' : ''}</div>
           <button class="sec mini" onclick="togglePageRender('${esc(CURRENT_DOC.doc_id)}', ${p.page_num})">Показать скан страницы (PNG)</button>
         </div>
         <div class="md-view" style="margin-top:6px;">${renderSimpleMarkdown(p.text)}</div>
-        ${p.screenshot_url ? `<div><img class="vlm-shot" src="${esc(p.screenshot_url)}" alt="Page ${p.page_num}" /></div>` : ''}
-        <div id="pageRenderBox_${p.page_num}"></div>
+        <div id="pageRenderBox_${p.page_num}">${p.screenshot_url ? `<div><img class="vlm-shot" src="${esc(p.screenshot_url)}" alt="Page ${p.page_num}" /></div>` : ''}</div>
         <details style="margin-top:8px;">
           <summary class="muted" style="cursor:pointer;">✎ Расшифровать / исправить текст страницы ${p.page_num}</summary>
-          <textarea id="pageMdEdit_${p.page_num}" rows="6" style="width:100%; box-sizing:border-box; margin-top:6px;">${esc(p.text)}</textarea>
+          <textarea id="pageMdEdit_${p.page_num}" rows="6" style="width:100%; margin-top:6px;">${esc(p.text)}</textarea>
           <button class="ok" style="margin-top:6px;" onclick="savePageMarkdown('${esc(CURRENT_DOC.doc_id)}', ${p.page_num})">Сохранить текст и переиндексировать</button>
         </details>
       </div>
@@ -1690,11 +2314,24 @@ function openDoc(id, page) {
 async function copyDocMarkdown() {
   if (!CURRENT_DOC) return;
   await navigator.clipboard.writeText(CURRENT_DOC.full_markdown || '');
-  alert('Markdown скопирован в буфер обмена');
+  showToast('Markdown скопирован в буфер обмена', 'ok');
 }
 function copyText(txt) {
   navigator.clipboard.writeText(txt);
-  alert('Скопировано в буфер обмена');
+  showToast('Скопировано в буфер обмена', 'ok');
+}
+async function addDocMemory(docId, topicDefault) {
+  const fact = (document.getElementById('docMemFact').value || '').trim();
+  if (!fact) return;
+  const priv = !!(document.getElementById('docMemPriv') && document.getElementById('docMemPriv').checked);
+  await fetch('/api/memory', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ topic: topicDefault || 'Документ', fact, doc_id: docId, privacy_level: priv ? 'local_only' : 'standard' })
+  });
+  showToast('Факт памяти привязан к документу', 'ok');
+  await loadStatus();
+  await viewDoc(docId);
 }
 async function reviewTagAction(tagId, status, curVal, reloadDoc) {
   let newVal = null;
@@ -1715,6 +2352,7 @@ async function reviewTagAction(tagId, status, curVal, reloadDoc) {
 }
 async function verifyAllDocTags(docId) {
   await fetch(`/api/documents/${encodeURIComponent(docId)}/tags/verify-all`, {method: 'POST'});
+  showToast('Все теги документа подтверждены', 'ok');
   await loadStatus();
   await viewDoc(docId);
 }
@@ -1736,9 +2374,26 @@ async function viewDoc(id, focusPage = null) {
   CURRENT_DOC = d;
   CURRENT_FOCUS_PAGE = focusPage ? (parseInt(focusPage, 10) || null) : null;
   if (CURRENT_FOCUS_PAGE) CURRENT_MD_MODE = 'pages';
-  const rels = (d.related_documents || []).map(r =>
-    `<span class="tag-chip" onclick="CURRENT_HL=''; viewDoc('${esc(r.target_doc_id)}')">${esc(r.target_filename)}</span> [${esc(r.relation_type)}: ${esc(r.shared_value)}]`
-  ).join('<br/>');
+
+  const memsHtml = (d.memories || []).map(m => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>[${esc(m.topic)}]</strong> ${m.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''} ${badge(m.quality_tier)} <span class="muted">${esc(m.created_at)}</span></div>
+        <button class="bad mini" onclick="deleteMemory(${m.id}, true)">✕</button>
+      </div>
+      <div style="margin-top:4px;">${esc(m.fact)}</div>
+    </div>
+  `).join('') || '<div class="muted">По этому документу ещё нет фактов памяти.</div>';
+
+  const evsHtml = (d.events || []).map(e => `
+    <div class="item-card">
+      <strong>${esc(e.event_date)} ${esc(e.event_time || '')}</strong> — ${esc(e.title)}
+      <span class="tag">${esc(e.category)}</span>
+      ${e.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''}
+      ${e.location ? `<div class="muted">${esc(e.location)}</div>` : ''}
+    </div>
+  `).join('') || '<div class="muted">Связанных визитов/дедлайнов нет.</div>';
+
   const tagsHtml = (d.tags || []).map(t => `
     <div class="tag-row">
       <div>
@@ -1773,20 +2428,28 @@ async function viewDoc(id, focusPage = null) {
     </span>
   `).join('') || '<span class="muted">Связей пока нет — нажмите «Пересчитать смысловые связи» на вкладке Граф</span>';
 
+  const deepUrl = `${window.location.origin}/?doc=${encodeURIComponent(d.doc_id)}&page=${CURRENT_FOCUS_PAGE || 1}`;
+
   document.getElementById('docDetail').innerHTML = `
-    <div class="card">
+    <div class="card" style="margin-top:12px;">
       <div class="row" style="justify-content:space-between;">
         <h3 style="margin:0;">${esc(d.filename)} ${badge(d.quality_tier)} ${extraBadges(d)}</h3>
         <div class="row">
           <a class="btn-link" href="/api/documents/${encodeURIComponent(d.doc_id)}/original?inline=1" target="_blank">Открыть оригинал</a>
-          <a class="btn-link" href="/api/documents/${encodeURIComponent(d.doc_id)}/original" download="${esc(d.original_filename || d.filename)}">Скачать оригинал</a>
-          <button class="sec" onclick="togglePrivacy('${esc(d.doc_id)}', '${esc(d.privacy_level)}')">
-            ${d.privacy_level === 'local_only' ? 'Разрешить внешний MCP' : 'Сделать local_only (закрыть от MCP)'}
+          <a class="btn-link" href="/api/documents/${encodeURIComponent(d.doc_id)}/original" download="${esc(d.original_filename || d.filename)}">Скачать</a>
+          <button class="sec mini" onclick="focusInGraph('${esc(d.doc_id)}')">Показать в графе</button>
+          <button class="sec mini" onclick="copyText('${esc(deepUrl)}')">Ссылка-доказательство</button>
+          <button class="${d.privacy_level === 'local_only' ? 'bad mini' : 'sec mini'}" onclick="togglePrivacy('${esc(d.doc_id)}', '${esc(d.privacy_level)}')">
+            ${d.privacy_level === 'local_only' ? 'Снять local_only' : 'Сделать local_only'}
           </button>
         </div>
       </div>
       ${d.quality_warning ? `<div class="warn" style="margin-top:10px;">${esc(d.quality_warning)}</div>` : ''}
-      <div style="margin-top:8px;"><strong>Исходный файл:</strong> <code>${esc(d.original_filename || d.filename)}</code> | <strong>Архив:</strong> <code>${esc(d.archive_path)}</code> | <strong>Markdown:</strong> <code>${esc(d.md_path)}</code></div>
+      <div class="muted" style="margin-top:8px;">
+        <strong>Оригинал:</strong> <code>${esc(d.original_filename || d.filename)}</code> ·
+        <strong>Архив:</strong> <code>${esc(d.archive_path)}</code> ·
+        <strong>Markdown:</strong> <code>${esc(d.md_path)}</code>
+      </div>
       <div style="margin-top:8px;"><strong>Связи документа (${(d.relations || []).length}):</strong> ${relHtml}</div>
       ${d.superseded_by ? `<div class="warn">Устаревшая версия. Заменён на doc_id: ${esc(d.superseded_by)}</div>` : ''}
 
@@ -1799,15 +2462,31 @@ async function viewDoc(id, focusPage = null) {
         </div>
       </div>
 
+      <div class="grid-2">
+        <div class="subcard">
+          <strong>Память по документу (${(d.memories || []).length})</strong>
+          <div class="row" style="margin:8px 0;">
+            <input id="docMemFact" placeholder="Добавить факт в память к этому документу..." style="flex:1;" />
+            <label class="muted"><input type="checkbox" id="docMemPriv" ${d.privacy_level === 'local_only' ? 'checked' : ''} /> Личное</label>
+            <button class="mini" onclick="addDocMemory('${esc(d.doc_id)}', '${esc(d.topic)}')">+ Память</button>
+          </div>
+          ${memsHtml}
+        </div>
+        <div class="subcard">
+          <strong>Связанные визиты и события (${(d.events || []).length})</strong>
+          <div style="margin-top:8px;">${evsHtml}</div>
+        </div>
+      </div>
+
       <div class="subcard">
         <div class="row" style="justify-content:space-between; margin-bottom:8px;">
           <strong>Просмотр Markdown</strong>
           <div class="row">
             <button class="sec mini" onclick="setMdMode('rendered')">Форматированный</button>
             <button class="sec mini" onclick="setMdMode('raw')">Исходный .md</button>
-            <button class="sec mini" onclick="setMdMode('pages')">По страницам + VLM</button>
+            <button class="sec mini" onclick="setMdMode('pages')">По страницам + PNG + VLM</button>
             <button class="sec mini" onclick="copyDocMarkdown()">Копировать .md</button>
-            <a class="btn-link" href="/api/documents/${encodeURIComponent(d.doc_id)}/markdown/raw" target="_blank">Открыть / Скачать .md</a>
+            <a class="btn-link" href="/api/documents/${encodeURIComponent(d.doc_id)}/markdown/raw" target="_blank">Скачать .md</a>
           </div>
         </div>
         <div id="mdContentBox"></div>
@@ -1816,18 +2495,17 @@ async function viewDoc(id, focusPage = null) {
       <div class="subcard">
         <div class="row" style="justify-content:space-between;">
           <strong>Теги документа и таблиц (${(d.tags || []).length}):</strong>
-          <button class="ok" onclick="verifyAllDocTags('${esc(d.doc_id)}')">✓ Подтвердить все теги документа</button>
+          <button class="ok" onclick="verifyAllDocTags('${esc(d.doc_id)}')">✓ Подтвердить все теги</button>
         </div>
         <div class="row" style="margin:8px 0;">
           <input id="addTagType" placeholder="Тип тега (напр. project_code)" style="width:180px;" />
           <input id="addTagVal" placeholder="Значение" style="flex:1;" />
-          <input id="addTagTbl" type="number" min="0" value="0" title="0 = весь документ, >=1 = номер таблицы" style="width:70px;" />
+          <input id="addTagTbl" type="number" min="0" value="0" title="0 = документ, >=1 = таблица" style="width:70px;" />
           <button class="mini" onclick="addDocTag('${esc(d.doc_id)}')">+ Добавить тег</button>
         </div>
         ${tagsHtml}
       </div>
 
-      <div class="subcard"><strong>Связанные документы:</strong><div class="muted" style="margin-top:4px;">${rels || 'пока не найдено'}</div></div>
       <div class="subcard"><strong>Таблицы (${(d.tables || []).length}):</strong>${tbls}</div>
     </div>`;
   renderDocMarkdownBox();
@@ -1836,10 +2514,68 @@ async function viewDoc(id, focusPage = null) {
     if (pc) pc.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 }
+async function loadPrivateVault() {
+  const [st, docs, mems, evs] = await Promise.all([
+    loadStatus(),
+    fetch('/api/documents?privacy=local_only').then(r => r.json()),
+    fetch('/api/memory?privacy=local_only&limit=100').then(r => r.json()),
+    fetch('/api/events?privacy=local_only&include_past=true').then(r => r.json()),
+  ]);
+  document.getElementById('privStatusLine').innerHTML =
+    `Облачный MCP: <b>${st.enforce_local_only_in_mcp ? 'ЗАБЛОКИРОВАН для local_only' : 'открыт'}</b> · ` +
+    `Шифрование БД: <b>${st.encrypt_vault ? 'AES-256-GCM ВКЛ' : 'ВЫКЛ (используйте VeraCrypt/FileVault или encrypt_vault)'}</b> · ` +
+    `Папка автоприёма: <code>${esc(st.private_inbox_dir || 'INBOX_DROP_HERE/_PRIVATE')}</code>`;
+
+  document.getElementById('privDocsList').innerHTML = docs.map(d => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>${esc(d.filename)}</strong> <span class="muted">· ${esc(d.topic)}</span> <span class="badge badge-priv">local_only</span></div>
+        ${docLinksBar(d.doc_id, null)}
+      </div>
+      <div class="muted" style="margin-top:4px;">${esc(d.summary || '')}</div>
+    </div>
+  `).join('') || '<div class="muted">Приватных документов пока нет. Положите файл в <code>INBOX_DROP_HERE/_PRIVATE/</code> или включите галочку «Личный (local_only)» при загрузке.</div>';
+
+  document.getElementById('privMemList').innerHTML = mems.map(m => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>[${esc(m.topic)}]</strong> <span class="badge badge-priv">local_only</span> <span class="muted">${esc(m.created_at)}</span></div>
+        <div class="row">
+          ${docLinksBar(m.doc_id, null)}
+          <button class="bad mini" onclick="deleteMemory(${m.id}, false)">✕</button>
+        </div>
+      </div>
+      <div style="margin-top:4px;">${esc(m.fact)}</div>
+    </div>
+  `).join('') || '<div class="muted">Личной памяти пока нет.</div>';
+
+  document.getElementById('privEventsList').innerHTML = evs.map(e => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>${esc(e.event_date)} ${esc(e.event_time || '')}</strong> — ${esc(e.title)} <span class="tag">${esc(e.category)}</span> <span class="badge badge-priv">local_only</span></div>
+        ${docLinksBar(e.doc_id, null)}
+      </div>
+      ${e.notes ? `<div class="muted" style="margin-top:4px;">${esc(e.notes)}</div>` : ''}
+    </div>
+  `).join('') || '<div class="muted">Личных событий пока нет.</div>';
+}
+async function savePrivateMemory() {
+  const topic = (document.getElementById('privMemTopic').value || '').trim() || 'Личное';
+  const fact = (document.getElementById('privMemFact').value || '').trim();
+  if (!fact) return;
+  await fetch('/api/memory', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ topic, fact, privacy_level: 'local_only' })
+  });
+  document.getElementById('privMemFact').value = '';
+  showToast('Личная заметка памяти сохранена', 'ok');
+  await loadPrivateVault();
+}
 async function loadTagDefs() {
   const defs = await (await fetch('/api/tag-definitions')).json();
   document.getElementById('tagDefsList').innerHTML = defs.map(td =>
-    `<div style="padding:4px 0; border-bottom:1px solid #1e293b;">
+    `<div style="padding:4px 0; border-bottom:1px solid var(--border);">
       <strong>${esc(td.label)}</strong> (<code>${esc(td.tag_type)}</code>) — использований: ${td.usage_count}, не проверено: ${td.unverified_count}
       ${td.regex_pattern ? ` | regex: <code>${esc(td.regex_pattern)}</code>` : ''}
       ${td.table_column_hints && td.table_column_hints.length ? ` | колонки: <code>${esc(td.table_column_hints.join(', '))}</code>` : ''}
@@ -1864,7 +2600,7 @@ async function previewTagDef() {
   if (!r.ok) { document.getElementById('tagPreviewBox').innerText = 'Ошибка: ' + (data.detail || 'неизвестно'); return; }
   if (data.generated_regex && !regex_pattern) document.getElementById('newDefRegex').value = data.generated_regex;
   const samples = (data.sample_matches || []).slice(0, 8).map(m => `${esc(m.filename)} (стр.${m.page_num}): <code>${esc(m.value)}</code>`).join(' | ');
-  document.getElementById('tagPreviewBox').innerHTML = `Сгенерирован Regex: <code>${esc(data.generated_regex || 'нет')}</code> | Найдено совпадений: <strong>${data.match_count}</strong> в ${data.documents_matched} док.<br/>${samples}`;
+  document.getElementById('tagPreviewBox').innerHTML = `Сгенерирован Regex: <code>${esc(data.generated_regex || 'нет')}</code> | Совпадений: <strong>${data.match_count}</strong> в ${data.documents_matched} док.<br/>${samples}`;
 }
 async function createTagDef() {
   const tag_type = document.getElementById('newDefType').value.trim();
@@ -1886,7 +2622,8 @@ async function createTagDef() {
   });
   const data = await r.json();
   if (!r.ok) { document.getElementById('tagDefStatus').innerText = 'Ошибка: ' + (data.detail || 'неизвестно'); return; }
-  document.getElementById('tagDefStatus').innerText = `Правило сохранено (${data.tag_type}). Проверено документов: ${data.documents_checked}, добавлено тегов: ${data.added}, новых связей: ${data.new_relations}.`;
+  document.getElementById('tagDefStatus').innerText = `Правило сохранено (${data.tag_type}). Проверено: ${data.documents_checked}, добавлено тегов: ${data.added}, связей: ${data.new_relations}.`;
+  showToast('Правило тега создано', 'ok');
   await loadStatus(); await loadTagDefs(); await loadAllTags();
 }
 async function recheckAllTags() {
@@ -1895,7 +2632,7 @@ async function recheckAllTags() {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({mark_stale_needs_review: true})
   })).json();
-  alert(`Перепроверено документов: ${data.documents_checked}. Добавлено: ${data.added}, помечено на проверку: ${data.flagged_needs_review}, связей: ${data.new_relations}`);
+  showToast(`Перепроверено: ${data.documents_checked} док., добавлено: ${data.added}, связей: ${data.new_relations}`, 'ok');
   await loadStatus(); await loadTagDefs(); await loadAllTags();
 }
 async function loadAllTags() {
@@ -1906,12 +2643,13 @@ async function loadAllTags() {
   document.getElementById('allTagsList').innerHTML = rows.map(t => `
     <div class="tag-row">
       <div>
-        <strong style="cursor:pointer; color:#93c5fd;" onclick="showTab('docs'); CURRENT_HL='${esc(t.value)}'; viewDoc('${esc(t.doc_id)}')">${esc(t.filename)}</strong>
+        <strong style="cursor:pointer; color:var(--accent);" onclick="showTab('docs'); CURRENT_HL='${esc(t.value)}'; viewDoc('${esc(t.doc_id)}', ${t.page_num})">${esc(t.filename)}</strong>
         — <strong>${esc(t.label)}</strong>: <code>${esc(t.value)}</code>
         <span class="muted">стр.${t.page_num}${t.table_idx > 0 ? ` <span class="badge badge-tbl">Табл. #${t.table_idx}</span>` : ''}</span>
         ${tagStatusBadge(t.status)}
       </div>
       <div class="row">
+        <button class="sec mini" onclick="focusInGraph('${esc(t.doc_id)}')">В графе</button>
         <button class="ok" onclick="reviewTagAction(${t.id}, 'verified', '${esc(t.value)}', false)">✓</button>
         <button class="sec mini" onclick="reviewTagAction(${t.id}, 'edit', '${esc(t.value)}', false)">✎</button>
         <button class="bad" onclick="reviewTagAction(${t.id}, 'rejected', '${esc(t.value)}', false)">✕</button>
@@ -1940,49 +2678,160 @@ async function retryQuarantine(filename, inputId) {
     body: JSON.stringify({filename, password})
   });
   const data = await r.json();
-  alert(`Результат: ${data.status}${data.reason ? ' — ' + data.reason : ''}`);
-  await loadStatus(); await loadQuarantine(); await loadDocs();
+  showToast(`Результат: ${data.status}${data.reason ? ' — ' + data.reason : ''}`, data.status === 'ingested' ? 'ok' : 'warn');
+  await refreshAllViews(); await loadQuarantine();
 }
 async function runExact() {
   const q = document.getElementById('searchQuery').value;
+  if (!q.trim()) return;
   const res = await (await fetch('/api/search/exact?q=' + encodeURIComponent(q))).json();
   document.getElementById('searchResults').innerHTML =
     `<h4>Совпадения в тегах и сущностях (${res.entity_matches.length})</h4>` +
-    res.entity_matches.map(e => `<div><strong style="cursor:pointer; color:#93c5fd;" onclick="showTab('docs'); CURRENT_HL='${esc(e.value)}'; viewDoc('${esc(e.doc_id)}')">${esc(e.filename)}</strong> стр.${e.page_num}${e.table_idx > 0 ? ` [Табл.#${e.table_idx}]` : ''} — ${esc(e.entity_type)}: <code>${esc(e.value)}</code></div>`).join('') +
+    (res.entity_matches.map(e => `
+      <div class="item-card">
+        <div class="row" style="justify-content:space-between;">
+          <div><strong style="cursor:pointer; color:var(--accent);" onclick="CURRENT_HL='${esc(e.value)}'; openDoc('${esc(e.doc_id)}', ${e.page_num})">${esc(e.filename)}</strong> стр.${e.page_num}${e.table_idx > 0 ? ` [Табл.#${e.table_idx}]` : ''} — ${esc(e.entity_type)}: <code>${esc(e.value)}</code></div>
+          ${docLinksBar(e.doc_id, e.page_num)}
+        </div>
+      </div>
+    `).join('') || '<div class="muted">Нет совпадений в сущностях</div>') +
     `<h4>Текстовые совпадения (${res.text_matches.length})</h4>` +
-    res.text_matches.map(t => `<div style="margin-bottom:8px;"><strong style="cursor:pointer; color:#93c5fd;" onclick="showTab('docs'); CURRENT_HL='${esc(q)}'; viewDoc('${esc(t.doc_id)}')">${esc(t.filename)}</strong> стр.${t.page_num}: <span class="muted">${esc(t.snippet)}</span></div>`).join('');
+    (res.text_matches.map(t => `
+      <div class="item-card">
+        <div class="row" style="justify-content:space-between;">
+          <div><strong style="cursor:pointer; color:var(--accent);" onclick="CURRENT_HL='${esc(q)}'; openDoc('${esc(t.doc_id)}', ${t.page_num})">${esc(t.filename)}</strong> стр.${t.page_num}</div>
+          ${docLinksBar(t.doc_id, t.page_num)}
+        </div>
+        <div class="muted" style="margin-top:4px;">${esc(t.snippet)}</div>
+      </div>
+    `).join('') || '<div class="muted">Нет текстовых совпадений</div>');
 }
 async function runHybrid() {
   const q = document.getElementById('searchQuery').value;
+  if (!q.trim()) return;
   const res = await (await fetch('/api/search/hybrid?q=' + encodeURIComponent(q))).json();
-  document.getElementById('searchResults').innerHTML = res.map(r =>
-    `<div style="margin-bottom:10px;"><strong style="cursor:pointer; color:#93c5fd;" onclick="showTab('docs'); CURRENT_HL=''; viewDoc('${esc(r.doc_id)}')">${esc(r.filename)}</strong> стр.${r.page_num} [${esc(r.topic)}] ${badge(r.quality_tier)}<div class="muted">${esc(r.snippet)}</div></div>`
-  ).join('');
+  document.getElementById('searchResults').innerHTML = res.map(r => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong style="cursor:pointer; color:var(--accent);" onclick="CURRENT_HL=''; openDoc('${esc(r.doc_id)}', ${r.page_num})">${esc(r.filename)}</strong>
+          стр.${r.page_num} [${esc(r.topic)}] ${badge(r.quality_tier)}
+          ${r.reranked ? '<span class="badge badge-high">reranked</span>' : ''}
+        </div>
+        ${docLinksBar(r.doc_id, r.page_num)}
+      </div>
+      <div class="muted" style="margin-top:4px;">${esc(r.snippet)}</div>
+    </div>
+  `).join('') || '<div class="muted">Ничего не найдено</div>';
+}
+async function runByDate() {
+  const dFrom = document.getElementById('searchDateFrom').value;
+  const dTo = document.getElementById('searchDateTo').value;
+  const res = await (await fetch(`/api/search/by-date?date_from=${encodeURIComponent(dFrom)}&date_to=${encodeURIComponent(dTo)}`)).json();
+  document.getElementById('searchResults').innerHTML =
+    `<h4>События (${(res.events || []).length})</h4>` +
+    ((res.events || []).map(e => `
+      <div class="item-card">
+        <div class="row" style="justify-content:space-between;">
+          <div><strong>${esc(e.event_date)}</strong> — ${esc(e.title)} <span class="tag">${esc(e.category)}</span></div>
+          ${docLinksBar(e.doc_id, null)}
+        </div>
+      </div>
+    `).join('') || '<div class="muted">События не найдены</div>') +
+    `<h4>Документы по дате (${(res.documents || []).length})</h4>` +
+    ((res.documents || []).map(d => `
+      <div class="item-card">
+        <div class="row" style="justify-content:space-between;">
+          <div><strong>${esc(d.doc_date)}</strong> — ${esc(d.filename)} <span class="muted">[${esc(d.topic)}]</span></div>
+          ${docLinksBar(d.doc_id, 1)}
+        </div>
+      </div>
+    `).join('') || '<div class="muted">Документы не найдены</div>');
 }
 async function loadMemory() {
-  const items = await (await fetch('/api/memory')).json();
-  document.getElementById('memoryList').innerHTML = items.map(m =>
-    `<div style="border-bottom:1px solid #334155; padding:8px 0;">
-      <strong>[${esc(m.topic)}]</strong> ${badge(m.quality_tier)} <span class="muted">${esc(m.author_agent)} | ${esc(m.created_at)}</span>
-      <div>${esc(m.fact)}</div>
-    </div>`
-  ).join('') || '<div class="muted">Память пока пуста.</div>';
+  if (!DOCS_CACHE.length) {
+    DOCS_CACHE = await (await fetch('/api/documents')).json();
+    populateDocSelects();
+  }
+  const q = document.getElementById('memSearchInput') ? document.getElementById('memSearchInput').value.trim() : '';
+  const priv = document.getElementById('memFilterPrivacy') ? document.getElementById('memFilterPrivacy').value : '';
+  const items = await (await fetch(`/api/memory?q=${encodeURIComponent(q)}&privacy=${encodeURIComponent(priv)}`)).json();
+  document.getElementById('memoryList').innerHTML = items.map(m => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong>[${esc(m.topic)}]</strong>
+          ${m.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''}
+          ${badge(m.quality_tier)}
+          <span class="muted">${esc(m.author_agent)} · ${esc(m.created_at)}</span>
+          ${m.doc_filename ? `<span class="tag">${esc(m.doc_filename)}</span>` : ''}
+        </div>
+        <div class="row">
+          ${docLinksBar(m.doc_id, null)}
+          <button class="sec mini" onclick="editMemory(${m.id}, '${esc(m.topic)}', '${esc(m.fact)}')">✎</button>
+          <button class="bad mini" onclick="deleteMemory(${m.id}, false)">✕</button>
+        </div>
+      </div>
+      <div style="margin-top:6px;">${esc(m.fact)}</div>
+    </div>
+  `).join('') || '<div class="muted">Записей памяти по фильтру не найдено.</div>';
 }
 async function saveMemory() {
-  const topic = document.getElementById('memTopic').value || 'Общее';
-  const fact = document.getElementById('memFact').value;
+  const topic = document.getElementById('memTopic').value.trim() || 'Общее';
+  const fact = document.getElementById('memFact').value.trim();
+  const doc_id = document.getElementById('memDocSelect') ? document.getElementById('memDocSelect').value : '';
+  const priv = !!(document.getElementById('memPrivate') && document.getElementById('memPrivate').checked);
   if (!fact) return;
-  await fetch('/api/memory', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({topic, fact})});
+  await fetch('/api/memory', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({topic, fact, doc_id, privacy_level: priv ? 'local_only' : 'standard'})
+  });
   document.getElementById('memFact').value = '';
-  loadMemory();
+  showToast('Запись сохранена в память', 'ok');
+  await loadStatus();
+  await loadMemory();
+}
+async function editMemory(id, curTopic, curFact) {
+  const nextFact = prompt('Исправить факт памяти:', curFact || '');
+  if (nextFact === null || !nextFact.trim()) return;
+  await fetch('/api/memory/' + id, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ topic: curTopic, fact: nextFact.trim() })
+  });
+  showToast('Запись памяти обновлена', 'ok');
+  await loadMemory();
+}
+async function deleteMemory(id, reloadDoc) {
+  await fetch('/api/memory/' + id, { method: 'DELETE' });
+  showToast('Запись памяти удалена', 'info');
+  await loadStatus();
+  if (reloadDoc && CURRENT_DOC) await viewDoc(CURRENT_DOC.doc_id);
+  else {
+    await loadMemory();
+    const privSec = document.getElementById('tab-private');
+    if (privSec && privSec.style.display !== 'none') await loadPrivateVault();
+  }
 }
 async function sendChat() {
   const query = document.getElementById('chatInput').value;
+  if (!query.trim()) return;
   document.getElementById('chatOutput').innerHTML = '<div class="muted">Думаю...</div>';
   const r = await (await fetch('/api/chat', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({query})})).json();
+  const srcHtml = (r.sources || []).map(h => `
+    <div class="item-card">
+      <div class="row" style="justify-content:space-between;">
+        <div><strong>${esc(h.filename)}</strong> · стр.${h.page_num} [${esc(h.topic)}]</div>
+        ${docLinksBar(h.doc_id, h.page_num)}
+      </div>
+      <div class="muted" style="margin-top:4px;">${esc(h.snippet || '')}</div>
+    </div>
+  `).join('');
   document.getElementById('chatOutput').innerHTML =
     (r.quality_warning ? `<div class="warn">${esc(r.quality_warning)}</div>` : '') +
-    `<pre>${esc(r.answer)}</pre>`;
+    `<pre>${esc(r.answer)}</pre>` +
+    (srcHtml ? `<div class="subcard"><strong>Источники-доказательства (${r.sources.length}):</strong><div style="margin-top:8px;">${srcHtml}</div></div>` : '');
 }
 async function loadLogs() {
   const file = document.getElementById('logFileSelect').value || 'harness.log';
@@ -1994,7 +2843,7 @@ async function loadHistory() {
   await loadLogs();
   const items = await (await fetch('/api/history')).json();
   document.getElementById('historyList').innerHTML = items.map(h =>
-    `<div class="muted" style="padding:4px 0;">${esc(h.created_at)} | <strong>${esc(h.event_type)}</strong> | ${esc(h.actor)} | ${esc(JSON.stringify(h.details))}</div>`
+    `<div class="muted" style="padding:4px 0; border-bottom:1px solid var(--border);">${esc(h.created_at)} | <strong>${esc(h.event_type)}</strong> | ${esc(h.actor)} | ${esc(JSON.stringify(h.details))}</div>`
   ).join('');
 }
 async function registerClient(client) {
@@ -2004,7 +2853,7 @@ async function registerClient(client) {
     body: JSON.stringify({client})
   });
   const d = await r.json();
-  alert(r.ok ? `Прописано в ${d.written_path} (резервная копия .bak создана). Откройте новый чат у агента.` : `Ошибка: ${d.detail}`);
+  showToast(r.ok ? `Прописано в ${d.written_path}` : `Ошибка: ${d.detail}`, r.ok ? 'ok' : 'err');
   await loadConnectInfo();
 }
 async function unregisterClient(client) {
@@ -2014,7 +2863,7 @@ async function unregisterClient(client) {
     body: JSON.stringify({client})
   });
   const d = await r.json();
-  alert(r.ok ? (d.removed ? `Удалена глобальная запись из ${d.target_path} (бэкап .bak сохранён).` : `Запись в ${d.target_path} не найдена.`) : `Ошибка: ${d.detail}`);
+  showToast(r.ok ? (d.removed ? `Удалена глобальная запись из ${d.target_path}` : 'Запись не найдена') : `Ошибка: ${d.detail}`, 'info');
   await loadConnectInfo();
 }
 async function saveMcpPrivacySettings() {
@@ -2026,25 +2875,33 @@ async function saveMcpPrivacySettings() {
     body: JSON.stringify({ enforce_local_only_in_mcp: enf, allow_offline_mcp_override: off })
   });
   const d = await r.json();
-  if (d.ok) alert('Настройки приватности MCP сохранены в config.toml. Перезапустите MCP-сессию агента при необходимости.');
+  if (d.ok) showToast('Настройки приватности MCP сохранены в config.toml', 'ok');
   await loadConnectInfo();
+  await loadStatus();
 }
 async function pruneScreenshots() {
   const d = await (await fetch('/api/maintenance/prune-screenshots', { method: 'POST' })).json();
-  alert(`Кэш PNG очищен: удалено файлов ${d.deleted_files}, сохранено VLM-сканов: ${d.kept_vlm_screenshots}.`);
+  showToast(`Кэш PNG очищен: удалено ${d.deleted_files}, VLM сохранено: ${d.kept_vlm_screenshots}`, 'ok');
   await loadDoctorBox();
 }
 async function loadEvents() {
+  if (!DOCS_CACHE.length) {
+    DOCS_CACHE = await (await fetch('/api/documents')).json();
+    populateDocSelects();
+  }
   const rows = await (await fetch('/api/events?include_past=true')).json();
   document.getElementById('eventsList').innerHTML = rows.map(e => `
-    <div class="item">
+    <div class="item-card">
       <div class="row" style="justify-content:space-between;">
         <div>
           <strong>${esc(e.event_date)} ${e.event_time ? esc(e.event_time) : ''}</strong> — ${esc(e.title)}
           <span class="tag">${esc(e.category)}</span>
-          <span class="badge">${esc(e.status)}</span>
+          <span class="badge badge-raw">${esc(e.status)}</span>
+          ${e.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''}
+          ${e.doc_filename ? `<span class="tag">${esc(e.doc_filename)}</span>` : ''}
         </div>
         <div class="row">
+          ${docLinksBar(e.doc_id, null)}
           ${e.status === 'planned' ? `<button class="ok mini" onclick="setEventStatus(${e.id}, 'done')">Выполнено</button><button class="sec mini" onclick="setEventStatus(${e.id}, 'cancelled')">Отменить</button>` : ''}
         </div>
       </div>
@@ -2056,7 +2913,9 @@ async function loadEvents() {
 async function addEvent() {
   const title = document.getElementById('evTitle').value.trim();
   const event_date = document.getElementById('evDate').value.trim();
-  if (!title || !event_date) { alert('Укажите название и дату.'); return; }
+  if (!title || !event_date) { showToast('Укажите название и дату.', 'warn'); return; }
+  const doc_id = document.getElementById('evDocSelect') ? document.getElementById('evDocSelect').value : '';
+  const priv = !!(document.getElementById('evPrivate') && document.getElementById('evPrivate').checked);
   await fetch('/api/events', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
@@ -2066,9 +2925,12 @@ async function addEvent() {
       event_time: document.getElementById('evTime').value.trim(),
       category: document.getElementById('evCategory').value,
       location: document.getElementById('evPlace').value.trim(),
+      doc_id,
+      privacy_level: priv ? 'local_only' : 'standard',
     }),
   });
   document.getElementById('evTitle').value = '';
+  showToast('Событие добавлено', 'ok');
   await loadEvents();
   await loadStatus();
 }
@@ -2084,45 +2946,45 @@ async function setEventStatus(id, status) {
 async function createQuickNote() {
   const title = document.getElementById('qnTitle').value.trim();
   const content = document.getElementById('qnContent').value.trim();
-  if (!title || !content) { alert('Укажите заголовок и текст заметки.'); return; }
+  if (!title || !content) { showToast('Укажите заголовок и текст заметки.', 'warn'); return; }
   const topic = document.getElementById('qnTopic').value.trim() || 'Заметки';
+  const priv = !!(document.getElementById('qnPrivate') && document.getElementById('qnPrivate').checked);
   await fetch('/api/notes/quick', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ title, content, topic }),
+    body: JSON.stringify({ title, content, topic, privacy_level: priv ? 'local_only' : 'standard' }),
   });
   document.getElementById('qnTitle').value = '';
   document.getElementById('qnContent').value = '';
-  await loadStatus();
-  await loadDocs();
-  alert('Заметка сохранена и проиндексирована.');
+  showToast('Заметка сохранена и проиндексирована', 'ok');
+  await refreshAllViews();
 }
 async function rebuildSemanticRelations() {
   const r = await fetch('/api/relations/rebuild', { method: 'POST' });
   const d = await r.json();
+  showToast(`Проверено: ${d.documents_checked}, смысловых связей: ${d.new_relations}`, 'ok');
   await loadStatus();
   await loadGraph();
-  alert(`Проверено документов: ${d.documents_checked}, добавлено смысловых связей: ${d.new_relations}`);
 }
 async function loadDoctorBox() {
   const box = document.getElementById('doctorBox');
   if (!box) return;
   box.innerHTML = '<span class="muted">Проверка системы...</span>';
   const d = await (await fetch('/api/doctor')).json();
-  const okBadge = (ok, label) => `<span class="tag" style="border-color:${ok ? '#065f46' : '#991b1b'}; color:${ok ? '#6ee7b7' : '#fca5a5'};">${ok ? '✓' : '✗'} ${esc(label)}</span>`;
+  const okBadge = (ok, label) => `<span class="tag" style="border-color:${ok ? 'var(--ok)' : 'var(--bad)'}; color:${ok ? 'var(--ok)' : 'var(--bad)'};">${ok ? '✓' : '✗'} ${esc(label)}</span>`;
   const clientsHtml = Object.entries(d.mcp_clients || {}).map(([name, info]) => {
-    const label = info.registered ? `${name}: подключён` : (info.detected ? `${name}: не подключён` : `${name}: не найден`);
-    return okBadge(info.registered, label);
+    const label = info.registered ? `${name}: глобально` : (info.detected ? `${name}: только проектный` : `${name}: не найден`);
+    return okBadge(true, label);
   }).join(' ');
   box.innerHTML = `
     <div style="margin-top:8px;">
       ${okBadge(d.ok, 'Система: ' + d.platform + ' (Py ' + d.python_version + ')')}
       ${okBadge(d.ocria_nano_ok, 'OCRia-nano')}
       ${okBadge((d.embedder_dim || 0) > 0, 'Embedder ' + (d.embedder_dim || 0) + 'd')}
+      ${okBadge(d.reranker && d.reranker.cached, 'Реранкер ' + (d.reranker && d.reranker.enabled ? 'ВКЛ' : 'ВЫКЛ'))}
       ${okBadge(d.db_integrity && d.db_integrity.ok, 'БД целостность')}
-      ${okBadge(d.all_os_bundle && d.all_os_bundle.ocria_x86_u8_present, 'x86 OCR')}
-      ${okBadge(d.optional_offline && d.optional_offline.gguf_present, 'Локальная GGUF')}
-      ${okBadge(!d.encrypt_vault || d.master_key_set, d.encrypt_vault ? (d.master_key_set ? 'Шифрование: ВКЛ' : 'Шифрование: НЕТ КЛЮЧА') : 'Шифрование: ВЫКЛ')}
+      ${okBadge(d.project_mcp_ok, 'Проектный MCP')}
+      ${okBadge(!d.encrypt_vault || d.master_key_set, d.encrypt_vault ? (d.master_key_set ? 'Шифрование: ВКЛ' : 'Нет ключа') : 'Шифрование: ВЫКЛ')}
     </div>
     <div style="margin-top:8px;"><strong>MCP-клиенты:</strong> ${clientsHtml}</div>
     ${(d.missing || []).length ? `<div class="warn" style="margin-top:8px;">Не хватает: ${esc(d.missing.join(', '))}</div>` : ''}
@@ -2131,7 +2993,7 @@ async function loadDoctorBox() {
 }
 async function syncDoctor() {
   const box = document.getElementById('doctorBox');
-  if (box) box.innerHTML = '<span class="muted">Синхронизация и донастройка под систему...</span>';
+  if (box) box.innerHTML = '<span class="muted">Синхронизация...</span>';
   await fetch('/api/doctor/sync', { method: 'POST' });
   await loadDoctorBox();
   await loadStatus();
@@ -2148,10 +3010,10 @@ async function loadConnectInfo() {
   document.getElementById('connectBox').innerHTML = `
     <div class="warn" style="margin-bottom:12px;">
       <strong>Важно о приватности MCP (Онлайн vs Оффлайн):</strong>
-      К системе через MCP может подключиться любой AI-агент или харнес.
-      При работе с <strong>онлайн/облачной моделью</strong> (Claude, Gemini, GPT и т.д.) открытые документы (<code>standard</code>) отправляются её провайдеру.
+      К DocVault через MCP может подключиться любой агент или харнес.
+      При использовании <strong>онлайн/облачной модели</strong> (Claude, Gemini, GPT) открытые документы (<code>standard</code>) отправляются её провайдеру.
       Личные файлы кладите в <code>INBOX_DROP_HERE/_PRIVATE/</code> (или отмечайте <code>local_only</code>) — стандартные конфиги (<code>.mcp.json</code> и др.) полностью скрывают их от агентов.
-      Для <strong>100% локальных оффлайн-моделей/харнесов</strong> (Ollama, LM Studio, llama.cpp и др.) можно подключиться через <code>offline_local_mcp.json</code> (открывает <code>local_only</code>).
+      Для <strong>100% локальных оффлайн-моделей/харнесов</strong> (Ollama, LM Studio, llama.cpp) используйте <code>offline_local_mcp.json</code> (открывает <code>local_only</code>).
       <div class="row" style="margin-top:8px;">
         <label><input type="checkbox" id="chkEnforceLocalOnly" ${c.enforce_local_only_in_mcp ? 'checked' : ''} /> Блокировать <code>local_only</code> в облачном MCP</label>
         <label><input type="checkbox" id="chkAllowOfflineMcp" ${c.allow_offline_mcp_override ? 'checked' : ''} /> Разрешить оффлайн-режим <code>--allow-local-only</code></label>
@@ -2220,30 +3082,65 @@ async function loadConnectInfo() {
     </details>
     <div class="subcard">
       <strong>Папки на этом ПК:</strong>
-      <div>Inbox (сюда кидать файлы, <code>_PRIVATE/</code> для личных): <code>${esc(c.inbox_dir)}</code></div>
+      <div>Inbox (<code>_PRIVATE/</code> для личных): <code>${esc(c.inbox_dir)}</code></div>
       <div>Parsed Markdown (.md): <code>${esc(c.parsed_dir)}</code></div>
     </div>
   `;
   loadDoctorBox();
 }
-let GRAPH_CACHE = { nodes: [], edges: [] };
 function topicColor(topic) {
   const palette = ['#3b82f6','#10b981','#f59e0b','#a855f7','#ec4899','#06b6d4','#64748b'];
   const idx = Math.max(0, TOPICS_LIST.indexOf(topic));
   return palette[idx % palette.length];
 }
+function applyGraphViewBox() {
+  const svg = document.getElementById('graphSvg');
+  if (svg) svg.setAttribute('viewBox', `${GRAPH_VIEW.x} ${GRAPH_VIEW.y} ${GRAPH_VIEW.w} ${GRAPH_VIEW.h}`);
+}
+function graphZoom(factor) {
+  const cx = GRAPH_VIEW.x + GRAPH_VIEW.w / 2;
+  const cy = GRAPH_VIEW.y + GRAPH_VIEW.h / 2;
+  GRAPH_VIEW.w = Math.max(240, Math.min(2400, GRAPH_VIEW.w / factor));
+  GRAPH_VIEW.h = Math.max(130, Math.min(1300, GRAPH_VIEW.h / factor));
+  GRAPH_VIEW.x = cx - GRAPH_VIEW.w / 2;
+  GRAPH_VIEW.y = cy - GRAPH_VIEW.h / 2;
+  applyGraphViewBox();
+}
+function graphReset() {
+  GRAPH_VIEW = { x: 0, y: 0, w: 960, h: 520 };
+  GRAPH_SELECTED = null;
+  applyGraphViewBox();
+  renderGraphSvg();
+}
+async function focusInGraph(docId) {
+  GRAPH_SELECTED = docId;
+  showTab('graph');
+  await loadGraph();
+  const p = GRAPH_POS[docId];
+  if (p) {
+    GRAPH_VIEW = { x: p.x - 300, y: p.y - 165, w: 600, h: 330 };
+    applyGraphViewBox();
+  }
+  selectGraphNode(docId);
+}
 function selectGraphNode(docId) {
+  GRAPH_SELECTED = docId;
+  renderGraphSvg();
   const n = (GRAPH_CACHE.nodes || []).find(x => x.id === docId);
   if (!n) return;
   const rels = (GRAPH_CACHE.edges || []).filter(e => e.source === docId || e.target === docId);
   document.getElementById('graphNodeDetail').innerHTML = `
     <div class="row" style="justify-content:space-between;">
       <div>
-        <strong>${esc(n.filename)}</strong> — <span class="muted">${esc(n.topic)} | ${n.page_count} стр.</span>
+        <strong>${esc(n.filename)}</strong> — <span class="muted">${esc(n.topic)} · ${n.page_count} стр. · Память: ${n.memory_count || 0} · События: ${n.event_count || 0}</span>
         ${badge(n.quality_tier)} ${!n.is_active ? '<span class="badge badge-old">Устарел</span>' : ''}
         ${n.privacy_level === 'local_only' ? '<span class="badge badge-priv">local_only</span>' : ''}
       </div>
-      <button onclick="showTab('docs'); viewDoc('${esc(n.id)}')">Открыть документ и Markdown</button>
+      <div class="row">
+        <button class="mini" onclick="openDoc('${esc(n.id)}')">Открыть документ</button>
+        <a class="btn-link" href="/api/documents/${encodeURIComponent(n.id)}/original?inline=1" target="_blank">Открыть оригинал</a>
+        <a class="btn-link" href="/api/documents/${encodeURIComponent(n.id)}/pages/1/render" target="_blank">Скан стр.1 (PNG)</a>
+      </div>
     </div>
     <div class="muted" style="margin:6px 0;">${esc(n.summary || '')}</div>
     <div><strong>Связи (${rels.length}):</strong> ${rels.map(e => {
@@ -2252,6 +3149,78 @@ function selectGraphNode(docId) {
       return `<span class="badge badge-tbl" style="cursor:pointer;" onclick="selectGraphNode('${esc(otherId)}')">${esc(otherName)} [${esc(e.relation_type)}: ${esc(e.shared_value)}]</span>`;
     }).join(' ') || '<span class="muted">Нет связей</span>'}</div>
   `;
+}
+function renderGraphSvg() {
+  const svg = document.getElementById('graphSvg');
+  if (!svg) return;
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  const ns = 'http://www.w3.org/2000/svg';
+  const W = 960, H = 520;
+  const nodes = GRAPH_CACHE.nodes || [];
+  if (!nodes.length) {
+    const t = document.createElementNS(ns, 'text');
+    t.setAttribute('x', '480'); t.setAttribute('y', '260'); t.setAttribute('text-anchor', 'middle');
+    t.setAttribute('fill', '#94a3b8'); t.setAttribute('font-size', '15');
+    t.textContent = 'Нет документов для отображения графа';
+    svg.appendChild(t);
+    return;
+  }
+  const neighborSet = new Set();
+  if (GRAPH_SELECTED) {
+    neighborSet.add(GRAPH_SELECTED);
+    (GRAPH_CACHE.edges || []).forEach(e => {
+      if (e.source === GRAPH_SELECTED) neighborSet.add(e.target);
+      if (e.target === GRAPH_SELECTED) neighborSet.add(e.source);
+    });
+  }
+
+  (GRAPH_CACHE.edges || []).forEach(e => {
+    const p1 = GRAPH_POS[e.source], p2 = GRAPH_POS[e.target];
+    if (!p1 || !p2) return;
+    const activeEdge = !GRAPH_SELECTED || (e.source === GRAPH_SELECTED || e.target === GRAPH_SELECTED);
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', p1.x); line.setAttribute('y1', p1.y);
+    line.setAttribute('x2', p2.x); line.setAttribute('y2', p2.y);
+    line.setAttribute('stroke', e.relation_type === 'supersedes' ? '#f59e0b' : (activeEdge ? '#60a5fa' : '#334155'));
+    line.setAttribute('stroke-opacity', activeEdge ? '0.9' : '0.22');
+    line.setAttribute('stroke-width', activeEdge && GRAPH_SELECTED ? '2.4' : (e.directed ? '2' : '1.4'));
+    if (e.relation_type === 'supersedes') line.setAttribute('stroke-dasharray', '5,4');
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = `${e.source_filename} — ${e.target_filename} (${e.relation_type}: ${e.shared_value})`;
+    line.appendChild(title);
+    svg.appendChild(line);
+  });
+
+  nodes.forEach(n => {
+    const p = GRAPH_POS[n.id];
+    if (!p) return;
+    const isSel = GRAPH_SELECTED === n.id;
+    const isRel = !GRAPH_SELECTED || neighborSet.has(n.id);
+    const g = document.createElementNS(ns, 'g');
+    g.style.cursor = 'pointer';
+    g.setAttribute('opacity', isRel ? '1' : '0.25');
+    g.onclick = (ev) => { ev.stopPropagation(); selectGraphNode(n.id); };
+    const r = Math.min(25, 11 + Math.sqrt(n.degree || 0) * 3) + (isSel ? 3 : 0);
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', p.x); c.setAttribute('cy', p.y); c.setAttribute('r', String(r));
+    c.setAttribute('fill', topicColor(n.topic));
+    c.setAttribute('fill-opacity', n.is_active ? '0.92' : '0.45');
+    c.setAttribute('stroke', isSel ? '#38bdf8' : (n.privacy_level === 'local_only' ? '#ef4444' : '#e2e8f0'));
+    c.setAttribute('stroke-width', isSel ? '3.5' : (n.privacy_level === 'local_only' ? '2.5' : '1.5'));
+    if (!n.is_active) c.setAttribute('stroke-dasharray', '3,3');
+    const ttl = document.createElementNS(ns, 'title');
+    ttl.textContent = `${n.filename} [${n.topic}] (связей: ${n.degree}, память: ${n.memory_count || 0})`;
+    c.appendChild(ttl);
+    g.appendChild(c);
+
+    const lbl = document.createElementNS(ns, 'text');
+    lbl.setAttribute('x', p.x); lbl.setAttribute('y', p.y + r + 13);
+    lbl.setAttribute('text-anchor', 'middle'); lbl.setAttribute('fill', isSel ? '#38bdf8' : 'currentColor'); lbl.setAttribute('font-size', '11');
+    const shortName = n.filename.length > 22 ? n.filename.slice(0, 19) + '...' : n.filename;
+    lbl.textContent = shortName;
+    g.appendChild(lbl);
+    svg.appendChild(g);
+  });
 }
 async function loadGraph() {
   const gtf = document.getElementById('graphTopicFilter');
@@ -2270,82 +3239,71 @@ async function loadGraph() {
   }
   document.getElementById('graphStats').innerText = `Узлов: ${data.node_count} | Связей: ${data.edge_count}`;
   document.getElementById('graphEdgesCount').innerText = data.edge_count;
+  const topicsSeen = Array.from(new Set((data.nodes || []).map(n => n.topic)));
+  document.getElementById('graphLegend').innerHTML =
+    topicsSeen.map(tp => `<span class="row" style="gap:4px;"><span style="width:10px;height:10px;border-radius:50%;background:${topicColor(tp)};display:inline-block;"></span>${esc(tp)}</span>`).join(' ') +
+    ` <span class="row" style="gap:4px;"><span style="width:10px;height:10px;border-radius:50%;border:2px solid #ef4444;display:inline-block;"></span>local_only</span>`;
+
   document.getElementById('graphEdgesList').innerHTML = (data.edges || []).slice(0, 120).map(e =>
-    `<div style="padding:3px 0; border-bottom:1px solid #1e293b;">
-      <strong style="cursor:pointer; color:#93c5fd;" onclick="selectGraphNode('${esc(e.source)}')">${esc(e.source_filename)}</strong>
+    `<div style="padding:3px 0; border-bottom:1px solid var(--border);">
+      <strong style="cursor:pointer; color:var(--accent);" onclick="selectGraphNode('${esc(e.source)}')">${esc(e.source_filename)}</strong>
       ${e.directed ? ' → ' : ' ↔ '}
-      <strong style="cursor:pointer; color:#93c5fd;" onclick="selectGraphNode('${esc(e.target)}')">${esc(e.target_filename)}</strong>
+      <strong style="cursor:pointer; color:var(--accent);" onclick="selectGraphNode('${esc(e.target)}')">${esc(e.target_filename)}</strong>
       <span class="badge badge-tbl">${esc(e.relation_type)}</span> <code>${esc(e.shared_value)}</code>
     </div>`
   ).join('') || '<div class="muted">Связей пока нет (загрузите несколько документов с общими реквизитами).</div>';
 
-  const svg = document.getElementById('graphSvg');
-  while (svg.firstChild) svg.removeChild(svg.firstChild);
-  const ns = 'http://www.w3.org/2000/svg';
-  const W = 960, H = 520;
-  const nodes = data.nodes || [];
-  if (!nodes.length) {
-    const t = document.createElementNS(ns, 'text');
-    t.setAttribute('x', '480'); t.setAttribute('y', '260'); t.setAttribute('text-anchor', 'middle');
-    t.setAttribute('fill', '#94a3b8'); t.setAttribute('font-size', '15');
-    t.textContent = 'Нет документов для отображения графа';
-    svg.appendChild(t);
-    return;
-  }
-  const pos = {};
-  const cx = W / 2, cy = H / 2, rad = Math.min(W, H) * 0.36;
-  const ordered = [...nodes].sort((a, b) => (a.topic || '').localeCompare(b.topic || '') || a.filename.localeCompare(b.filename));
+  GRAPH_POS = {};
+  const cx = 480, cy = 260, rad = Math.min(960, 520) * 0.36;
+  const ordered = [...(data.nodes || [])].sort((a, b) => (a.topic || '').localeCompare(b.topic || '') || a.filename.localeCompare(b.filename));
   ordered.forEach((n, idx) => {
-    const angle = (2 * Math.PI * idx) / ordered.length - Math.PI / 2;
+    const angle = (2 * Math.PI * idx) / Math.max(1, ordered.length) - Math.PI / 2;
     const ring = ordered.length > 14 && (idx % 2 === 1) ? 0.68 : 1.0;
-    pos[n.id] = { x: cx + rad * ring * Math.cos(angle), y: cy + rad * ring * Math.sin(angle) };
+    GRAPH_POS[n.id] = { x: cx + rad * ring * Math.cos(angle), y: cy + rad * ring * Math.sin(angle) };
   });
-
-  (data.edges || []).forEach(e => {
-    const p1 = pos[e.source], p2 = pos[e.target];
-    if (!p1 || !p2) return;
-    const line = document.createElementNS(ns, 'line');
-    line.setAttribute('x1', p1.x); line.setAttribute('y1', p1.y);
-    line.setAttribute('x2', p2.x); line.setAttribute('y2', p2.y);
-    line.setAttribute('stroke', e.relation_type === 'supersedes' ? '#f59e0b' : (e.directed ? '#a855f7' : '#475569'));
-    line.setAttribute('stroke-width', e.directed ? '2' : '1.4');
-    if (e.relation_type === 'supersedes') line.setAttribute('stroke-dasharray', '5,4');
-    const title = document.createElementNS(ns, 'title');
-    title.textContent = `${e.source_filename} — ${e.target_filename} (${e.relation_type}: ${e.shared_value})`;
-    line.appendChild(title);
-    svg.appendChild(line);
-  });
-
-  ordered.forEach(n => {
-    const p = pos[n.id];
-    const g = document.createElementNS(ns, 'g');
-    g.style.cursor = 'pointer';
-    g.onclick = () => selectGraphNode(n.id);
-    const r = Math.min(24, 11 + Math.sqrt(n.degree || 0) * 3);
-    const c = document.createElementNS(ns, 'circle');
-    c.setAttribute('cx', p.x); c.setAttribute('cy', p.y); c.setAttribute('r', String(r));
-    c.setAttribute('fill', topicColor(n.topic));
-    c.setAttribute('fill-opacity', n.is_active ? '0.9' : '0.45');
-    c.setAttribute('stroke', n.privacy_level === 'local_only' ? '#ef4444' : '#e2e8f0');
-    c.setAttribute('stroke-width', n.privacy_level === 'local_only' ? '2.5' : '1.5');
-    if (!n.is_active) c.setAttribute('stroke-dasharray', '3,3');
-    const ttl = document.createElementNS(ns, 'title');
-    ttl.textContent = `${n.filename} [${n.topic}] (связей: ${n.degree})`;
-    c.appendChild(ttl);
-    g.appendChild(c);
-
-    const lbl = document.createElementNS(ns, 'text');
-    lbl.setAttribute('x', p.x); lbl.setAttribute('y', p.y + r + 13);
-    lbl.setAttribute('text-anchor', 'middle'); lbl.setAttribute('fill', '#cbd5e1'); lbl.setAttribute('font-size', '11');
-    const shortName = n.filename.length > 22 ? n.filename.slice(0, 19) + '...' : n.filename;
-    lbl.textContent = shortName;
-    g.appendChild(lbl);
-    svg.appendChild(g);
-  });
+  renderGraphSvg();
 }
+(function setupGraphPanZoom() {
+  const svg = document.getElementById('graphSvg');
+  if (!svg) return;
+  svg.addEventListener('wheel', e => {
+    e.preventDefault();
+    graphZoom(e.deltaY < 0 ? 1.12 : 0.89);
+  }, { passive: false });
+  svg.addEventListener('mousedown', e => {
+    GRAPH_DRAG = { x: e.clientX, y: e.clientY, vx: GRAPH_VIEW.x, vy: GRAPH_VIEW.y };
+    svg.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', e => {
+    if (!GRAPH_DRAG) return;
+    const rect = svg.getBoundingClientRect();
+    const scaleX = GRAPH_VIEW.w / Math.max(1, rect.width);
+    const scaleY = GRAPH_VIEW.h / Math.max(1, rect.height);
+    GRAPH_VIEW.x = GRAPH_DRAG.vx - (e.clientX - GRAPH_DRAG.x) * scaleX;
+    GRAPH_VIEW.y = GRAPH_DRAG.vy - (e.clientY - GRAPH_DRAG.y) * scaleY;
+    applyGraphViewBox();
+  });
+  window.addEventListener('mouseup', () => {
+    if (GRAPH_DRAG) {
+      GRAPH_DRAG = null;
+      svg.style.cursor = 'grab';
+    }
+  });
+})();
+window.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    showTab('search');
+    const sq = document.getElementById('searchQuery');
+    if (sq) sq.focus();
+  }
+});
 (function bootHarnessUi() {
-  loadStatus();
-  loadDocs();
+  try {
+    const savedTheme = localStorage.getItem('docvault_theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') applyTheme(savedTheme);
+  } catch (_) {}
+  loadOverview();
   const sp = new URLSearchParams(window.location.search);
   const d = sp.get('doc');
   const p = sp.get('page');
@@ -2358,7 +3316,6 @@ async function loadGraph() {
 </body>
 </html>
 """
-
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
