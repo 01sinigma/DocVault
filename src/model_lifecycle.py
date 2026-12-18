@@ -1,4 +1,4 @@
-"""Lazy model lifecycle manager with idle TTL auto-unloading to keep idle RAM ~150-300 MB."""
+"""Lazy model lifecycle manager with idle TTL auto-unloading and deduplicated registry."""
 
 from __future__ import annotations
 
@@ -54,11 +54,27 @@ _REAPER_STARTED = False
 def register_managed_model(model: TTLLazyModel) -> None:
     global _REAPER_STARTED
     with _REGISTRY_LOCK:
-        _REGISTRY.append(model)
+        # Replace existing entry with same model name if inactive to prevent unbounded registry growth
+        for i, existing in enumerate(_REGISTRY):
+            if existing is model:
+                return
+            if existing.name == model.name and not existing.is_loaded:
+                _REGISTRY[i] = model
+                break
+        else:
+            _REGISTRY.append(model)
         if not _REAPER_STARTED:
             _REAPER_STARTED = True
             t = threading.Thread(target=_reaper_loop, name="pdh-model-ttl-reaper", daemon=True)
             t.start()
+
+
+def unregister_managed_model(model: TTLLazyModel) -> None:
+    with _REGISTRY_LOCK:
+        try:
+            _REGISTRY.remove(model)
+        except ValueError:
+            pass
 
 
 def _reaper_loop() -> None:
@@ -85,8 +101,12 @@ def get_loaded_models_status() -> list[dict[str, Any]]:
     now = time.monotonic()
     with _REGISTRY_LOCK:
         items = list(_REGISTRY)
+    seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for m in items:
+        if m.name in seen and not m.is_loaded:
+            continue
+        seen.add(m.name)
         out.append(
             {
                 "name": m.name,

@@ -1,501 +1,573 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape from 'cytoscape';
-import { ExternalLink, Lock, Maximize2, RefreshCw } from 'lucide-react';
-import { apiGet, apiPost } from '../api';
-import type { GraphData, StatusResponse } from '../types';
+import {
+  Check,
+  ExternalLink,
+  Focus,
+  FolderOpen,
+  Layers,
+  Maximize2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { apiGet, apiOpenNative, apiPost, apiRevealInOs } from '../api';
+import type { FolderNode, GraphData, GraphEdge, GraphNode, StatusInfo } from '../types';
+import { ReviewStatusBadge } from './ReviewStatusBadge';
 
 interface Props {
-  status: StatusResponse | null;
-  focusDocId: string | null;
+  status: StatusInfo | null;
+  folders: FolderNode[];
+  focusDocId: string;
   theme: 'light' | 'dark';
-  onOpenDoc: (docId: string) => void;
-  notify: (msg: string, isErr?: boolean) => void;
+  onOpenDoc: (docId: string, page?: number) => void;
+  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
 
-type SelectedEdgeInfo = GraphData['edges'][number];
+const RELATION_COLORS: Record<string, string> = {
+  exact: '#2563eb',
+  wikilink: '#7c3aed',
+  semantic: '#64748b',
+  version: '#d97706',
+  attachment: '#059669',
+  entity_hub: '#db2777',
+  topic_hub: '#0d9488',
+};
 
-export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Props) {
+function buildCyStylesheet(theme: 'light' | 'dark', edgeCount: number): cytoscape.StylesheetStyle[] {
+  const isDark = theme === 'dark';
+  const textFg = isDark ? '#f8fafc' : '#0f172a';
+  const labelBg = isDark ? '#0f172a' : '#ffffff';
+  const labelBorder = isDark ? '#334155' : '#cbd5e1';
+  const docFill = isDark ? '#1d4ed8' : '#2563eb';
+  const verifiedFill = isDark ? '#047857' : '#059669';
+  const recheckFill = isDark ? '#b45309' : '#d97706';
+  const edgeOpacity = edgeCount > 300 ? 0.55 : 0.8;
+
+  return [
+    {
+      selector: 'node',
+      style: {
+        label: 'data(shortLabel)',
+        color: textFg,
+        'font-size': '11px',
+        'font-weight': 600,
+        'text-valign': 'bottom',
+        'text-halign': 'center',
+        'text-margin-y': 6,
+        'text-wrap': 'ellipsis',
+        'text-max-width': '135px',
+        'text-background-color': labelBg,
+        'text-background-opacity': 0.92,
+        'text-background-padding': '3px',
+        'text-background-shape': 'roundrectangle',
+        'text-border-width': 1,
+        'text-border-color': labelBorder,
+        'text-border-opacity': 0.8,
+        'background-color': docFill,
+        width: 'mapData(degree, 0, 12, 26, 48)',
+        height: 'mapData(degree, 0, 12, 26, 48)',
+        'border-width': 2,
+        'border-color': labelBg,
+      },
+    },
+    {
+      selector: 'node[analysis_status = "verified_agent"]',
+      style: { 'background-color': verifiedFill },
+    },
+    {
+      selector: 'node[analysis_status = "needs_recheck"]',
+      style: { 'background-color': recheckFill },
+    },
+    {
+      selector: 'node[node_type = "entity"]',
+      style: {
+        shape: 'diamond',
+        'background-color': '#db2777',
+        width: 28,
+        height: 28,
+        'font-size': '10px',
+      },
+    },
+    {
+      selector: 'node[node_type = "topic"]',
+      style: {
+        shape: 'round-hexagon',
+        'background-color': '#0d9488',
+        width: 34,
+        height: 34,
+      },
+    },
+    {
+      selector: 'node:selected',
+      style: {
+        'border-width': 4,
+        'border-color': '#f59e0b',
+        'font-size': '12px',
+      },
+    },
+    {
+      selector: 'edge',
+      style: {
+        'curve-style': edgeCount > 400 ? 'haystack' : 'bezier',
+        width: 'mapData(confidence, 0.5, 1.0, 1.5, 3)',
+        'line-color': 'data(edgeColor)',
+        'target-arrow-color': 'data(edgeColor)',
+        'target-arrow-shape': 'none',
+        opacity: edgeOpacity,
+        label: '',
+        color: textFg,
+        'font-size': '9px',
+        'text-background-color': labelBg,
+        'text-background-opacity': 0.9,
+        'text-background-padding': '2px',
+      },
+    },
+    {
+      selector: 'edge[?directed]',
+      style: { 'target-arrow-shape': 'triangle', 'arrow-scale': 0.8 },
+    },
+    {
+      selector: 'edge[status = "proposed"]',
+      style: { 'line-style': 'dashed', opacity: 0.65 },
+    },
+    {
+      selector: 'edge:selected',
+      style: {
+        label: 'data(relation_label)',
+        width: 3.5,
+        opacity: 1,
+      },
+    },
+    {
+      selector: '.lod-hidden-label',
+      style: {
+        label: '',
+        'text-background-opacity': 0,
+        'text-border-opacity': 0,
+      },
+    },
+    {
+      selector: '.dimmed',
+      style: { opacity: 0.16 },
+    },
+  ];
+}
+
+export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
-  const [graph, setGraph] = useState<GraphData>({ nodes: [], edges: [] });
+
+  const [graph, setGraph] = useState<GraphData | null>(null);
   const [topicFilter, setTopicFilter] = useState('');
-  const [layoutName, setLayoutName] = useState<'cose' | 'circle'>('cose');
-  const [includeEntities, setIncludeEntities] = useState(true);
+  const [relationFilter, setRelationFilter] = useState('');
+  const [includeEntities, setIncludeEntities] = useState(false);
   const [includeTopics, setIncludeTopics] = useState(false);
   const [hideSemantic, setHideSemantic] = useState(false);
-  const [limitNodes, setLimitNodes] = useState(120);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusDocId);
-  const [selectedEdge, setSelectedEdge] = useState<SelectedEdgeInfo | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [includeProposed, setIncludeProposed] = useState(false);
+  const [egoOneHop, setEgoOneHop] = useState(false);
 
-  const loadGraph = useCallback(async () => {
+  const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<GraphEdge | null>(null);
+  const [rebuilding, setRebuilding] = useState(false);
+
+  async function loadGraph() {
     try {
-      setLoadError(null);
-      const params = new URLSearchParams();
-      if (topicFilter) params.set('topic', topicFilter);
-      params.set('include_entities', String(includeEntities));
-      params.set('include_topics', String(includeTopics));
-      params.set('hide_semantic', String(hideSemantic));
-      params.set('limit_nodes', String(limitNodes));
-      const data = await apiGet<GraphData>(`/api/graph?${params.toString()}`);
+      const qs = new URLSearchParams();
+      if (topicFilter) qs.set('topic', topicFilter);
+      if (relationFilter) qs.set('relation_type', relationFilter);
+      if (includeEntities) qs.set('include_entities', 'true');
+      if (includeTopics) qs.set('include_topics', 'true');
+      if (hideSemantic) qs.set('hide_semantic', 'true');
+      if (includeProposed) qs.set('include_proposed', 'true');
+      const data = await apiGet<GraphData>(`/api/graph?${qs.toString()}`);
       setGraph(data);
-    } catch (e) {
-      setLoadError(String(e));
-      notify(String(e), true);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
     }
-  }, [topicFilter, includeEntities, includeTopics, hideSemantic, limitNodes, notify]);
+  }
 
   useEffect(() => {
-    loadGraph();
-  }, [loadGraph]);
+    void loadGraph();
+  }, [topicFilter, relationFilter, includeEntities, includeTopics, hideSemantic, includeProposed]);
 
+  const connectedEdgesForSelected = useMemo(() => {
+    if (!graph || !selectedNode) return [];
+    return graph.edges.filter((e) => e.source === selectedNode.id || e.target === selectedNode.id);
+  }, [graph, selectedNode]);
+
+  // Build / rebuild graph layout ONLY when graph data changes
   useEffect(() => {
-    const onSync = () => loadGraph();
-    window.addEventListener('docvault:sync', onSync);
-    return () => window.removeEventListener('docvault:sync', onSync);
-  }, [loadGraph]);
-
-  useEffect(() => {
-    if (focusDocId) setSelectedNodeId(focusDocId);
-  }, [focusDocId]);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-
-    const textColor = theme === 'dark' ? '#e2e8f0' : '#0f172a';
-    const semanticColor = theme === 'dark' ? '#475569' : '#94a3b8';
-    const exactColor = theme === 'dark' ? '#38bdf8' : '#0284c7';
-    const entityHubColor = theme === 'dark' ? '#34d399' : '#059669';
-    const attachColor = theme === 'dark' ? '#fbbf24' : '#d97706';
-    const topicHubColor = theme === 'dark' ? '#64748b' : '#cbd5e1';
-    const accent = theme === 'dark' ? '#3b82f6' : '#2563eb';
-    const privColor = theme === 'dark' ? '#f87171' : '#dc2626';
-
-    const elements: cytoscape.ElementDefinition[] = [
-      ...graph.nodes.map((n) => {
-        const nodeLabel = n.label || n.filename || n.id || 'document';
-        return {
-          data: {
-            id: n.id,
-            label: nodeLabel.length > 26 ? `${nodeLabel.slice(0, 24)}…` : nodeLabel,
-            privacy: n.privacy_level,
-            nodeType: n.node_type || 'document',
-            topic: n.topic,
-          },
-        };
-      }),
-      ...graph.edges.map((e, i) => ({
-        data: {
-          id: `e_${i}_${e.source}_${e.target}`,
-          source: e.source,
-          target: e.target,
-          label: e.relation_label || e.relation_type,
-          category: e.category || 'exact',
-          directed: e.directed ? 'yes' : 'no',
-          rawEdge: e,
-        },
-      })),
-    ];
-
+    if (!containerRef.current || !graph) return;
     const cy = cytoscape({
-      container: el,
-      elements,
-      style: [
-        {
-          selector: 'node',
-          style: {
-            label: 'data(label)',
-            'font-size': '11px',
-            color: textColor,
-            'text-valign': 'bottom',
-            'text-margin-y': 6,
-            'background-color': accent,
-            width: 28,
-            height: 28,
-            'border-width': 2,
-            'border-color': theme === 'dark' ? '#0f172a' : '#ffffff',
+      container: containerRef.current,
+      elements: [
+        ...graph.nodes.map((n) => ({
+          data: {
+            ...n,
+            shortLabel: n.label.length > 26 ? `${n.label.slice(0, 24)}…` : n.label,
           },
-        },
-        {
-          selector: 'node[nodeType = "entity"]',
-          style: {
-            shape: 'diamond',
-            'background-color': entityHubColor,
-            width: 22,
-            height: 22,
-            'font-size': '10px',
+        })),
+        ...graph.edges.map((e, i) => ({
+          data: {
+            ...e,
+            id: `e_${e.relation_id || i}_${e.source}_${e.target}_${e.relation_type}`,
+            edgeColor: RELATION_COLORS[e.category] || '#64748b',
           },
-        },
-        {
-          selector: 'node[nodeType = "topic"]',
-          style: {
-            shape: 'hexagon',
-            'background-color': theme === 'dark' ? '#818cf8' : '#4f46e5',
-            width: 32,
-            height: 32,
-          },
-        },
-        {
-          selector: 'node[privacy = "local_only"]',
-          style: {
-            'background-color': privColor,
-          },
-        },
-        {
-          selector: 'node:selected',
-          style: {
-            'border-color': '#f59e0b',
-            'border-width': 4,
-            width: 36,
-            height: 36,
-          },
-        },
-        {
-          selector: 'edge',
-          style: {
-            width: 1.6,
-            'line-color': exactColor,
-            'target-arrow-color': exactColor,
-            'curve-style': 'bezier',
-            opacity: 0.85,
-          },
-        },
-        {
-          selector: 'edge[category = "semantic"]',
-          style: {
-            width: 1.2,
-            'line-style': 'dashed',
-            'line-color': semanticColor,
-            opacity: 0.55,
-          },
-        },
-        {
-          selector: 'edge[category = "entity_hub"]',
-          style: {
-            width: 1.5,
-            'line-style': 'dotted',
-            'line-color': entityHubColor,
-            opacity: 0.8,
-          },
-        },
-        {
-          selector: 'edge[category = "topic_hub"]',
-          style: {
-            width: 1.1,
-            'line-color': topicHubColor,
-            opacity: 0.5,
-          },
-        },
-        {
-          selector: 'edge[directed = "yes"]',
-          style: {
-            width: 2,
-            'line-color': attachColor,
-            'target-arrow-color': attachColor,
-            'target-arrow-shape': 'triangle',
-          },
-        },
-        {
-          selector: 'edge:selected',
-          style: {
-            width: 3,
-            'line-color': '#f59e0b',
-            opacity: 1,
-          },
-        },
+        })),
       ],
-      layout: (
-        layoutName === 'cose'
-          ? {
-              name: 'cose',
-              animate: false,
-              idealEdgeLength: 120,
-              nodeRepulsion: 7500,
-              padding: 36,
-            }
-          : {
-              name: 'circle',
-              animate: false,
-              padding: 36,
-            }
-      ) as cytoscape.LayoutOptions,
+      style: buildCyStylesheet(theme, graph.edges.length),
+      layout: {
+        name: graph.nodes.length > 180 ? 'circle' : 'cose',
+        animate: false,
+        nodeDimensionsIncludeLabels: true,
+        padding: 34,
+        idealEdgeLength: 110,
+        nodeRepulsion: 9500,
+        nodeOverlap: 24,
+      } as cytoscape.LayoutOptions,
     });
+    cyRef.current = cy;
+
+    const applyZoomLod = () => {
+      const z = cy.zoom();
+      cy.nodes().forEach((n) => {
+        const important = n.selected() || Number(n.data('degree') || 0) >= 3 || z >= 0.6;
+        if (important) {
+          n.removeClass('lod-hidden-label');
+        } else {
+          n.addClass('lod-hidden-label');
+        }
+      });
+    };
+    cy.on('zoom', applyZoomLod);
+    applyZoomLod();
 
     cy.on('tap', 'node', (evt) => {
+      const data = evt.target.data() as GraphNode;
+      setSelectedNode(data);
       setSelectedEdge(null);
-      setSelectedNodeId(evt.target.id());
-    });
-    cy.on('tap', 'edge', (evt) => {
-      const raw = evt.target.data('rawEdge') as SelectedEdgeInfo | undefined;
-      if (raw) setSelectedEdge(raw);
     });
 
-    if (selectedNodeId) {
-      const target = cy.getElementById(selectedNodeId);
+    cy.on('tap', 'edge', (evt) => {
+      const data = evt.target.data() as GraphEdge;
+      setSelectedEdge(data);
+      setSelectedNode(null);
+    });
+
+    cy.on('dbltap', 'node', (evt) => {
+      const data = evt.target.data() as GraphNode;
+      if ((data.node_type || 'document') === 'document') {
+        void apiOpenNative(data.id, 'archive')
+          .then((res) => notify(`Открыт файл: ${res.filename}`, 'ok'))
+          .catch((err) => notify(err instanceof Error ? err.message : String(err), 'err'));
+      }
+    });
+
+    if (focusDocId) {
+      const target = cy.getElementById(focusDocId);
       if (target && target.nonempty()) {
         target.select();
-        cy.center(target);
+        const found = graph.nodes.find((x) => x.id === focusDocId) || null;
+        setSelectedNode(found);
       }
     }
 
-    cyRef.current = cy;
     return () => {
       cy.destroy();
       cyRef.current = null;
     };
-  }, [graph, layoutName, theme]);
+  }, [graph]);
 
+  // Update styles on theme change WITHOUT re-running force layout!
+  useEffect(() => {
+    if (!cyRef.current || !graph) return;
+    cyRef.current.style(buildCyStylesheet(theme, graph.edges.length));
+  }, [theme]);
+
+  // 1-hop ego neighborhood highlighting
   useEffect(() => {
     const cy = cyRef.current;
-    if (!cy || !selectedNodeId) return;
-    cy.nodes().unselect();
-    const target = cy.getElementById(selectedNodeId);
-    if (target && target.nonempty()) {
-      target.select();
-      cy.animate({ center: { eles: target }, duration: 250 });
+    if (!cy) return;
+    cy.elements().removeClass('dimmed');
+    if (egoOneHop && selectedNode) {
+      const center = cy.getElementById(selectedNode.id);
+      if (center && center.nonempty()) {
+        const keep = center.closedNeighborhood();
+        cy.elements().difference(keep).addClass('dimmed');
+      }
     }
-  }, [selectedNodeId]);
-
-  const selectedNode = graph.nodes.find((n) => n.id === selectedNodeId) || null;
-  const breakdown = graph.edge_breakdown || {};
-
-  async function handleRebuildRelations() {
-    try {
-      await apiPost('/api/relations/rebuild');
-      notify('Семантические связи пересчитаны');
-      await loadGraph();
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
+  }, [egoOneHop, selectedNode]);
 
   return (
-    <div className="flex flex-col h-full gap-4">
+    <div className="space-y-3">
+      {/* Graph Controls */}
       <div
-        className="rounded-xl border p-3 space-y-2.5"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs"
         style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={topicFilter}
-              onChange={(e) => setTopicFilter(e.target.value)}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <option value="">Все темы</option>
-              {(status?.topics || []).map((t) => (
-                <option key={t} value={t}>{t}</option>
-              ))}
-            </select>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={topicFilter}
+            onChange={(e) => setTopicFilter(e.target.value)}
+            className="rounded-lg border px-2 py-1.5"
+            style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+          >
+            <option value="">Все папки ({graph?.doc_node_count ?? 0})</option>
+            {folders.map((f) => (
+              <option key={f.path} value={f.path}>
+                {'— '.repeat(Math.max(0, f.depth - 1)) + f.name} ({f.total_doc_count})
+              </option>
+            ))}
+          </select>
 
-            <select
-              value={layoutName}
-              onChange={(e) => setLayoutName(e.target.value as 'cose' | 'circle')}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <option value="cose">Силовая раскладка</option>
-              <option value="circle">Круговая раскладка</option>
-            </select>
+          <select
+            value={relationFilter}
+            onChange={(e) => setRelationFilter(e.target.value)}
+            className="rounded-lg border px-2 py-1.5"
+            style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+          >
+            <option value="">Все связи ({graph?.edge_count ?? 0})</option>
+            {(graph?.relation_types || []).map((rt) => (
+              <option key={rt} value={rt}>{rt}</option>
+            ))}
+          </select>
 
-            <select
-              value={limitNodes}
-              onChange={(e) => setLimitNodes(Number(e.target.value))}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <option value={60}>До 60 док.</option>
-              <option value={120}>До 120 док.</option>
-              <option value={250}>До 250 док.</option>
-            </select>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
+            <input type="checkbox" checked={includeProposed} onChange={(e) => setIncludeProposed(e.target.checked)} />
+            Предложенные ({graph?.proposed_edge_count ?? 0})
+          </label>
 
-            <button
-              onClick={() => cyRef.current?.fit(undefined, 32)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-sm cursor-pointer"
-              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <Maximize2 className="w-4 h-4" />
-              Вместить
-            </button>
-          </div>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
+            <input type="checkbox" checked={includeEntities} onChange={(e) => setIncludeEntities(e.target.checked)} />
+            <Layers className="h-3.5 w-3.5" />
+            Сущности
+          </label>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-            <span>
-              Документов: {graph.doc_node_count ?? graph.nodes.length}
-              {graph.entity_node_count ? ` · Сущностей: ${graph.entity_node_count}` : ''}
-              {graph.topic_node_count ? ` · Тем: ${graph.topic_node_count}` : ''}
-              {' · '}Связей: {graph.edges.length}
-            </span>
-            <button
-              onClick={handleRebuildRelations}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Пересчитать связи
-            </button>
-          </div>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
+            <input type="checkbox" checked={includeTopics} onChange={(e) => setIncludeTopics(e.target.checked)} />
+            Разделы
+          </label>
+
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
+            <input type="checkbox" checked={hideSemantic} onChange={(e) => setHideSemantic(e.target.checked)} />
+            Без semantic
+          </label>
+
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
+            <input type="checkbox" checked={egoOneHop} onChange={(e) => setEgoOneHop(e.target.checked)} />
+            <Focus className="h-3.5 w-3.5" />
+            1-hop фокус
+          </label>
         </div>
 
-        {/* Layer toggles + legend */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs" style={{ borderColor: 'var(--border)' }}>
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={includeEntities} onChange={(e) => setIncludeEntities(e.target.checked)} />
-              <span>+ Общие сущности (ИНН, телефоны, №)</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={includeTopics} onChange={(e) => setIncludeTopics(e.target.checked)} />
-              <span>+ Темы</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={hideSemantic} onChange={(e) => setHideSemantic(e.target.checked)} />
-              <span>Скрыть похожие по смыслу</span>
-            </label>
-          </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => cyRef.current?.fit(undefined, 30)}
+            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+            Fit
+          </button>
 
-          <div className="flex flex-wrap items-center gap-3" style={{ color: 'var(--text-muted)' }}>
-            <span>● Документ</span>
-            <span>◆ Сущность</span>
-            <span>⬡ Тема</span>
-            <span>Реквизиты: {breakdown.exact || 0}</span>
-            <span>Сущности: {breakdown.entity_hub || 0}</span>
-            <span>Смысл: {breakdown.semantic || 0}</span>
-          </div>
+          <button
+            type="button"
+            disabled={rebuilding}
+            onClick={async () => {
+              setRebuilding(true);
+              try {
+                await apiPost('/api/relations/rebuild');
+                notify('Кандидатные связи пересчитаны', 'ok');
+                await loadGraph();
+              } finally {
+                setRebuilding(false);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium text-white disabled:opacity-50"
+            style={{ background: 'var(--accent)' }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Пересчитать
+          </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-[480px]">
+      {/* Canvas + Inspector */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_340px]">
         <div
-          className="lg:col-span-8 rounded-xl border min-h-[460px] relative overflow-hidden"
-          style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          className="relative overflow-hidden rounded-xl border"
+          style={{ background: 'var(--surface)', borderColor: 'var(--border)', minHeight: '560px' }}
         >
-          <div ref={containerRef} className="w-full h-full min-h-[460px]" />
-          {loadError ? (
-            <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm" style={{ color: 'var(--danger)' }}>
-              Ошибка загрузки графа: {loadError}
-            </div>
-          ) : graph.nodes.length === 0 ? (
-            <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
-              Граф пока пуст — загрузите документы во вкладке «Документы», чтобы увидеть связи.
-            </div>
-          ) : null}
+          <div ref={containerRef} className="h-[560px] w-full" />
+          <div
+            className="pointer-events-none absolute bottom-2 left-3 rounded px-2 py-1 text-[11px]"
+            style={{ background: 'var(--surface)', color: 'var(--text-muted)', opacity: 0.9 }}
+          >
+            Клик — свойства · Двойной клик по узлу документа — открыть файл на ПК
+          </div>
         </div>
 
-        <div
-          className="lg:col-span-4 rounded-xl border p-4 flex flex-col justify-between"
+        <aside
+          className="rounded-xl border p-4 text-xs"
           style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
         >
           {selectedEdge ? (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">Выбранная связь</h3>
-                <button
-                  onClick={() => setSelectedEdge(null)}
-                  className="text-xs underline cursor-pointer"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  К узлу
-                </button>
+              <div className="font-semibold">Связь: {selectedEdge.relation_label}</div>
+              <div className="space-y-1" style={{ color: 'var(--text-muted)' }}>
+                <div>От: <strong style={{ color: 'var(--text)' }}>{selectedEdge.source_filename}</strong></div>
+                <div>К: <strong style={{ color: 'var(--text)' }}>{selectedEdge.target_filename}</strong></div>
+                <div>Значение: <code>{selectedEdge.shared_value}</code></div>
+                <div>Статус: <strong>{selectedEdge.status}</strong> (уверенность {selectedEdge.confidence})</div>
               </div>
-              <div className="p-3 rounded-lg border text-xs space-y-1.5" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                <div><strong>Тип:</strong> {selectedEdge.relation_label || selectedEdge.relation_type}</div>
-                {selectedEdge.shared_value && <div><strong>Общее значение:</strong> <code>{selectedEdge.shared_value}</code></div>}
-                <div><strong>От:</strong> {selectedEdge.source_filename || selectedEdge.source}</div>
-                <div><strong>К:</strong> {selectedEdge.target_filename || selectedEdge.target}</div>
-              </div>
-              <div className="flex gap-2">
-                {!selectedEdge.source.startsWith('ent:') && !selectedEdge.source.startsWith('topic:') && (
+              {selectedEdge.relation_id > 0 && (
+                <div className="flex gap-2">
                   <button
-                    onClick={() => onOpenDoc(selectedEdge.source)}
-                    className="flex-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer"
-                    style={{ background: 'var(--accent)' }}
+                    type="button"
+                    onClick={async () => {
+                      await apiPost(`/api/relations/${selectedEdge.relation_id}/review`, { action: 'verify' });
+                      notify('Связь подтверждена', 'ok');
+                      setSelectedEdge(null);
+                      await loadGraph();
+                    }}
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-3 py-1.5 font-medium text-white"
+                    style={{ background: 'var(--ok)' }}
                   >
-                    Открыть 1-й файл
+                    <Check className="h-3.5 w-3.5" />
+                    Подтвердить
                   </button>
-                )}
-                {!selectedEdge.target.startsWith('ent:') && !selectedEdge.target.startsWith('topic:') && (
                   <button
-                    onClick={() => onOpenDoc(selectedEdge.target)}
-                    className="flex-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-                    style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                    type="button"
+                    onClick={async () => {
+                      await apiPost(`/api/relations/${selectedEdge.relation_id}/review`, { action: 'reject' });
+                      notify('Связь отклонена', 'ok');
+                      setSelectedEdge(null);
+                      await loadGraph();
+                    }}
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-3 py-1.5 font-medium text-white"
+                    style={{ background: 'var(--danger)' }}
                   >
-                    Открыть 2-й файл
+                    <X className="h-3.5 w-3.5" />
+                    Отклонить
                   </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
-          ) : !selectedNode ? (
-            <div className="text-sm m-auto text-center" style={{ color: 'var(--text-muted)' }}>
-              Нажмите на узел или линию связи графа, чтобы увидеть реквизиты, память и документы.
-            </div>
-          ) : (
-            <div className="space-y-3 overflow-y-auto overflow-x-hidden max-h-[460px] min-w-0">
-              <div className="flex items-start justify-between gap-2 min-w-0">
-                <h3 className="text-sm font-semibold break-all min-w-0">{selectedNode.label || selectedNode.filename || selectedNode.id}</h3>
-                {selectedNode.privacy_level === 'local_only' && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
-                    <Lock className="w-3 h-3" />
-                    local_only
-                  </span>
+          ) : selectedNode ? (
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="font-semibold">{selectedNode.filename}</div>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {selectedNode.topic} · связей: {selectedNode.degree}
+                  </div>
+                </div>
+                {(selectedNode.node_type || 'document') === 'document' && (
+                  <ReviewStatusBadge
+                    analysisStatus={selectedNode.analysis_status}
+                    qualityTier={selectedNode.quality_tier}
+                    compact
+                  />
                 )}
               </div>
-              <div className="text-xs space-y-1" style={{ color: 'var(--text-muted)' }}>
-                <div>Раздел: {selectedNode.topic}</div>
-                {selectedNode.node_type === 'document' && (
-                  <>
-                    <div>Сущностей: {selectedNode.entity_count ?? 0} · Тегов: {selectedNode.tag_count ?? 0} · Таблиц: {selectedNode.table_count ?? 0}</div>
-                    <div>Память: {selectedNode.memory_count} · События: {selectedNode.event_count} · Задачи: {selectedNode.todo_count ?? 0}</div>
-                  </>
-                )}
-              </div>
+
               {selectedNode.summary && (
-                <p className="text-xs leading-relaxed p-2.5 rounded-lg border" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
+                <p className="rounded-lg border p-2.5 text-[11px] leading-relaxed" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                   {selectedNode.summary}
                 </p>
               )}
-              {(selectedNode.node_type === 'document' || !selectedNode.node_type) && (
-                <button
-                  onClick={() => onOpenDoc(selectedNode.id)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-white cursor-pointer"
-                  style={{ background: 'var(--accent)' }}
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  Открыть документ
-                </button>
-              )}
-              <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border)' }}>
-                <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-                  Связи узла ({graph.edges.filter((e) => e.source === selectedNode.id || e.target === selectedNode.id).length})
+
+              {(selectedNode.node_type || 'document') === 'document' && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void apiOpenNative(selectedNode.id, 'archive')
+                        .then((r) => notify(`Открыт: ${r.filename}`, 'ok'))
+                        .catch((e) => notify(String(e), 'err'))
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium text-white"
+                    style={{ background: 'var(--accent)' }}
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Открыть на ПК
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void apiRevealInOs(selectedNode.id, 'archive')
+                        .then((r) => notify(`В папке: ${r.filename}`, 'ok'))
+                        .catch((e) => notify(String(e), 'err'))
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    В папке
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenDoc(selectedNode.id, 1)}
+                    className="rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    Карточка
+                  </button>
                 </div>
-                <div className="space-y-1.5">
-                  {graph.edges
-                    .filter((e) => e.source === selectedNode.id || e.target === selectedNode.id)
-                    .map((e, idx) => {
-                      const otherId = e.source === selectedNode.id ? e.target : e.source;
-                      const otherNode = graph.nodes.find((n) => n.id === otherId);
-                      const otherName = otherNode?.label || otherNode?.filename || (e.source === selectedNode.id ? e.target_filename : e.source_filename) || otherId.slice(0, 12);
-                      return (
-                        <button
-                          key={`${otherId}-${e.relation_type}-${idx}`}
-                          onClick={() => setSelectedNodeId(otherId)}
-                          className="w-full text-left p-2 rounded-lg border text-xs cursor-pointer"
-                          style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-                        >
-                          <div className="font-medium truncate">{otherName}</div>
-                          <div className="truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                            {e.relation_label || e.relation_type}{e.shared_value ? `: ${e.shared_value}` : ''}
+              )}
+
+              <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                <div className="mb-2 font-semibold">Связанные рёбра ({connectedEdgesForSelected.length})</div>
+                <div className="max-h-72 space-y-1.5 overflow-auto">
+                  {connectedEdgesForSelected.map((e, i) => {
+                    const otherName = e.source === selectedNode.id ? e.target_filename : e.source_filename;
+                    return (
+                      <div key={i} className="rounded-lg border p-2 text-[11px]" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                        <div className="font-medium">{otherName}</div>
+                        <div style={{ color: 'var(--text-muted)' }}>
+                          {e.relation_label} · <code>{e.shared_value}</code> · {e.status}
+                        </div>
+                        {e.relation_id > 0 && (
+                          <div className="mt-1 flex gap-1.5">
+                            {e.status !== 'verified' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiPost(`/api/relations/${e.relation_id}/review`, { action: 'verify' });
+                                  await loadGraph();
+                                }}
+                                className="underline"
+                                style={{ color: 'var(--ok)' }}
+                              >
+                                Подтвердить
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiPost(`/api/relations/${e.relation_id}/review`, { action: 'reject' });
+                                await loadGraph();
+                              }}
+                              className="underline"
+                              style={{ color: 'var(--danger)' }}
+                            >
+                              Отклонить
+                            </button>
                           </div>
-                        </button>
-                      );
-                    })}
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
+          ) : (
+            <div className="py-8 text-center" style={{ color: 'var(--text-muted)' }}>
+              Выберите узел или ребро графа для просмотра связей и проверки AI.
+            </div>
           )}
-        </div>
+        </aside>
       </div>
     </div>
   );

@@ -1,3 +1,5 @@
+config_version = 3
+
 [paths]
 inbox_dir = "data/inbox"
 extra_inbox_dirs = [
@@ -45,11 +47,17 @@ categories = [
 [sorting]
 auto_sort_by_keywords = true
 create_topic_subfolders_in_drop = true
+auto_create_drop_subfolders_depth = 1
 keep_original_copy = true
 canonical_rename = true
+filename_topic_mode = "leaf"
+max_archive_rel_path_len = 180
 auto_export_obsidian = true
-semantic_link_threshold = 0.78
+semantic_link_threshold = 0.86
 semantic_link_top_k = 3
+max_folder_depth = 4
+max_top_level_topics = 25
+allow_agent_create_subfolders = true
 
 [sorting.rules]
 "Договоры" = [
@@ -131,18 +139,18 @@ semantic_link_top_k = 3
 ]
 
 [security]
-enforce_local_only_in_mcp = true
-allow_offline_mcp_override = true
-export_local_only_to_obsidian = false
 restrict_ingest_sensitive_paths = true
-encrypt_vault = false
+encrypt_vault = true
 master_key_env = "HARNESS_MASTER_KEY"
+use_system_keyring = true
+vault_id = ""
 
 [server]
 web_host = "127.0.0.1"
 web_port = 8765
 watch_interval_sec = 2
 backup_keep_count = 3
+github_repo = ""
 
 [reranker]
 enabled = true

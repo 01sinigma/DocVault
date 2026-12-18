@@ -39,8 +39,8 @@ class OptionalGLiNER:
 
             return ("gliner", GLiNER.from_pretrained(self.model_name))
 
-    def extract_tags_and_type(self, text: str) -> tuple[list[dict[str, Any]], str | None]:
-        """Extract typed tags and optional doc_type from preview text; returns ([], None) if disabled/unavailable."""
+    def extract_tags_and_type(self, text: str, page_num: int = 1) -> tuple[list[dict[str, Any]], str | None]:
+        """Extract typed proposed tags (never auto-verified) from text; returns ([], None) if disabled."""
         if not self.enabled or not text.strip():
             return [], None
         try:
@@ -48,7 +48,7 @@ class OptionalGLiNER:
         except Exception:
             return [], None
 
-        snippet = text[:3500]
+        snippet = text[:8000]
         tags: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         try:
@@ -61,22 +61,45 @@ class OptionalGLiNER:
                             val_s = str(v).strip()
                             if val_s and (str(lbl), val_s.lower()) not in seen:
                                 seen.add((str(lbl), val_s.lower()))
-                                tags.append({"tag_type": str(lbl), "value": val_s, "page_num": 1})
+                                tags.append({
+                                    "tag_type": str(lbl),
+                                    "value": val_s,
+                                    "page_num": page_num,
+                                    "status": "proposed",
+                                    "confidence": float(self.threshold),
+                                    "source": "ner:gliner",
+                                })
                 elif isinstance(ents, list):
                     for e in ents:
                         lbl = str(e.get("label", "")).strip()
                         val_s = str(e.get("text", "")).strip()
+                        sc = float(e.get("score") or self.threshold)
                         if lbl and val_s and (lbl, val_s.lower()) not in seen:
                             seen.add((lbl, val_s.lower()))
-                            tags.append({"tag_type": lbl, "value": val_s, "page_num": 1})
+                            tags.append({
+                                "tag_type": lbl,
+                                "value": val_s,
+                                "page_num": page_num,
+                                "status": "proposed",
+                                "confidence": round(sc, 3),
+                                "source": "ner:gliner",
+                            })
             else:
                 ents = model.predict_entities(snippet, self.labels, threshold=self.threshold)
                 for e in ents or []:
                     lbl = str(e.get("label", "")).strip()
                     val_s = str(e.get("text", "")).strip()
+                    sc = float(e.get("score") or self.threshold)
                     if lbl and val_s and (lbl, val_s.lower()) not in seen:
                         seen.add((lbl, val_s.lower()))
-                        tags.append({"tag_type": lbl, "value": val_s, "page_num": 1})
+                        tags.append({
+                            "tag_type": lbl,
+                            "value": val_s,
+                            "page_num": page_num,
+                            "status": "proposed",
+                            "confidence": round(sc, 3),
+                            "source": "ner:gliner",
+                        })
         except Exception:
             return [], None
         return tags, None

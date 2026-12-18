@@ -20,6 +20,28 @@ def _safe_file_uri(rel_or_abs: str, root_dir: Path) -> str:
         return ""
 
 
+def _public_web_host(raw_host: str) -> str:
+    h = str(raw_host or "").strip()
+    return "127.0.0.1" if h in {"0.0.0.0", "::", ""} else h
+
+
+def build_compact_evidence(
+    *,
+    doc_id: str,
+    page_num: int | None = 1,
+    quote: str = "",
+) -> dict[str, Any]:
+    """Construct compact token-efficient citation object (~180-210 bytes) keeping full 64-char doc_id."""
+    pg = max(1, int(page_num or 1))
+    clean_quote = " ".join(str(quote or "").split())[:140]
+    return {
+        "d": doc_id,
+        "p": pg,
+        "q": clean_quote,
+        "u": f"/?doc={doc_id}&page={pg}",
+    }
+
+
 def build_evidence(
     cfg: HarnessConfig,
     *,
@@ -41,8 +63,9 @@ def build_evidence(
     if ext in _VISUAL_EXTENSIONS:
         verify_tool = f"get_page_image(doc_id='{doc_id}', page_num={pg})"
     else:
-        verify_tool = f"read_document_pages(doc_id='{doc_id}', start_page={pg}, end_page={pg})"
+        verify_tool = f"get_document_markdown(doc_id='{doc_id}', start_page={pg}, end_page={pg})"
 
+    host = _public_web_host(cfg.web_host)
     return {
         "doc_id": doc_id,
         "filename": filename,
@@ -54,7 +77,7 @@ def build_evidence(
         "archive_uri": _safe_file_uri(archive_path, cfg.root_dir),
         "original_path": original_path,
         "original_uri": _safe_file_uri(original_path, cfg.root_dir),
-        "web_ui_url": f"http://{cfg.web_host}:{cfg.web_port}/?doc={doc_id}&page={pg}",
+        "web_ui_url": f"http://{host}:{cfg.web_port}/?doc={doc_id}&page={pg}",
         "verify_tool": verify_tool,
     }
 
@@ -67,8 +90,10 @@ def attach_evidence_to_items(
     quote_fields: tuple[str, ...] = ("snippet", "parent_text", "value", "fact", "summary", "text", "notes"),
     default_page: int = 1,
     forced_doc_id: str = "",
+    detail: str = "full",
+    doc_refs: dict[str, dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Attach additive 'evidence' dicts to a list of result items using a single batched path lookup."""
+    """Attach full or compact 'ev' citation dicts using a single batched path lookup."""
     if not items:
         return items
     doc_ids = [
@@ -77,6 +102,7 @@ def attach_evidence_to_items(
         if isinstance(item, dict) and not item.get("error")
     ]
     paths_map = db.get_doc_paths_map(doc_ids) if any(doc_ids) else {}
+    compact_mode = str(detail or "full").lower() != "full"
     for item in items:
         if not isinstance(item, dict) or item.get("error"):
             continue
@@ -84,21 +110,31 @@ def attach_evidence_to_items(
         if not did:
             continue
         meta = paths_map.get(did, {})
+        fn = str(item.get("filename") or meta.get("filename") or "")
+        orig_fn = str(item.get("original_filename") or meta.get("original_filename") or "")
+        arch_p = str(item.get("archive_path") or meta.get("archive_path") or "")
+        orig_p = str(item.get("original_path") or meta.get("original_path") or "")
         quote = ""
         for field in quote_fields:
             raw_q = str(item.get(field) or "").strip()
             if raw_q:
                 quote = raw_q
                 break
-        item["evidence"] = build_evidence(
-            cfg,
-            doc_id=did,
-            filename=str(item.get("filename") or meta.get("filename") or ""),
-            original_filename=str(item.get("original_filename") or meta.get("original_filename") or ""),
-            archive_path=str(item.get("archive_path") or meta.get("archive_path") or ""),
-            original_path=str(item.get("original_path") or meta.get("original_path") or ""),
-            page_num=int(item.get("page_num") or default_page or 1),
-            table_idx=int(item.get("table_idx") or 0),
-            quote=quote,
-        )
+        pg = int(item.get("page_num") or default_page or 1)
+        if compact_mode:
+            item["ev"] = build_compact_evidence(doc_id=did, page_num=pg, quote=quote)
+            if doc_refs is not None and did not in doc_refs:
+                doc_refs[did] = {"f": fn, "a": arch_p, "o": orig_fn or fn}
+        else:
+            item["evidence"] = build_evidence(
+                cfg,
+                doc_id=did,
+                filename=fn,
+                original_filename=orig_fn,
+                archive_path=arch_p,
+                original_path=orig_p,
+                page_num=pg,
+                table_idx=int(item.get("table_idx") or 0),
+                quote=quote,
+            )
     return items

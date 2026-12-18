@@ -1,4 +1,4 @@
-"""Lightweight offline FastAPI web UI for browsing archive, viewing Markdown/tables/VLM pages, managing dynamic tags, quarantine, registry export, memory, backups, and MCP setup."""
+"""FastAPI Web UI backend with loopback+CSRF guard, encrypted core handling, native OS actions, and nested folders."""
 
 from __future__ import annotations
 
@@ -6,29 +6,40 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
-import threading
+import tempfile
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import quote, urlparse
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .config import HarnessConfig, resolve_path
+from .config import HarnessConfig, normalize_folder_path, resolve_path, to_portable_relpath
 from .crypto_vault import (
+    VaultKeyError,
+    clear_session_master_key,
+    close_vault_sessions,
+    ensure_or_init_master_key,
+    read_protected_bytes,
     read_protected_text,
     refresh_active_vault_session,
+    resolve_master_key_with_source,
     resolve_runtime_db_path,
     seal_active_vault_session,
+    set_session_master_key,
+    write_protected_bytes,
     write_protected_text,
 )
 from .db import HarnessDB
 from .embedder import LocalEmbedder
 from .ingest import (
-    build_pipeline,
+    build_canonical_filename,
     count_pending_inbox_files,
     ingest_file,
     ingest_pending_inbox,
@@ -38,12 +49,88 @@ from .ingest import (
 )
 from .logging_utils import log_event, read_recent_logs
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
+from .os_actions import open_file_natively, reveal_file_in_os, resolve_safe_user_file
 from .parser import extract_entities, extract_markdown_tables, render_pdf_page_png
+from .runtime import get_shared_pipeline
+from .vault_ipc import clear_key_in_coordinator, push_key_to_coordinator
 
 app = FastAPI(title="DocVault — Portable Document Harness")
 
 _EMBEDDER_CACHE: dict[tuple[str, str, int], LocalEmbedder] = {}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_BROWSER_PREVIEW_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".txt", ".md", ".csv", ".json"}
 
+
+def _extract_host_only(header_val: str) -> str:
+    raw = (header_val or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        return raw.split("]", 1)[0].lstrip("[")
+    return raw.split(":", 1)[0]
+
+
+def _extract_origin_host(url_val: str) -> str:
+    raw = (url_val or "").strip()
+    if not raw or raw == "null":
+        return "null"
+    parsed = urlparse(raw)
+    return (parsed.hostname or "").lower()
+
+
+@app.middleware("http")
+async def _loopback_and_csrf_middleware(request: Request, call_next: Any) -> Response:
+    host_only = _extract_host_only(request.headers.get("host", ""))
+    if host_only and host_only not in _LOOPBACK_HOSTS:
+        return JSONResponse(status_code=403, content={"detail": f"Forbidden Host header: {host_only}"})
+    if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        referer = request.headers.get("referer")
+        for hdr in (origin, referer):
+            if hdr:
+                h = _extract_origin_host(hdr)
+                if h not in _LOOPBACK_HOSTS:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": f"CSRF protection: untrusted origin '{h}'"},
+                    )
+                break
+    return await call_next(request)
+
+
+@app.exception_handler(VaultKeyError)
+async def _vault_locked_handler(_request: Request, exc: VaultKeyError) -> JSONResponse:
+    return JSONResponse(status_code=423, content={"detail": str(exc), "vault_locked": True})
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class VaultUnlockRequest(BaseModel):
+    passphrase: str
+    remember_keyring: bool = False
+
+
+class FolderCreateRequest(BaseModel):
+    path: str
+    description: str = ""
+
+
+class FolderRenameRequest(BaseModel):
+    old_path: str
+    new_path: str
+
+
+class UploadPreflightItem(BaseModel):
+    name: str
+    size: int = 0
+    sha256: str = ""
+
+
+class UploadPreflightRequest(BaseModel):
+    files: list[UploadPreflightItem] = Field(default_factory=list)
 
 
 class MemoryRequest(BaseModel):
@@ -57,11 +144,6 @@ class MemoryUpdateRequest(BaseModel):
     topic: str | None = None
     fact: str | None = None
     privacy_level: str | None = None
-
-
-
-class PrivacyRequest(BaseModel):
-    privacy_level: str
 
 
 class TagDefinitionRequest(BaseModel):
@@ -84,9 +166,9 @@ class AddDocumentTagRequest(BaseModel):
     tag_type: str
     value: str
     label: str = ""
+    status: str = "verified"
     page_num: int = 1
     table_idx: int = 0
-    status: str = "verified"
     note: str = ""
 
 
@@ -101,6 +183,23 @@ class RecheckTagsRequest(BaseModel):
     mark_stale_needs_review: bool = True
 
 
+class RecheckDocRequest(BaseModel):
+    reason: str = ""
+
+
+class RelationReviewRequest(BaseModel):
+    action: str = "verify"
+    evidence_note: str = ""
+
+
+class RelationCreateRequest(BaseModel):
+    source_doc_id: str
+    target_doc_id: str
+    relation_type: str = "agent_related"
+    shared_value: str = "manual"
+    evidence_note: str = ""
+
+
 class PageMarkdownUpdateRequest(BaseModel):
     markdown_text: str
     clear_vlm_flag: bool = True
@@ -109,6 +208,9 @@ class PageMarkdownUpdateRequest(BaseModel):
 class MetadataUpdateRequest(BaseModel):
     topic: str | None = None
     summary: str | None = None
+    doc_date: str | None = None
+    locked_fields: list[str] | None = None
+    lock_edited_fields: bool = True
 
 
 class QuarantineRetryRequest(BaseModel):
@@ -118,13 +220,7 @@ class QuarantineRetryRequest(BaseModel):
 
 class ConnectRegisterRequest(BaseModel):
     client: str
-    target_file: str = ""
-
-
-class McpPrivacyRequest(BaseModel):
-    enforce_local_only_in_mcp: bool = True
-    allow_offline_mcp_override: bool = True
-
+    target_file: str | None = None
 
 
 class EventCreateRequest(BaseModel):
@@ -201,11 +297,20 @@ class DownloadZipRequest(BaseModel):
     include_markdown: bool = True
 
 
+class RestoreBackupRequest(BaseModel):
+    backup_name: str
+
+
+# ---------------------------------------------------------------------------
+# Runtime Helpers
+# ---------------------------------------------------------------------------
+
+
 def _get_embedder(cfg: HarnessConfig) -> LocalEmbedder:
     key = (cfg.embedding_model_name, str(cfg.embedder_cache_dir), id(LocalEmbedder))
     emb = _EMBEDDER_CACHE.get(key)
     if emb is None:
-        emb = LocalEmbedder(cfg.embedding_model_name, cfg.embedder_cache_dir)
+        emb = LocalEmbedder(cfg.embedding_model_name, cfg.embedder_cache_dir, ttl_seconds=cfg.model_idle_ttl_sec)
         _EMBEDDER_CACHE[key] = emb
     return emb
 
@@ -233,38 +338,89 @@ def _read_doc_markdown_text(cfg: HarnessConfig, db: HarnessDB, passport: dict[st
         return read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
     except FileNotFoundError:
         pass
-    pages = db.read_pages(
-        passport["doc_id"],
-        start_page=1,
-        end_page=max(1, int(passport.get("page_count") or 100)),
-        allow_local_only=True,
-    )
+    pages = db.read_pages(passport["doc_id"], start_page=1, end_page=max(1, int(passport.get("page_count") or 100)))
     return "\n\n".join(f"<!-- Page {p['page_num']} -->\n{p['text']}" for p in pages)
+
+
+# ---------------------------------------------------------------------------
+# Vault Lock / Unlock & System Status
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/vault/status")
+def api_vault_status() -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
+    key, src, locked = ensure_or_init_master_key(cfg)
+    enc_db = cfg.db_path.with_name(cfg.db_path.name + ".enc")
+    return {
+        "encrypt_vault": bool(cfg.encrypt_vault),
+        "vault_locked": bool(locked),
+        "key_source": src,
+        "has_key_in_memory": bool(key),
+        "enc_db_exists": enc_db.is_file(),
+    }
+
+
+@app.post("/api/vault/unlock")
+def api_vault_unlock(req: VaultUnlockRequest) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
+    phrase = (req.passphrase or "").strip()
+    if not phrase:
+        raise HTTPException(status_code=400, detail="Мастер-ключ не может быть пустым.")
+    set_session_master_key(cfg, phrase, persist_keyring=bool(req.remember_keyring))
+    try:
+        rt_db = resolve_runtime_db_path(cfg)
+        db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+        push_key_to_coordinator(cfg, phrase)
+        stats = db.get_stats()
+    except Exception as exc:
+        clear_session_master_key(cfg)
+        raise HTTPException(status_code=403, detail=f"Неверный мастер-ключ или повреждено хранилище: {exc}") from exc
+    return {"ok": True, "vault_locked": False, "documents": stats.get("documents", 0)}
+
+
+@app.post("/api/vault/lock")
+def api_vault_lock() -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    if not cfg.encrypt_vault:
+        return {"ok": False, "error": "Шифрование ядра отключено (encrypt_vault = false)."}
+    try:
+        seal_active_vault_session(cfg, force=False)
+    except Exception:
+        pass
+    close_vault_sessions(seal=False)
+    clear_session_master_key(cfg)
+    clear_key_in_coordinator(cfg)
+    return {"ok": True, "vault_locked": True}
 
 
 @app.get("/api/status")
 def api_status() -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    tier = "raw:no_llm"
-    warn = "Анализ и поиск выполняет внешний AI-агент по MCP."
-    priv_dir = str(cfg.extra_inbox_dirs[0] / "_PRIVATE") if cfg.extra_inbox_dirs else ""
+    _, key_src = resolve_master_key_with_source(cfg)
     return {
         "brand": "DocVault",
-        "quality_tier": tier,
-        "quality_warning": warn,
+        "quality_tier": "raw:no_llm",
+        "quality_warning": "Анализ, классификацию и поиск выполняет внешний AI-агент по MCP.",
+        "mcp_data_notice": (
+            "Подключённый по MCP внешний AI-агент видит все разблокированные документы. "
+            "При выборе облачной модели данные ответов MCP отправляются её провайдеру."
+        ),
         "ocr_backend": cfg.ocr_backend,
         "max_pages": cfg.max_pages,
         "topics": cfg.topic_categories,
         "quarantine_count": len(list_quarantine_files(cfg)),
         "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
-        "private_inbox_dir": priv_dir,
         "originals_dir": str(cfg.originals_dir),
         "archive_dir": str(cfg.archive_dir),
         "pending_inbox_files": count_pending_inbox_files(cfg),
         "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
         "obsidian_export_dir": str(cfg.obsidian_export_dir),
-        "encrypt_vault": cfg.encrypt_vault,
-        "enforce_local_only_in_mcp": cfg.enforce_local_only_in_mcp,
+        "encrypt_vault": bool(cfg.encrypt_vault),
+        "vault_locked": False,
+        "key_source": key_src,
         "reranker_enabled": cfg.reranker_enabled,
         "stats": db.get_stats(),
     }
@@ -277,41 +433,140 @@ def api_backup() -> dict[str, Any]:
         sealed = seal_active_vault_session(cfg, backups_dir=cfg.backups_dir, keep_count=cfg.backup_keep_count)
         if sealed is not None:
             bpath = sealed.get("backup_enc") or sealed.get("enc_db") or ""
-            log_event(cfg.logs_dir, "web_ui", "backup", {"backup_path": bpath, "encrypted": True})
+            log_event(cfg.logs_dir, "web_ui", "backup", {"backup_path": Path(bpath).name, "encrypted": True})
             return {"ok": True, "backup_path": bpath, "encrypted": True}
     passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
     bpath = db.checkpoint_and_backup(cfg.backups_dir, keep_count=cfg.backup_keep_count, encrypt_passphrase=passphrase)
-    log_event(cfg.logs_dir, "web_ui", "backup", {"backup_path": str(bpath), "encrypted": bool(passphrase)})
+    log_event(cfg.logs_dir, "web_ui", "backup", {"backup_path": bpath.name, "encrypted": bool(passphrase)})
     return {"ok": True, "backup_path": str(bpath), "encrypted": bool(passphrase)}
+
+
+@app.get("/api/backups")
+def api_list_backups() -> list[dict[str, Any]]:
+    cfg, db, _ = _runtime()
+    return db.list_backups(cfg.backups_dir)
+
+
+@app.post("/api/backups/restore")
+def api_restore_backup(req: RestoreBackupRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+    res = db.restore_backup(cfg.backups_dir / Path(req.backup_name).name, cfg=cfg, passphrase=passphrase)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Не удалось восстановить бэкап"))
+    log_event(cfg.logs_dir, "web_ui", "backup_restored", {"backup": Path(req.backup_name).name})
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Upload Preflight, Staging & Folder APIs
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/upload/preflight")
+def api_upload_preflight(req: UploadPreflightRequest) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    hashes = [f.sha256.strip().lower() for f in req.files if f.sha256 and len(f.sha256.strip()) == 64]
+    existing_by_id: dict[str, dict[str, Any]] = {}
+    if hashes:
+        existing_by_id = db.get_doc_paths_map(hashes)
+
+    with db._connect() as conn:
+        name_rows = conn.execute("SELECT doc_id, filename, original_filename, topic FROM documents").fetchall()
+    by_name: dict[str, dict[str, Any]] = {}
+    for r in name_rows:
+        for nm in (r["filename"], r["original_filename"]):
+            low = str(nm or "").strip().lower()
+            if low and low not in by_name:
+                by_name[low] = {"doc_id": r["doc_id"], "filename": r["filename"], "topic": r["topic"]}
+
+    results: list[dict[str, Any]] = []
+    for f in req.files:
+        sha = (f.sha256 or "").strip().lower()
+        base_name = Path(f.name or "file").name.lower()
+        if sha and sha in existing_by_id:
+            ex = existing_by_id[sha]
+            results.append(
+                {
+                    "name": f.name,
+                    "status": "exact_duplicate",
+                    "duplicate_doc_id": sha,
+                    "duplicate_filename": ex["filename"],
+                    "duplicate_topic": ex["topic"],
+                }
+            )
+        elif base_name in by_name:
+            ex = by_name[base_name]
+            results.append(
+                {
+                    "name": f.name,
+                    "status": "name_match",
+                    "duplicate_doc_id": ex["doc_id"],
+                    "duplicate_filename": ex["filename"],
+                    "duplicate_topic": ex["topic"],
+                }
+            )
+        else:
+            results.append({"name": f.name, "status": "new"})
+    return {"ok": True, "items": results}
 
 
 @app.post("/api/upload")
 async def api_upload(
     file: UploadFile = File(...),
     topic: str = Form(default=""),
-    privacy_level: str = Form(default="standard"),
+    relative_path: str = Form(default=""),
+    privacy_level: str = Form(default="standard"),  # Deprecated no-op
 ) -> dict[str, Any]:
-    cfg, db, parser, embedder = build_pipeline()
+    _ = privacy_level
+    cfg_rt = HarnessConfig.load()
+    cfg_rt.ensure_directories()
+    if cfg_rt.encrypt_vault:
+        refresh_active_vault_session(cfg_rt)
+
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
     safe_name = Path(file.filename or "upload.pdf").name
-    dest = cfg.inbox_dir / safe_name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
-    priv = "local_only" if str(privacy_level or "").strip() == "local_only" else "standard"
-    res = ingest_file(
-        dest,
-        cfg,
-        db,
-        parser,
-        embedder,
-        move_from_inbox=True,
-        forced_topic=topic.strip() or None,
-        privacy_level=priv,
-    )
+    staging_dir = cfg.inbox_dir / ".uploading"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    staged_file = staging_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
+
+    forced_topic: str | None = topic.strip() or None
+    if relative_path and "/" in relative_path.replace("\\", "/"):
+        rel_dir = str(Path(relative_path.replace("\\", "/")).parent).strip(".")
+        if rel_dir:
+            base = (topic or "").strip()
+            combined = f"{base}/{rel_dir}" if base else rel_dir
+            norm_t, _, _ = normalize_folder_path(combined, default_topic=cfg.default_topic, max_depth=cfg.max_folder_depth)
+            forced_topic = norm_t
+
+    try:
+        with staged_file.open("wb") as out:
+            shutil.copyfileobj(file.file, out)
+        # Preserve original user filename via temporary rename into clean subfolder or direct move
+        clean_staging = staging_dir / uuid.uuid4().hex[:8]
+        clean_staging.mkdir(parents=True, exist_ok=True)
+        clean_src = clean_staging / safe_name
+        staged_file.replace(clean_src)
+        try:
+            res = ingest_file(
+                clean_src,
+                cfg,
+                db,
+                parser,
+                embedder,
+                move_from_inbox=True,
+                forced_topic=forced_topic,
+            )
+        finally:
+            shutil.rmtree(clean_staging, ignore_errors=True)
+    finally:
+        staged_file.unlink(missing_ok=True)
+
     log_event(
         cfg.logs_dir,
         "web_ui",
         "upload",
-        {"filename": safe_name, "status": res.get("status"), "topic": res.get("topic", ""), "privacy_level": priv},
+        {"filename": safe_name, "status": res.get("status"), "topic": res.get("topic", "")},
     )
     return res
 
@@ -320,69 +575,164 @@ async def api_upload(
 def api_scan_inbox() -> dict[str, Any]:
     cfg = HarnessConfig.load()
     cfg.ensure_directories()
+    if cfg.encrypt_vault:
+        refresh_active_vault_session(cfg)
     results = ingest_pending_inbox(cfg)
     log_event(cfg.logs_dir, "web_ui", "inbox_scan", {"processed": len(results)})
     return {"ok": True, "processed": len(results), "results": results}
 
 
 @app.post("/api/export/obsidian")
-def api_export_obsidian(include_local_only: bool | None = Query(default=None)) -> dict[str, Any]:
+def api_export_obsidian(
+    include_local_only: bool | None = Query(default=None),  # Deprecated no-op
+    export_plain: bool = Query(default=False),
+) -> dict[str, Any]:
+    _ = include_local_only
     cfg, db, _ = _runtime()
-    allow_local = cfg.export_local_only_to_obsidian if include_local_only is None else bool(include_local_only)
-    res = run_export_obsidian_vault(cfg, db, allow_local_only=allow_local)
-    log_event(cfg.logs_dir, "web_ui", "obsidian_export", {"documents_exported": res.get("documents_exported")})
+    res = run_export_obsidian_vault(cfg, db, export_plain=bool(export_plain))
+    log_event(cfg.logs_dir, "web_ui", "obsidian_export", {"documents_exported": res.get("documents_exported"), "export_plain": export_plain})
     return res
+
+
+@app.get("/api/folders")
+def api_list_folders() -> list[dict[str, Any]]:
+    _, db, _ = _runtime()
+    return db.list_folders_tree()
+
+
+@app.post("/api/folders")
+def api_create_folder(req: FolderCreateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    norm = cfg.ensure_topic_registered(req.path)
+    res = db.ensure_folder(norm, description=req.description, created_by="web_ui_user")
+    _seal(cfg)
+    return res
+
+
+@app.patch("/api/folders")
+def api_rename_folder(req: FolderRenameRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.rename_folder(req.old_path, req.new_path, cfg=cfg, actor="web_ui_user")
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Не удалось переименовать папку"))
+    _seal(cfg)
+    return res
+
+
+@app.delete("/api/folders")
+def api_delete_folder(path: str = Query(...), move_docs_to: str = Query(default="")) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.delete_folder(path, cfg=cfg, move_docs_to=move_docs_to or None, actor="web_ui_user")
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Не удалось удалить папку"))
+    _seal(cfg)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Documents, Native OS Open / Reveal, Downloads & Metadata
+# ---------------------------------------------------------------------------
 
 
 @app.get("/api/documents")
 def api_documents(
+    response: Response,
     topic: str | None = Query(default=None),
-    privacy: str | None = Query(default=None),
-) -> list[dict[str, Any]]:
+    include_subfolders: bool = Query(default=True),
+    analysis_status: str | None = Query(default=None),
+    needs_review_only: bool = Query(default=False),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=200),
+    offset: int = Query(default=0),
+    paginated: int = Query(default=0),
+    privacy: str | None = Query(default=None),  # Deprecated no-op
+) -> Any:
+    _ = privacy
     _, db, _ = _runtime()
-    priv = privacy if privacy in {"standard", "local_only"} else None
-    return db.list_documents(topic=topic or None, limit=200, allow_local_only=True, privacy_level=priv)
+    total = db.count_documents(
+        topic=topic or None,
+        include_subfolders=include_subfolders,
+        analysis_status=analysis_status or None,
+        needs_review_only=needs_review_only,
+        query=q or None,
+    )
+    items = db.list_documents(
+        topic=topic or None,
+        include_subfolders=include_subfolders,
+        analysis_status=analysis_status or None,
+        needs_review_only=needs_review_only,
+        query=q or None,
+        limit=max(1, min(1000, int(limit))),
+        offset=max(0, int(offset)),
+    )
+    response.headers["X-Total-Count"] = str(total)
+    if paginated:
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+    return items
 
 
 @app.get("/api/documents/{doc_id}")
 def api_document_detail(doc_id: str) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id, include_proposed=True)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
-    passport["relations"] = db.get_related_documents(doc_id, allow_local_only=True)
-    passport["memories"] = db.memory_search("", doc_id=doc_id, limit=50, allow_local_only=True)
-    passport["events"] = db.list_events(doc_id=doc_id, include_past=True, limit=50, allow_local_only=True)
-    passport["tables"] = db.get_tables(doc_id, allow_local_only=True)
+    passport["relations"] = db.get_related_documents(doc_id, include_proposed=True)
+    passport["memories"] = db.memory_search("", doc_id=doc_id, limit=50)
+    passport["events"] = db.list_events(doc_id=doc_id, include_past=True, limit=50)
+    passport["tables"] = db.get_tables(doc_id)
     max_p = max(5, int(passport.get("page_count") or 10))
-    pages = db.read_pages(doc_id, 1, max_p, allow_local_only=True)
+    pages = db.read_pages(doc_id, 1, max_p)
     for p in pages:
         if p.get("screenshot_path"):
             p["screenshot_url"] = f"/api/documents/{doc_id}/pages/{p['page_num']}/screenshot"
     passport["pages_preview"] = pages[:5]
     passport["pages"] = pages
     passport["full_markdown"] = _read_doc_markdown_text(cfg, db, passport)
+    probe = Path(str(passport.get("archive_path") or passport.get("filename") or "")).suffix.lower()
+    passport["can_preview_in_browser"] = probe in _BROWSER_PREVIEW_EXTS
     return passport
+
+
+@app.post("/api/documents/{doc_id}/open-native")
+def api_document_open_native(doc_id: str, prefer: str = Query(default="archive")) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    passport = db.get_document_passport(doc_id)
+    if not passport:
+        raise HTTPException(status_code=404, detail="Document not found")
+    target = resolve_safe_user_file(cfg, passport, prefer=prefer)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Файл не найден на диске")
+    try:
+        open_file_natively(target)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Не удалось открыть файл в системе: {exc}") from exc
+    return {"ok": True, "path": str(target), "filename": target.name}
+
+
+@app.post("/api/documents/{doc_id}/reveal")
+def api_document_reveal(doc_id: str, prefer: str = Query(default="archive")) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    passport = db.get_document_passport(doc_id)
+    if not passport:
+        raise HTTPException(status_code=404, detail="Document not found")
+    target = resolve_safe_user_file(cfg, passport, prefer=prefer)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Файл не найден на диске")
+    try:
+        reveal_file_in_os(target)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Не удалось показать файл в проводнике: {exc}") from exc
+    return {"ok": True, "path": str(target), "filename": target.name}
 
 
 @app.get("/api/documents/{doc_id}/original")
 def api_document_original(doc_id: str, inline: int = Query(default=0)) -> FileResponse:
     cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
-    cand_paths = [
-        str(passport.get("original_path") or ""),
-        str(passport.get("archive_path") or ""),
-    ]
-    abs_path: Path | None = None
-    for rel in cand_paths:
-        if not rel:
-            continue
-        p = resolve_path(rel, cfg.root_dir).resolve()
-        if p.is_relative_to(cfg.root_dir.resolve()) and p.is_file():
-            abs_path = p
-            break
+    abs_path = resolve_safe_user_file(cfg, passport, prefer="original")
     if abs_path is None:
         raise HTTPException(status_code=404, detail="Original file not found")
     dl_name = passport.get("original_filename") or passport["filename"]
@@ -392,10 +742,8 @@ def api_document_original(doc_id: str, inline: int = Query(default=0)) -> FileRe
 
 @app.get("/api/documents/{doc_id}/download")
 def api_document_download(doc_id: str, kind: str = Query(default="original")) -> Response:
-    from urllib.parse import quote
-
     cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -409,19 +757,8 @@ def api_document_download(doc_id: str, kind: str = Query(default="original")) ->
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(dl_name)}"},
         )
 
-    cand_paths = (
-        [str(passport.get("archive_path") or ""), str(passport.get("original_path") or "")]
-        if kind == "archive"
-        else [str(passport.get("original_path") or ""), str(passport.get("archive_path") or "")]
-    )
-    abs_path: Path | None = None
-    for rel in cand_paths:
-        if not rel:
-            continue
-        p = resolve_path(rel, cfg.root_dir).resolve()
-        if p.is_relative_to(cfg.root_dir.resolve()) and p.is_file():
-            abs_path = p
-            break
+    prefer = "archive" if kind == "archive" else "original"
+    abs_path = resolve_safe_user_file(cfg, passport, prefer=prefer)
     if abs_path is None:
         raise HTTPException(status_code=404, detail="File not found")
     dl_name = passport["filename"] if kind == "archive" else (passport.get("original_filename") or passport["filename"])
@@ -429,93 +766,146 @@ def api_document_download(doc_id: str, kind: str = Query(default="original")) ->
 
 
 @app.post("/api/documents/download-zip")
-def api_documents_download_zip(req: DownloadZipRequest) -> Response:
+def api_documents_download_zip(req: DownloadZipRequest) -> StreamingResponse:
     import zipfile
 
     cfg, db, _ = _runtime()
-    docs = db.list_documents(topic=req.topic.strip() or None, limit=500, allow_local_only=True)
+    docs = db.list_documents(topic=req.topic.strip() or None, include_subfolders=True, limit=1000)
     if req.doc_ids:
         wanted = set(req.doc_ids)
         docs = [d for d in docs if d["doc_id"] in wanted]
     if not docs:
         raise HTTPException(status_code=404, detail="Нет документов для архива")
 
-    buf = io.BytesIO()
+    with tempfile.NamedTemporaryFile(prefix="dv_zip_", suffix=".zip", delete=False) as tf:
+        tmp_zip = Path(tf.name)
+
     used_names: set[str] = set()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for d in docs:
-            did = d["doc_id"]
-            passport = db.get_document_passport(did, allow_local_only=True)
-            if not passport:
-                continue
-            src_abs: Path | None = None
-            for rel in (str(passport.get("archive_path") or ""), str(passport.get("original_path") or "")):
-                if not rel:
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for d in docs:
+                did = d["doc_id"]
+                passport = db.get_document_passport(did)
+                if not passport:
                     continue
-                p = resolve_path(rel, cfg.root_dir).resolve()
-                if p.is_relative_to(cfg.root_dir.resolve()) and p.is_file():
-                    src_abs = p
-                    break
-            topic_dir = str(passport.get("topic") or "Разное").replace("/", "_")
-            if src_abs is not None:
-                arc_name = f"{topic_dir}/{src_abs.name}"
-                if arc_name in used_names:
-                    arc_name = f"{topic_dir}/{did[:8]}_{src_abs.name}"
-                used_names.add(arc_name)
-                zf.write(src_abs, arcname=arc_name)
-            if req.include_markdown:
-                md_txt = _read_doc_markdown_text(cfg, db, passport)
-                md_arc = f"{topic_dir}/markdown/{Path(passport['filename']).stem}_{did[:6]}.md"
-                zf.writestr(md_arc, md_txt.encode("utf-8"))
-    return Response(
-        content=buf.getvalue(),
+                src_abs = resolve_safe_user_file(cfg, passport, prefer="archive")
+                topic_dir = str(passport.get("topic") or "Разное").strip("/")
+                if src_abs is not None:
+                    arc_name = f"{topic_dir}/{src_abs.name}"
+                    if arc_name in used_names:
+                        arc_name = f"{topic_dir}/{did[:8]}_{src_abs.name}"
+                    used_names.add(arc_name)
+                    zf.write(src_abs, arcname=arc_name)
+                if req.include_markdown:
+                    md_txt = _read_doc_markdown_text(cfg, db, passport)
+                    md_arc = f"{topic_dir}/markdown/{Path(passport['filename']).stem}_{did[:6]}.md"
+                    zf.writestr(md_arc, md_txt.encode("utf-8"))
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
+
+    def _stream_and_cleanup() -> Iterator[bytes]:
+        try:
+            with tmp_zip.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+
+    return StreamingResponse(
+        _stream_and_cleanup(),
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="docvault_export.zip"'},
     )
 
 
-@app.post("/api/documents/{doc_id}/metadata")
-def api_update_document_metadata(doc_id: str, req: MetadataUpdateRequest) -> dict[str, Any]:
-    cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+def _apply_ui_metadata_update(cfg: HarnessConfig, db: HarnessDB, doc_id: str, req: MetadataUpdateRequest) -> dict[str, Any]:
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
 
+    target_topic = passport["topic"]
     new_rel_archive: str | None = None
-    if req.topic and req.topic != passport["topic"]:
-        cur_arch = resolve_path(passport["archive_path"], cfg.root_dir)
-        if cur_arch.exists():
-            moved = move_to_topic_folder(cur_arch, cfg.archive_dir, req.topic, doc_id)
-            new_rel_archive = str(moved.relative_to(cfg.root_dir)) if moved.is_relative_to(cfg.root_dir) else str(moved)
+    new_filename: str | None = None
+    if req.topic is not None and req.topic.strip():
+        target_topic = cfg.ensure_topic_registered(req.topic)
+        db.ensure_folder(target_topic, created_by="web_ui_user")
+        if target_topic != passport["topic"]:
+            cur_arch = resolve_path(passport["archive_path"], cfg.root_dir)
+            if cur_arch.exists():
+                base_name = passport.get("original_filename") or passport["filename"]
+                t_name = build_canonical_filename(
+                    base_name,
+                    target_topic,
+                    req.doc_date or passport.get("doc_date") or None,
+                    topic_mode=cfg.filename_topic_mode,
+                    max_rel_path_len=cfg.max_archive_rel_path_len,
+                )
+                moved = move_to_topic_folder(cur_arch, cfg.archive_dir, target_topic, doc_id, target_name=t_name)
+                new_rel_archive = to_portable_relpath(moved, cfg.root_dir)
+                new_filename = moved.name
+
+    locked = list(req.locked_fields or [])
+    if req.lock_edited_fields:
+        if req.topic is not None:
+            locked.append("topic")
+        if req.summary is not None:
+            locked.append("summary")
+        if req.doc_date is not None:
+            locked.append("doc_date")
 
     ok = db.update_document_analysis(
         doc_id=doc_id,
-        topic=req.topic,
+        topic=target_topic if req.topic is not None else None,
         summary=req.summary,
-        quality_tier="high:user",
-        quality_warning="",
+        doc_date=req.doc_date,
         actor="web_ui_user",
         new_archive_path=new_rel_archive,
+        new_filename=new_filename,
+        locked_fields=locked or None,
     )
     if ok and cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
-    return {"ok": ok, "doc_id": doc_id, "topic": req.topic or passport["topic"]}
+    return {"ok": ok, "doc_id": doc_id, "topic": target_topic, "archive_path": new_rel_archive or passport["archive_path"]}
+
+
+@app.post("/api/documents/{doc_id}/metadata")
+def api_update_document_metadata_post(doc_id: str, req: MetadataUpdateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    return _apply_ui_metadata_update(cfg, db, doc_id, req)
+
+
+@app.patch("/api/documents/{doc_id}/metadata")
+def api_update_document_metadata_patch(doc_id: str, req: MetadataUpdateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    return _apply_ui_metadata_update(cfg, db, doc_id, req)
+
+
+@app.post("/api/documents/{doc_id}/recheck")
+def api_request_doc_recheck(doc_id: str, req: RecheckDocRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.request_recheck(doc_id=doc_id, reason=req.reason, actor="web_ui_user")
+    _seal(cfg)
+    return res
 
 
 @app.get("/api/documents/{doc_id}/markdown")
 def api_document_markdown(doc_id: str) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
     md_rel = str(passport.get("md_path") or "")
     abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
     full_md = _read_doc_markdown_text(cfg, db, passport)
-    pages = db.read_pages(doc_id, 1, max(1, int(passport.get("page_count") or 100)), allow_local_only=True)
+    pages = db.read_pages(doc_id, 1, max(1, int(passport.get("page_count") or 100)))
     for p in pages:
         if p.get("screenshot_path"):
             p["screenshot_url"] = f"/api/documents/{doc_id}/pages/{p['page_num']}/screenshot"
@@ -532,7 +922,7 @@ def api_document_markdown(doc_id: str) -> dict[str, Any]:
 @app.get("/api/documents/{doc_id}/markdown/raw", response_class=PlainTextResponse)
 def api_document_markdown_raw(doc_id: str) -> PlainTextResponse:
     cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
     full_md = _read_doc_markdown_text(cfg, db, passport)
@@ -542,7 +932,7 @@ def api_document_markdown_raw(doc_id: str) -> PlainTextResponse:
 @app.post("/api/documents/{doc_id}/pages/{page_num}/markdown")
 def api_update_page_markdown(doc_id: str, page_num: int, req: PageMarkdownUpdateRequest) -> dict[str, Any]:
     cfg, db, embedder = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
     tables = extract_markdown_tables(req.markdown_text, page_num)
@@ -557,7 +947,7 @@ def api_update_page_markdown(doc_id: str, page_num: int, req: PageMarkdownUpdate
         entities=entities,
         clear_vlm_flag=req.clear_vlm_flag,
         actor="web_ui_user",
-        allow_local_only=True,
+        embedder=embedder,
     )
     if res.get("ok"):
         md_rel = str(passport.get("md_path") or "")
@@ -568,38 +958,43 @@ def api_update_page_markdown(doc_id: str, page_num: int, req: PageMarkdownUpdate
     return res
 
 
+def _serve_protected_png(cfg: HarnessConfig, abs_path: Path) -> Response:
+    root_resolved = cfg.root_dir.resolve()
+    enc_path = abs_path.with_name(abs_path.name + ".enc")
+    if abs_path.is_relative_to(root_resolved) and abs_path.is_file():
+        return FileResponse(path=str(abs_path), media_type="image/png")
+    if enc_path.is_relative_to(root_resolved) and enc_path.is_file():
+        passphrase = cfg.resolve_master_key()
+        data = read_protected_bytes(abs_path, encrypt=True, passphrase=passphrase, kind="parsed_png")
+        return Response(content=data, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Screenshot file missing")
+
+
 @app.get("/api/documents/{doc_id}/pages/{page_num}/screenshot")
-def api_page_screenshot(doc_id: str, page_num: int) -> FileResponse:
+def api_page_screenshot(doc_id: str, page_num: int) -> Response:
     cfg, db, _ = _runtime()
-    rel = db.get_page_screenshot(doc_id, page_num, allow_local_only=True)
+    rel = db.get_page_screenshot(doc_id, page_num)
     if not rel:
         raise HTTPException(status_code=404, detail="Screenshot not found")
     abs_path = resolve_path(rel, cfg.root_dir).resolve()
-    root_resolved = cfg.root_dir.resolve()
-    if not abs_path.is_relative_to(root_resolved) or not abs_path.is_file():
-        raise HTTPException(status_code=404, detail="Screenshot file missing")
-    return FileResponse(path=str(abs_path), media_type="image/png")
+    return _serve_protected_png(cfg, abs_path)
 
 
 @app.get("/api/documents/{doc_id}/pages/{page_num}/render")
-def api_page_render(doc_id: str, page_num: int) -> FileResponse:
+def api_page_render(doc_id: str, page_num: int) -> Response:
     cfg, db, _ = _runtime()
-    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
-    rel = db.get_page_screenshot(doc_id, page_num, allow_local_only=True)
+    rel = db.get_page_screenshot(doc_id, page_num)
     if rel:
         existing_abs = resolve_path(rel, cfg.root_dir).resolve()
-        if existing_abs.is_relative_to(cfg.root_dir.resolve()) and existing_abs.is_file():
-            return FileResponse(path=str(existing_abs), media_type="image/png")
+        try:
+            return _serve_protected_png(cfg, existing_abs)
+        except HTTPException:
+            pass
 
-    src_abs: Path | None = None
-    for cand in (str(passport.get("archive_path") or ""), str(passport.get("original_path") or "")):
-        if cand:
-            p = resolve_path(cand, cfg.root_dir).resolve()
-            if p.is_relative_to(cfg.root_dir.resolve()) and p.is_file():
-                src_abs = p
-                break
+    src_abs = resolve_safe_user_file(cfg, passport, prefer="archive")
     if src_abs is None:
         raise HTTPException(status_code=404, detail="Source document file not found")
 
@@ -611,47 +1006,37 @@ def api_page_render(doc_id: str, page_num: int) -> FileResponse:
         raise HTTPException(status_code=400, detail=f"Page render is only supported for PDF/images, got {ext}")
 
     shot_path = cfg.parsed_dir / f"{doc_id}_p{int(page_num)}.png"
-    if not render_pdf_page_png(src_abs, int(page_num), shot_path):
-        raise HTTPException(status_code=404, detail=f"Failed to render page {page_num}")
+    with tempfile.NamedTemporaryFile(prefix="dv_render_", suffix=".png", delete=False) as tf:
+        tmp_png = Path(tf.name)
+    try:
+        if not render_pdf_page_png(src_abs, int(page_num), tmp_png):
+            raise HTTPException(status_code=404, detail=f"Failed to render page {page_num}")
+        png_bytes = tmp_png.read_bytes()
+    finally:
+        tmp_png.unlink(missing_ok=True)
 
-    rel_shot = str(shot_path.relative_to(cfg.root_dir)) if shot_path.is_relative_to(cfg.root_dir) else str(shot_path)
+    passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+    write_protected_bytes(shot_path, png_bytes, encrypt=cfg.encrypt_vault, passphrase=passphrase, kind="parsed_png")
+    rel_shot = to_portable_relpath(shot_path, cfg.root_dir)
     with db._connect() as conn:
-        conn.execute(
-            "UPDATE pages SET screenshot_path = ? WHERE doc_id = ? AND page_num = ?",
-            (rel_shot, doc_id, int(page_num)),
-        )
+        conn.execute("UPDATE pages SET screenshot_path = ? WHERE doc_id = ? AND page_num = ?", (rel_shot, doc_id, int(page_num)))
         conn.commit()
     _seal(cfg)
-    return FileResponse(path=str(shot_path), media_type="image/png")
+    return Response(content=png_bytes, media_type="image/png")
 
 
 @app.get("/api/documents/{doc_id}/tables/{table_idx}/csv", response_class=PlainTextResponse)
 def api_table_csv(doc_id: str, table_idx: int, page_num: int | None = Query(default=None)) -> PlainTextResponse:
     _, db, _ = _runtime()
-    tables = db.get_tables(doc_id, allow_local_only=True)
-    for tbl in tables:
+    for tbl in db.get_tables(doc_id):
         if int(tbl["table_idx"]) == table_idx and (page_num is None or int(tbl["page_num"]) == page_num):
             return PlainTextResponse(content="\ufeff" + tbl["csv_text"], media_type="text/csv; charset=utf-8")
     raise HTTPException(status_code=404, detail="Table not found")
 
 
-@app.post("/api/documents/{doc_id}/privacy")
-def api_set_privacy(doc_id: str, req: PrivacyRequest) -> dict[str, Any]:
-    cfg, db, _ = _runtime()
-    try:
-        ok = db.set_privacy_level(doc_id, req.privacy_level, actor="web_ui_user")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not ok:
-        raise HTTPException(status_code=404, detail="Document not found")
-    if cfg.auto_export_obsidian:
-        try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
-        except Exception:
-            pass
-    _seal(cfg)
-    log_event(cfg.logs_dir, "web_ui", "privacy_changed", {"doc_id": doc_id[:12], "privacy_level": req.privacy_level})
-    return {"ok": True, "doc_id": doc_id, "privacy_level": req.privacy_level}
+# ---------------------------------------------------------------------------
+# Dynamic Tags, Quarantine & Registry Export
+# ---------------------------------------------------------------------------
 
 
 @app.get("/api/tag-definitions")
@@ -661,14 +1046,10 @@ def api_list_tag_definitions() -> list[dict[str, Any]]:
 
 
 @app.post("/api/tag-definitions/preview")
-def api_preview_tag_rule(req: TagPreviewRequest) -> dict[str, Any]:
+def api_preview_tag_definition(req: TagPreviewRequest) -> dict[str, Any]:
     _, db, _ = _runtime()
     try:
-        return db.preview_tag_rule(
-            example=req.example,
-            regex_pattern=req.regex_pattern,
-            table_column_hints=req.table_column_hints,
-        )
+        return db.preview_tag_rule(example=req.example, regex_pattern=req.regex_pattern, table_column_hints=req.table_column_hints)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -687,10 +1068,10 @@ def api_define_tag(req: TagDefinitionRequest) -> dict[str, Any]:
             actor="web_ui_user",
             rescan_existing=req.rescan_existing,
         )
-        _seal(cfg)
-        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _seal(cfg)
+    return res
 
 
 @app.get("/api/tags")
@@ -699,43 +1080,30 @@ def api_list_tags(
     tag_type: str | None = Query(default=None),
     status: str | None = Query(default=None),
     only_tables: bool = Query(default=False),
-    limit: int = Query(default=200),
+    limit: int = Query(default=150),
 ) -> list[dict[str, Any]]:
     _, db, _ = _runtime()
-    return db.list_tags(
-        doc_id=doc_id or None,
-        tag_type=tag_type or None,
-        status=status or None,
-        only_tables=only_tables,
-        limit=limit,
-        allow_local_only=True,
-    )
+    return db.list_tags(doc_id=doc_id or None, tag_type=tag_type or None, status=status or None, only_tables=only_tables, limit=limit)
 
 
 @app.post("/api/documents/{doc_id}/tags")
-def api_add_document_tag(doc_id: str, req: AddDocumentTagRequest) -> dict[str, Any]:
+def api_add_doc_tag(doc_id: str, req: AddDocumentTagRequest) -> dict[str, Any]:
     cfg, db, _ = _runtime()
     try:
         res = db.upsert_manual_tags(
             doc_id,
-            [
-                {
-                    "tag_type": req.tag_type,
-                    "value": req.value,
-                    "label": req.label or req.tag_type,
-                    "page_num": req.page_num,
-                    "table_idx": req.table_idx,
-                    "status": req.status,
-                    "note": req.note,
-                }
-            ],
+            [{"tag_type": req.tag_type, "value": req.value, "label": req.label or req.tag_type, "status": req.status, "page_num": req.page_num, "table_idx": req.table_idx, "note": req.note}],
             actor="web_ui_user",
-            allow_local_only=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res.get("error", "Failed to save tag"))
+        raise HTTPException(status_code=404, detail=res.get("error", "Document not found"))
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, export_plain=False)
+        except Exception:
+            pass
     _seal(cfg)
     return res
 
@@ -743,7 +1111,7 @@ def api_add_document_tag(doc_id: str, req: AddDocumentTagRequest) -> dict[str, A
 @app.post("/api/documents/{doc_id}/tags/verify-all")
 def api_verify_all_doc_tags(doc_id: str) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    res = db.verify_all_document_tags(doc_id, actor="web_ui_user", allow_local_only=True)
+    res = db.verify_all_document_tags(doc_id, actor="web_ui_user")
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res.get("error", "Document not found"))
     _seal(cfg)
@@ -754,18 +1122,16 @@ def api_verify_all_doc_tags(doc_id: str) -> dict[str, Any]:
 def api_review_tag(tag_id: int, req: ReviewTagRequest) -> dict[str, Any]:
     cfg, db, _ = _runtime()
     try:
-        res = db.review_tag(
-            tag_id=tag_id,
-            status=req.status,
-            new_value=req.new_value,
-            note=req.note,
-            actor="web_ui_user",
-            allow_local_only=True,
-        )
+        res = db.review_tag(tag_id=tag_id, status=req.status, new_value=req.new_value, note=req.note, actor="web_ui_user")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res.get("error", "Tag not found"))
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, export_plain=False)
+        except Exception:
+            pass
     _seal(cfg)
     return res
 
@@ -773,13 +1139,9 @@ def api_review_tag(tag_id: int, req: ReviewTagRequest) -> dict[str, Any]:
 @app.post("/api/tags/recheck")
 def api_recheck_tags(req: RecheckTagsRequest) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    res = db.recheck_tags(
-        doc_id=req.doc_id or None,
-        mark_stale_needs_review=req.mark_stale_needs_review,
-        actor="web_ui_user",
-    )
+    res = db.recheck_tags(doc_id=req.doc_id, mark_stale_needs_review=req.mark_stale_needs_review, actor="web_ui_user")
     _seal(cfg)
-    return {"ok": True, **res}
+    return res
 
 
 @app.get("/api/quarantine")
@@ -791,40 +1153,25 @@ def api_quarantine_list() -> list[dict[str, Any]]:
 
 @app.post("/api/quarantine/retry")
 def api_quarantine_retry(req: QuarantineRetryRequest) -> dict[str, Any]:
-    cfg, db, parser, embedder = build_pipeline()
-    res = retry_quarantine_file(req.filename, cfg, db, parser, embedder, password=req.password or None)
-    log_event(cfg.logs_dir, "web_ui", "quarantine_retry", {"filename": req.filename, "status": res.get("status")})
-    if res.get("status") == "error":
-        raise HTTPException(status_code=404, detail=res.get("error", "File not found"))
+    cfg_rt = HarnessConfig.load()
+    cfg_rt.ensure_directories()
+    if cfg_rt.encrypt_vault:
+        refresh_active_vault_session(cfg_rt)
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    res = retry_quarantine_file(req.filename, cfg, db, parser, embedder, password=req.password)
+    _seal(cfg)
     return res
 
 
 @app.get("/api/export/registry.csv", response_class=PlainTextResponse)
 def api_export_registry_csv(topic: str | None = Query(default=None)) -> PlainTextResponse:
     _, db, _ = _runtime()
-    rows = db.build_registry_rows(topic=topic or None, allow_local_only=True)
-    headers = [
-        ("filename", "Файл"),
-        ("topic", "Тема"),
-        ("quality_tier", "Качество"),
-        ("page_count", "Страниц"),
-        ("table_count", "Таблиц"),
-        ("dates", "Даты"),
-        ("doc_numbers", "Номера документов"),
-        ("counterparties", "Контрагенты"),
-        ("inns", "ИНН"),
-        ("phones", "Телефоны"),
-        ("amounts", "Суммы"),
-        ("skus", "Артикулы"),
-        ("other_tags", "Прочие теги"),
-        ("summary", "Описание"),
-        ("archive_path", "Путь в архиве"),
-    ]
+    rows = db.build_registry_rows(topic=topic or None, include_subfolders=True)
     buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow([label for _, label in headers])
-    for r in rows:
-        writer.writerow([r.get(k, "") for k, _ in headers])
+    cols = ["doc_id", "filename", "topic", "quality_tier", "analysis_status", "page_count", "table_count", "dates", "doc_numbers", "counterparties", "inns", "phones", "amounts", "skus", "other_tags", "summary", "archive_path"]
+    writer = csv.DictWriter(buf, fieldnames=cols)
+    writer.writeheader()
+    writer.writerows(rows)
     return PlainTextResponse(
         content="\ufeff" + buf.getvalue(),
         media_type="text/csv; charset=utf-8",
@@ -837,46 +1184,46 @@ def api_export_registry_xlsx(topic: str | None = Query(default=None)) -> Respons
     import openpyxl
 
     _, db, _ = _runtime()
-    rows = db.build_registry_rows(topic=topic or None, allow_local_only=True)
+    rows = db.build_registry_rows(topic=topic or None, include_subfolders=True)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Реестр документов"
-    headers = [
-        ("filename", "Файл"),
-        ("topic", "Тема"),
-        ("quality_tier", "Качество"),
-        ("page_count", "Страниц"),
-        ("table_count", "Таблиц"),
-        ("dates", "Даты"),
-        ("doc_numbers", "Номера документов"),
-        ("counterparties", "Контрагенты"),
-        ("inns", "ИНН"),
-        ("phones", "Телефоны"),
-        ("amounts", "Суммы"),
-        ("skus", "Артикулы"),
-        ("other_tags", "Прочие теги"),
-        ("summary", "Описание"),
-        ("archive_path", "Путь в архиве"),
-    ]
-    ws.append([label for _, label in headers])
+    headers = ["Файл", "Раздел", "Статус AI", "Уровень", "Страниц", "Таблиц", "Даты", "Номера", "Контрагенты", "ИНН", "Телефоны", "Суммы", "Артикулы", "Прочие теги", "Описание", "Путь", "Doc ID"]
+    ws.append(headers)
     for r in rows:
-        ws.append([r.get(k, "") for k, _ in headers])
-    out = io.BytesIO()
-    wb.save(out)
+        ws.append([
+            r["filename"], r["topic"], r["analysis_status"], r["quality_tier"],
+            r["page_count"], r["table_count"], r["dates"], r["doc_numbers"],
+            r["counterparties"], r["inns"], r["phones"], r["amounts"],
+            r["skus"], r["other_tags"], r["summary"], r["archive_path"], r["doc_id"],
+        ])
+    bio = io.BytesIO()
+    wb.save(bio)
     return Response(
-        content=out.getvalue(),
+        content=bio.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="harness_registry.xlsx"'},
     )
 
 
+# ---------------------------------------------------------------------------
+# MCP Configs (Read-Only GET, Sync POST, Strict Allowlisted Register)
+# ---------------------------------------------------------------------------
+
+
+def _read_or_preview_mcp_config(cfg: HarnessConfig, out_dir: Path, filename: str, entry_builder: Any) -> str:
+    f = out_dir / filename
+    if f.is_file():
+        return f.read_text(encoding="utf-8")
+    return json.dumps(entry_builder(), ensure_ascii=False, indent=2)
+
+
 @app.get("/api/connect-info")
 def api_connect_info() -> dict[str, Any]:
     cfg = HarnessConfig.load()
-    cfg.ensure_directories()
     import setup as harness_setup
 
-    out_dir = harness_setup.generate_mcp_configs(cfg)
+    out_dir = cfg.mcp_configs_dir
     paths = harness_setup.client_mcp_paths()
     registered_clients: dict[str, bool] = {}
     for client_name, target_file in paths.items():
@@ -889,43 +1236,57 @@ def api_connect_info() -> dict[str, Any]:
                 reg = False
         registered_clients[client_name] = reg
 
-    project_files = [
-        str(cfg.root_dir / ".mcp.json"),
-        str(cfg.root_dir / ".cursor" / "mcp.json"),
-        str(cfg.root_dir / ".vscode" / "mcp.json"),
-    ]
+    base_entry = harness_setup._build_mcp_server_entry(cfg, include_cwd=False)
+    cwd_entry = harness_setup._build_mcp_server_entry(cfg, include_cwd=True)
     return {
         "root_dir": str(cfg.root_dir),
         "inbox_dir": str(cfg.inbox_dir),
         "parsed_dir": str(cfg.parsed_dir),
         "mcp_configs_dir": str(out_dir),
-        "project_mcp_files": project_files,
-        "enforce_local_only_in_mcp": cfg.enforce_local_only_in_mcp,
-        "allow_offline_mcp_override": cfg.allow_offline_mcp_override,
-        "export_local_only_to_obsidian": cfg.export_local_only_to_obsidian,
+        "project_mcp_files": [
+            str(cfg.root_dir / ".mcp.json"),
+            str(cfg.root_dir / ".cursor" / "mcp.json"),
+            str(cfg.root_dir / ".vscode" / "mcp.json"),
+        ],
+        "encrypt_vault": bool(cfg.encrypt_vault),
+        "mcp_data_notice": "Внешний AI-агент получает доступ ко всему разблокированному архиву; облачная модель передаёт ответы своему провайдеру.",
         "registered_clients": registered_clients,
-        "agent_prompt": (out_dir / "PASTE_TO_AGENT_PROMPT.txt").read_text(encoding="utf-8"),
-        "antigravity_json": (out_dir / "antigravity_mcp.json").read_text(encoding="utf-8"),
-        "cursor_json": (out_dir / "cursor_mcp.json").read_text(encoding="utf-8"),
-        "claude_desktop_json": (out_dir / "claude_desktop_mcp.json").read_text(encoding="utf-8"),
-        "offline_local_json": (out_dir / "offline_local_mcp.json").read_text(encoding="utf-8"),
-        "claude_code_command": (out_dir / "claude_code_command.txt").read_text(encoding="utf-8"),
+        "agent_prompt": (out_dir / "PASTE_TO_AGENT_PROMPT.txt").read_text(encoding="utf-8") if (out_dir / "PASTE_TO_AGENT_PROMPT.txt").is_file() else f"Подключи DocVault ({cfg.root_dir}) и вызови get_harness_status().",
+        "antigravity_json": _read_or_preview_mcp_config(cfg, out_dir, "antigravity_mcp.json", lambda: {"mcpServers": {"portable-doc-harness": base_entry}}),
+        "cursor_json": _read_or_preview_mcp_config(cfg, out_dir, "cursor_mcp.json", lambda: {"mcpServers": {"portable-doc-harness": cwd_entry}}),
+        "windsurf_json": _read_or_preview_mcp_config(cfg, out_dir, "windsurf_mcp.json", lambda: {"mcpServers": {"portable-doc-harness": cwd_entry}}),
+        "codex_json": _read_or_preview_mcp_config(cfg, out_dir, "codex_mcp.json", lambda: {"mcpServers": {"portable-doc-harness": cwd_entry}}),
+        "claude_desktop_json": _read_or_preview_mcp_config(cfg, out_dir, "claude_desktop_mcp.json", lambda: {"mcpServers": {"portable-doc-harness": base_entry}}),
+        "claude_code_command": (out_dir / "claude_code_command.txt").read_text(encoding="utf-8") if (out_dir / "claude_code_command.txt").is_file() else "",
         "client_paths": {k: str(v) for k, v in paths.items()},
     }
+
+
+@app.post("/api/connect-sync")
+def api_connect_sync() -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
+    import setup as harness_setup
+
+    out_dir = harness_setup.generate_mcp_configs(cfg)
+    return {"ok": True, "mcp_configs_dir": str(out_dir)}
 
 
 @app.post("/api/connect-register")
 def api_connect_register(req: ConnectRegisterRequest) -> dict[str, Any]:
     import setup as harness_setup
 
-    if req.client not in {"antigravity", "cursor", "claude-desktop"}:
-        raise HTTPException(status_code=400, detail="client must be antigravity, cursor, or claude-desktop")
+    paths = harness_setup.client_mcp_paths()
+    if req.client not in paths:
+        raise HTTPException(status_code=400, detail=f"Unsupported MCP client: {req.client}")
+    allowed_target = paths[req.client].resolve()
+    if req.target_file and Path(req.target_file).resolve() != allowed_target:
+        raise HTTPException(status_code=403, detail="Target MCP path is not in the client allowlist")
     cfg = HarnessConfig.load()
     out_dir = harness_setup.generate_mcp_configs(cfg)
-    cfg_file = "cursor_mcp.json" if req.client == "cursor" else "antigravity_mcp.json"
+    cfg_file = "cursor_mcp.json" if req.client in {"cursor", "windsurf", "codex"} else "antigravity_mcp.json"
     entry = json.loads((out_dir / cfg_file).read_text(encoding="utf-8"))["mcpServers"]["portable-doc-harness"]
-    target = Path(req.target_file) if req.target_file else harness_setup.client_mcp_paths()[req.client]
-    written = harness_setup.register_mcp_in_file(target, entry)
+    written = harness_setup.register_mcp_in_file(allowed_target, entry)
     return {"ok": True, "client": req.client, "written_path": str(written)}
 
 
@@ -933,32 +1294,19 @@ def api_connect_register(req: ConnectRegisterRequest) -> dict[str, Any]:
 def api_connect_unregister(req: ConnectRegisterRequest) -> dict[str, Any]:
     import setup as harness_setup
 
-    if req.client not in {"antigravity", "cursor", "claude-desktop"}:
-        raise HTTPException(status_code=400, detail="client must be antigravity, cursor, or claude-desktop")
-    target = Path(req.target_file) if req.target_file else harness_setup.client_mcp_paths()[req.client]
-    removed = harness_setup.unregister_mcp_in_file(target)
-    return {"ok": True, "client": req.client, "target_path": str(target), "removed": removed}
+    paths = harness_setup.client_mcp_paths()
+    if req.client not in paths:
+        raise HTTPException(status_code=400, detail=f"Unsupported MCP client: {req.client}")
+    allowed_target = paths[req.client].resolve()
+    if req.target_file and Path(req.target_file).resolve() != allowed_target:
+        raise HTTPException(status_code=403, detail="Target MCP path is not in the client allowlist")
+    removed = harness_setup.unregister_mcp_in_file(allowed_target)
+    return {"ok": True, "client": req.client, "target_path": str(allowed_target), "removed": removed}
 
 
-@app.post("/api/security/mcp-privacy")
-def api_set_mcp_privacy(req: McpPrivacyRequest) -> dict[str, Any]:
-    cfg = HarnessConfig.load()
-    cfg.set_security_option("enforce_local_only_in_mcp", bool(req.enforce_local_only_in_mcp))
-    cfg.set_security_option("allow_offline_mcp_override", bool(req.allow_offline_mcp_override))
-    log_event(
-        cfg.logs_dir,
-        "web_ui",
-        "mcp_privacy_updated",
-        {
-            "enforce_local_only_in_mcp": cfg.enforce_local_only_in_mcp,
-            "allow_offline_mcp_override": cfg.allow_offline_mcp_override,
-        },
-    )
-    return {
-        "ok": True,
-        "enforce_local_only_in_mcp": cfg.enforce_local_only_in_mcp,
-        "allow_offline_mcp_override": cfg.allow_offline_mcp_override,
-    }
+# ---------------------------------------------------------------------------
+# Maintenance, Graph, Events, Memory, Todos, Notebooks, Updates
+# ---------------------------------------------------------------------------
 
 
 @app.post("/api/maintenance/prune-screenshots")
@@ -970,10 +1318,18 @@ def api_prune_screenshots() -> dict[str, Any]:
     return res
 
 
+@app.post("/api/system/reconcile")
+def api_system_reconcile() -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.reconcile_archive(cfg)
+    _seal(cfg)
+    return res
+
+
 @app.get("/api/vlm-pages")
 def api_vlm_pages() -> list[dict[str, Any]]:
     _, db, _ = _runtime()
-    return db.list_needs_vlm_pages(limit=100, allow_local_only=True)
+    return db.list_needs_vlm_pages(limit=50)
 
 
 @app.get("/api/memory")
@@ -981,66 +1337,38 @@ def api_memory(
     q: str = Query(default=""),
     topic: str | None = Query(default=None),
     doc_id: str | None = Query(default=None),
-    privacy: str | None = Query(default=None),
-    limit: int = Query(default=100),
+    privacy: str | None = Query(default=None),  # Deprecated no-op
 ) -> list[dict[str, Any]]:
+    _ = privacy
     _, db, embedder = _runtime()
-    vec = embedder.embed_query(q) if q.strip() else None
-    priv = privacy if privacy in {"standard", "local_only"} else None
-    return db.memory_search(
-        q,
-        query_embedding=vec,
-        topic=topic or None,
-        doc_id=doc_id or None,
-        privacy_level=priv,
-        limit=limit,
-        allow_local_only=True,
-    )
+    q_vec = embedder.embed_query(q) if q.strip() else None
+    return db.memory_search(query=q, query_embedding=q_vec, topic=topic or None, doc_id=doc_id or None, limit=100)
 
 
 @app.post("/api/memory")
-def api_memory_add(req: MemoryRequest) -> dict[str, Any]:
+def api_add_memory(req: MemoryRequest) -> dict[str, Any]:
     cfg, db, embedder = _runtime()
-    priv = "local_only" if req.privacy_level == "local_only" else "standard"
-    vec = embedder.embed_passages([req.fact])[0]
-    mem_id = db.memory_save(
-        topic=req.topic,
-        fact=req.fact,
-        doc_id=req.doc_id,
-        author_agent="web_ui_user",
-        quality_tier="high:external_agent",
-        privacy_level=priv,
-        embedding=vec,
-    )
+    emb = embedder.embed_passages([req.fact])[0]
+    mem_id = db.memory_save(topic=req.topic, fact=req.fact, author_agent="web_ui_user", doc_id=req.doc_id, quality_tier="high:external_agent", embedding=emb)
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
-    return {"ok": True, "memory_id": mem_id, "privacy_level": priv}
+    return {"ok": True, "memory_id": mem_id}
 
 
 @app.post("/api/memory/{memory_id}")
-def api_memory_update(memory_id: int, req: MemoryUpdateRequest) -> dict[str, Any]:
+def api_update_memory(memory_id: int, req: MemoryUpdateRequest) -> dict[str, Any]:
     cfg, db, embedder = _runtime()
-    emb = embedder.embed_passages([req.fact])[0] if (req.fact is not None and req.fact.strip()) else None
-    try:
-        res = db.update_memory(
-            memory_id,
-            topic=req.topic,
-            fact=req.fact,
-            privacy_level=req.privacy_level,
-            embedding=emb,
-            actor="web_ui_user",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    emb = embedder.embed_passages([req.fact])[0] if (req.fact and req.fact.strip()) else None
+    res = db.update_memory(memory_id, topic=req.topic, fact=req.fact, embedding=emb, actor="web_ui_user")
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res.get("error", "Memory not found"))
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
@@ -1048,16 +1376,11 @@ def api_memory_update(memory_id: int, req: MemoryUpdateRequest) -> dict[str, Any
 
 
 @app.delete("/api/memory/{memory_id}")
-def api_memory_delete(memory_id: int) -> dict[str, Any]:
+def api_delete_memory(memory_id: int) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    ok = db.delete_memory(memory_id, actor="web_ui_user")
-    if not ok:
+    deleted = db.delete_memory(memory_id, actor="web_ui_user")
+    if not deleted:
         raise HTTPException(status_code=404, detail="Memory not found")
-    if cfg.auto_export_obsidian:
-        try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
-        except Exception:
-            pass
     _seal(cfg)
     return {"ok": True, "deleted": memory_id}
 
@@ -1070,7 +1393,7 @@ def api_history() -> list[dict[str, Any]]:
 
 @app.get("/api/logs")
 def api_logs(file: str = Query(default="harness.log"), limit: int = Query(default=120)) -> dict[str, Any]:
-    cfg, _, _ = _runtime()
+    cfg = HarnessConfig.load()
     lines = read_recent_logs(cfg.logs_dir, limit=limit, log_name=file)
     return {"file": file, "logs_dir": str(cfg.logs_dir), "lines": lines}
 
@@ -1078,17 +1401,12 @@ def api_logs(file: str = Query(default="harness.log"), limit: int = Query(defaul
 @app.get("/api/integrity")
 def api_integrity() -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    res = db.check_integrity(cfg.root_dir)
+    res = db.check_integrity(cfg.root_dir, encrypt_vault=cfg.encrypt_vault)
     log_event(
         cfg.logs_dir,
         "web_ui",
         "integrity_check",
-        {
-            "ok": res["ok"],
-            "integrity_check": res["integrity_check"],
-            "documents": res["documents"],
-            "missing": len(res["missing_files"]),
-        },
+        {"ok": res["ok"], "integrity_check": res["integrity_check"], "documents": res["documents"], "missing": len(res["missing_files"])},
         level="INFO" if res["ok"] else "ERROR",
     )
     return res
@@ -1097,34 +1415,36 @@ def api_integrity() -> dict[str, Any]:
 @app.get("/api/graph")
 def api_graph(
     topic: str | None = Query(default=None),
+    include_subfolders: bool = Query(default=True),
     relation_type: str | None = Query(default=None),
     include_entities: bool = Query(default=False),
     include_topics: bool = Query(default=False),
     hide_semantic: bool = Query(default=False),
-    limit_nodes: int = Query(default=120),
+    include_proposed: bool = Query(default=False),
+    status: str | None = Query(default=None),
+    limit_nodes: int = Query(default=250),
 ) -> dict[str, Any]:
     _, db, _ = _runtime()
     return db.get_graph_data(
         topic=topic or None,
+        include_subfolders=include_subfolders,
         relation_type=relation_type or None,
-        allow_local_only=True,
         limit_nodes=max(10, min(500, int(limit_nodes))),
         include_entities=include_entities,
         include_topics=include_topics,
         hide_semantic=hide_semantic,
+        include_proposed=include_proposed,
+        status_filter=status or None,
     )
 
 
 @app.post("/api/relations/rebuild")
 def api_relations_rebuild() -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    res = db.rebuild_all_semantic_relations(
-        threshold=cfg.semantic_link_threshold,
-        top_k=cfg.semantic_link_top_k,
-    )
+    res = db.rebuild_all_semantic_relations(threshold=cfg.semantic_link_threshold, top_k=cfg.semantic_link_top_k)
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
@@ -1132,9 +1452,44 @@ def api_relations_rebuild() -> dict[str, Any]:
     return {"ok": True, **res}
 
 
+@app.post("/api/relations/{relation_id}/review")
+def api_review_relation(relation_id: int, req: RelationReviewRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    try:
+        res = db.review_relation(relation_id, req.action, actor="web_ui_user", evidence_note=req.evidence_note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Relation not found"))
+    _seal(cfg)
+    return res
+
+
+@app.post("/api/relations")
+def api_create_relation(req: RelationCreateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    if not db.document_exists(req.source_doc_id) or not db.document_exists(req.target_doc_id):
+        raise HTTPException(status_code=404, detail="Документ не найден")
+    added = db.add_relation(
+        source_doc_id=req.source_doc_id,
+        target_doc_id=req.target_doc_id,
+        relation_type=req.relation_type,
+        shared_value=req.shared_value,
+        status="verified",
+        source="web_ui_user",
+        verified_by="web_ui_user",
+        evidence_note=req.evidence_note,
+        unreject=True,
+        bidirectional=True,
+    )
+    _seal(cfg)
+    return {"ok": True, "added": added}
+
+
 @app.get("/api/doctor")
 def api_doctor() -> dict[str, Any]:
-    cfg, _, _ = _runtime()
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
     import setup as harness_setup
 
     return harness_setup.run_doctor(cfg)
@@ -1142,7 +1497,8 @@ def api_doctor() -> dict[str, Any]:
 
 @app.post("/api/doctor/sync")
 def api_doctor_sync() -> dict[str, Any]:
-    cfg, _, _ = _runtime()
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
     import setup as harness_setup
 
     res = harness_setup.sync_installation(cfg, offline=False)
@@ -1159,23 +1515,14 @@ def api_list_events(
     doc_id: str | None = Query(default=None),
     privacy: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
+    _ = privacy
     _, db, _ = _runtime()
-    priv = privacy if privacy in {"standard", "local_only"} else None
-    return db.list_events(
-        status=status or None,
-        category=category or None,
-        days_ahead=days_ahead,
-        include_past=include_past,
-        doc_id=doc_id or None,
-        privacy_level=priv,
-        allow_local_only=True,
-    )
+    return db.list_events(status=status or None, category=category or None, days_ahead=days_ahead, include_past=include_past, doc_id=doc_id or None)
 
 
 @app.post("/api/events")
 def api_add_event(req: EventCreateRequest) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    priv = "local_only" if req.privacy_level == "local_only" else "standard"
     try:
         ev = db.add_event(
             title=req.title,
@@ -1187,7 +1534,6 @@ def api_add_event(req: EventCreateRequest) -> dict[str, Any]:
             notes=req.notes,
             doc_id=req.doc_id,
             reminder_days=req.reminder_days,
-            privacy_level=priv,
             created_by="web_ui_user",
         )
         _seal(cfg)
@@ -1214,36 +1560,19 @@ def api_update_event_status(event_id: int, req: EventStatusRequest) -> dict[str,
 def api_events_ics() -> PlainTextResponse:
     _, db, _ = _runtime()
     ics = db.export_events_ics(status="planned")
-    return PlainTextResponse(
-        ics,
-        media_type="text/calendar; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="harness_events.ics"'},
-    )
+    return PlainTextResponse(ics, media_type="text/calendar; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="harness_events.ics"'})
 
 
 @app.post("/api/notes/quick")
 def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
-    import re
-    import tempfile
-
-    cfg, db, embedder = _runtime()
-    _, _, parser, _ = build_pipeline(cfg)
-    priv = "local_only" if req.privacy_level == "local_only" else "standard"
+    cfg_rt, _, _ = _runtime()
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
     safe_stem = re.sub(r"[^\w\-]+", "_", (req.title or "note").strip(), flags=re.UNICODE).strip("_")[:60] or "note"
     md_body = f"# {req.title}\n\nТип: {req.note_type}\n\n{req.content.strip()}\n"
     with tempfile.TemporaryDirectory(prefix="pdh_note_") as td:
         note_path = Path(td) / f"{safe_stem}.md"
         note_path.write_text(md_body, encoding="utf-8")
-        res = ingest_file(
-            note_path,
-            cfg,
-            db,
-            parser,
-            embedder,
-            move_from_inbox=False,
-            forced_topic=req.topic or "Заметки",
-            privacy_level=priv,
-        )
+        res = ingest_file(note_path, cfg, db, parser, embedder, move_from_inbox=False, forced_topic=req.topic or "Заметки")
     ev = None
     if req.event_date.strip():
         ev = db.add_event(
@@ -1252,7 +1581,6 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
             category=req.note_type or "note",
             notes=req.content[:400],
             doc_id=res.get("doc_id", ""),
-            privacy_level=priv,
             created_by="web_ui_user",
         )
     _seal(cfg)
@@ -1262,7 +1590,7 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
 @app.get("/api/brief")
 def api_brief(days_ahead: int = Query(default=14)) -> dict[str, Any]:
     _, db, _ = _runtime()
-    return db.get_daily_brief(days_ahead=days_ahead, allow_local_only=True)
+    return db.get_daily_brief(days_ahead=days_ahead)
 
 
 @app.get("/api/todos")
@@ -1271,26 +1599,18 @@ def api_list_todos(
     topic: str | None = Query(default=None),
     doc_id: str | None = Query(default=None),
     notebook_id: int | None = Query(default=None),
+    q: str | None = Query(default=None),
     privacy: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
+    _ = privacy
     _, db, _ = _runtime()
     done_flag = None if done is None else bool(done)
-    priv = privacy if privacy in {"standard", "local_only"} else None
-    return db.list_todos(
-        done=done_flag,
-        topic=topic or None,
-        doc_id=doc_id or None,
-        notebook_id=notebook_id,
-        privacy_level=priv,
-        allow_local_only=True,
-        limit=300,
-    )
+    return db.list_todos(done=done_flag, topic=topic or None, doc_id=doc_id or None, notebook_id=notebook_id, query=q or None, limit=300)
 
 
 @app.post("/api/todos")
 def api_add_todo(req: TodoCreateRequest) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    priv = "local_only" if req.privacy_level == "local_only" else "standard"
     try:
         todo = db.add_todo(
             title=req.title,
@@ -1300,15 +1620,13 @@ def api_add_todo(req: TodoCreateRequest) -> dict[str, Any]:
             notes=req.notes,
             doc_id=req.doc_id,
             notebook_id=req.notebook_id,
-            privacy_level=priv,
             created_by="web_ui_user",
-            allow_local_only=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
@@ -1328,9 +1646,7 @@ def api_update_todo(todo_id: int, req: TodoUpdateRequest) -> dict[str, Any]:
             topic=req.topic,
             notes=req.notes,
             doc_id=req.doc_id,
-            privacy_level=req.privacy_level,
             actor="web_ui_user",
-            allow_local_only=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1338,7 +1654,7 @@ def api_update_todo(todo_id: int, req: TodoUpdateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=res.get("error", "Todo not found"))
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
@@ -1348,7 +1664,7 @@ def api_update_todo(todo_id: int, req: TodoUpdateRequest) -> dict[str, Any]:
 @app.delete("/api/todos/{todo_id}")
 def api_delete_todo(todo_id: int) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    res = db.delete_todo(todo_id, actor="web_ui_user", allow_local_only=True)
+    res = db.delete_todo(todo_id, actor="web_ui_user")
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res.get("error", "Todo not found"))
     _seal(cfg)
@@ -1362,38 +1678,21 @@ def api_list_notebooks(
     q: str | None = Query(default=None),
     privacy: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
+    _ = privacy
     _, db, _ = _runtime()
-    priv = privacy if privacy in {"standard", "local_only"} else None
-    return db.list_notebooks(
-        topic=topic or None,
-        doc_id=doc_id or None,
-        query=q or None,
-        privacy_level=priv,
-        allow_local_only=True,
-        limit=200,
-    )
+    return db.list_notebooks(topic=topic or None, doc_id=doc_id or None, query=q or None, limit=200)
 
 
 @app.post("/api/notebooks")
 def api_create_notebook(req: NotebookCreateRequest) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    priv = "local_only" if req.privacy_level == "local_only" else "standard"
     try:
-        res = db.save_notebook(
-            title=req.title,
-            topic=req.topic,
-            content=req.content,
-            doc_id=req.doc_id,
-            pinned=req.pinned,
-            privacy_level=priv,
-            created_by="web_ui_user",
-            allow_local_only=True,
-        )
+        res = db.save_notebook(title=req.title, topic=req.topic, content=req.content, doc_id=req.doc_id, pinned=req.pinned, created_by="web_ui_user")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
@@ -1412,9 +1711,7 @@ def api_update_notebook(notebook_id: int, req: NotebookUpdateRequest) -> dict[st
             append=req.append,
             doc_id=req.doc_id if req.doc_id is not None else "",
             pinned=req.pinned,
-            privacy_level=req.privacy_level or "standard",
             created_by="web_ui_user",
-            allow_local_only=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1422,7 +1719,7 @@ def api_update_notebook(notebook_id: int, req: NotebookUpdateRequest) -> dict[st
         raise HTTPException(status_code=404, detail=res.get("error", "Notebook not found"))
     if cfg.auto_export_obsidian:
         try:
-            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
     _seal(cfg)
@@ -1432,7 +1729,7 @@ def api_update_notebook(notebook_id: int, req: NotebookUpdateRequest) -> dict[st
 @app.delete("/api/notebooks/{notebook_id}")
 def api_delete_notebook(notebook_id: int) -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    res = db.delete_notebook(notebook_id, actor="web_ui_user", allow_local_only=True)
+    res = db.delete_notebook(notebook_id, actor="web_ui_user")
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res.get("error", "Notebook not found"))
     _seal(cfg)
@@ -1441,7 +1738,8 @@ def api_delete_notebook(notebook_id: int) -> dict[str, Any]:
 
 @app.get("/api/system/update-check")
 def api_system_update_check(fetch: int = Query(default=0)) -> dict[str, Any]:
-    cfg, _, _ = _runtime()
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
     import setup as harness_setup
 
     return harness_setup.check_github_updates(cfg, fetch=bool(fetch))
@@ -1449,7 +1747,8 @@ def api_system_update_check(fetch: int = Query(default=0)) -> dict[str, Any]:
 
 @app.post("/api/system/update-apply")
 def api_system_update_apply() -> dict[str, Any]:
-    cfg, _, _ = _runtime()
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
     import setup as harness_setup
 
     res = harness_setup.apply_safe_github_update(cfg)
@@ -1460,21 +1759,31 @@ def api_system_update_apply() -> dict[str, Any]:
 @app.post("/api/system/reanalyze")
 def api_system_reanalyze() -> dict[str, Any]:
     cfg, db, _ = _runtime()
-    tags_res = db.recheck_tags(mark_stale_needs_review=False, actor="web_ui_user", allow_local_only=True)
-    rel_res = db.rebuild_all_semantic_relations(
-        threshold=cfg.semantic_link_threshold,
-        top_k=cfg.semantic_link_top_k,
-    )
+    tags_res = db.recheck_tags(mark_stale_needs_review=False, actor="web_ui_user")
+    rel_res = db.rebuild_all_semantic_relations(threshold=cfg.semantic_link_threshold, top_k=cfg.semantic_link_top_k)
     obs_res: dict[str, Any] = {}
     if cfg.auto_export_obsidian:
         try:
-            obs_res = run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+            obs_res = run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             obs_res = {}
     _seal(cfg)
     log_event(cfg.logs_dir, "web_ui", "system_reanalyze", {"tags": tags_res, "relations": rel_res})
     return {"ok": True, "tags": tags_res, "relations": rel_res, "obsidian": obs_res}
 
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        '<rect width="64" height="64" rx="14" fill="#2563eb"/>'
+        '<path d="M18 16h18l10 10v22a2 2 0 0 1-2 2H18a2 2 0 0 1-2-2V18a2 2 0 0 1 2-2z" fill="#fff"/>'
+        '<path d="M36 16v10h10" fill="none" stroke="#93c5fd" stroke-width="2"/>'
+        '<rect x="22" y="32" width="20" height="3" rx="1.5" fill="#2563eb"/>'
+        '<rect x="22" y="39" width="14" height="3" rx="1.5" fill="#60a5fa"/>'
+        "</svg>"
+    )
+    return Response(content=svg, media_type="image/svg+xml")
 
 
 _FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
@@ -1495,14 +1804,9 @@ def index() -> Response:
 
 
 def main() -> None:
-    cfg = HarnessConfig.load()
-    srv = cfg.raw.get("server", {})
-    uvicorn.run(
-        "src.web_ui:app",
-        host=str(srv.get("web_host", "127.0.0.1")),
-        port=int(srv.get("web_port", 8765)),
-        reload=False,
-    )
+    from .launcher import main as launcher_main
+
+    launcher_main()
 
 
 if __name__ == "__main__":

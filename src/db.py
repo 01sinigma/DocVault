@@ -1,20 +1,34 @@
-"""Single-file SQLite database managing documents, FTS5 + trigram, sqlite-vec, entities, relations, memory, history, and backups."""
+"""Single-file SQLite database (v3) managing documents, folders, FTS5+trigram, sqlite-vec, clean AI graph, memory, and encrypted backups."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import shutil
 import sqlite3
 import struct
-from datetime import datetime, timezone
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
+from .config import HarnessConfig, _nfc, folder_fold_key, normalize_folder_path
+from .crypto_vault import (
+    VaultSession,
+    decrypt_bytes,
+    encrypt_bytes,
+    encrypt_file,
+    get_vault_session_by_runtime_path,
+)
 from .parser import (
     DEFAULT_TAG_DEFINITIONS,
     HEADING_RE,
+    build_parent_child_chunks,
     build_regex_from_example,
     extract_dynamic_tags_from_page_and_tables,
     extract_entities,
@@ -22,7 +36,7 @@ from .parser import (
     validate_tag_regex,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _RELATION_LABELS: dict[str, str] = {
     "shared_inn": "Общий ИНН",
@@ -46,12 +60,16 @@ _RELATION_LABELS: dict[str, str] = {
     "attachment_of": "Вложение",
     "supersedes": "Новая версия",
     "wikilink": "Ссылка Obsidian",
+    "email_thread": "Цепочка писем",
     "agent_related": "Связь AI-агента",
     "semantic_similar": "Похожий смысл",
     "near_duplicate_scan": "Похожий скан",
     "entity_hub": "Общий реквизит",
     "topic_hub": "Раздел темы",
 }
+
+_SYMMETRIC_EXCLUDED = {"supersedes", "has_attachment", "attachment_of"}
+_ENTITY_LINK_TYPES = {"phone", "inn", "kpp", "ogrn", "email", "doc_number", "iban", "case_number", "tax_id_eu"}
 
 
 def _classify_relation(rtype: str) -> tuple[str, str]:
@@ -61,7 +79,7 @@ def _classify_relation(rtype: str) -> tuple[str, str]:
         return "attachment", label
     if rt == "supersedes":
         return "version", label
-    if rt in {"wikilink", "agent_related"}:
+    if rt in {"wikilink", "agent_related", "email_thread"}:
         return "wikilink", label
     if rt in {"semantic_similar", "near_duplicate_scan"}:
         return "semantic", label
@@ -76,6 +94,13 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _portable_rel_str(val: str) -> str:
+    s = _nfc(str(val or "").strip())
+    if "\\" in s:
+        s = s.replace("\\", "/")
+    return s
+
+
 def serialize_f32(vector: np.ndarray | list[float]) -> bytes:
     """Serialize float vector into raw little-endian bytes for sqlite-vec / blob storage."""
     arr = np.asarray(vector, dtype=np.float32)
@@ -88,22 +113,54 @@ def deserialize_f32(blob: bytes) -> np.ndarray:
     return np.array(struct.unpack(f"{count}f", blob), dtype=np.float32)
 
 
+def _norm_centroid(vecs: list[np.ndarray]) -> np.ndarray:
+    mat = np.vstack(vecs).astype(np.float32)
+    mean = mat.mean(axis=0)
+    return (mean / (np.linalg.norm(mean) + 1e-9)).astype(np.float32)
+
+
 class HarnessDB:
-    """Portable SQLite storage with FTS5 (unicode61 + trigram), sqlite-vec, versioning, privacy, and backups."""
+    """SQLite v3 database with FTS5+trigram, sqlite-vec KNN, nested folders, AI graph, and encrypted sessions."""
 
     def __init__(self, db_path: Path, embedding_dim: int = 384) -> None:
-        self.db_path = db_path
-        self.embedding_dim = embedding_dim
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = Path(db_path)
+        self.embedding_dim = int(embedding_dim)
+        self._vault_session: VaultSession | None = get_vault_session_by_runtime_path(self.db_path)
+        if self._vault_session is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.vec_enabled = False
         self.trigram_enabled = False
+        self._vec_checked = False
+        self.schema_version = SCHEMA_VERSION
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _session(self) -> VaultSession | None:
+        if self._vault_session is not None and self._vault_session._conn is not None:
+            return self._vault_session
+        found = get_vault_session_by_runtime_path(self.db_path)
+        self._vault_session = found
+        return found
+
+    @contextmanager
+    def _connect(self) -> Iterator[Any]:
+        sess = self._session()
+        if sess is not None:
+            with sess.connection_context() as conn:
+                if not self._vec_checked:
+                    try:
+                        conn.execute("SELECT vec_version();").fetchone()
+                        self.vec_enabled = True
+                    except Exception:
+                        self.vec_enabled = False
+                    self._vec_checked = True
+                yield conn
+            return
+
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         try:
             import sqlite_vec
 
@@ -113,10 +170,39 @@ class HarnessDB:
             self.vec_enabled = True
         except Exception:
             self.vec_enabled = False
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            wal_path = Path(str(self.db_path) + "-wal")
+            try:
+                if wal_path.is_file() and wal_path.stat().st_size > 16 * 1024 * 1024:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @contextmanager
+    def batch_write(self) -> Iterator[None]:
+        """Coalesce bulk writes inside encrypted VaultSession into a single seal cycle."""
+        sess = self._session()
+        if sess is not None:
+            with sess.batch_write():
+                yield
+        else:
+            yield
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
-        """Safely migrate existing SQLite databases by adding new columns if missing."""
+        """Safely migrate existing tables by adding missing v1–v3 columns."""
         doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
         for col_name, col_def in (
             ("parent_doc_id", "TEXT DEFAULT ''"),
@@ -126,11 +212,20 @@ class HarnessDB:
             ("original_filename", "TEXT DEFAULT ''"),
             ("original_path", "TEXT DEFAULT ''"),
             ("doc_date", "TEXT DEFAULT ''"),
+            ("doc_date_source", "TEXT DEFAULT 'extracted'"),
             ("visual_hash", "TEXT DEFAULT ''"),
             ("doc_type", "TEXT DEFAULT 'document'"),
             ("sender", "TEXT DEFAULT ''"),
             ("recipient", "TEXT DEFAULT ''"),
             ("subject", "TEXT DEFAULT ''"),
+            ("email_message_id", "TEXT DEFAULT ''"),
+            ("email_in_reply_to", "TEXT DEFAULT ''"),
+            ("analysis_status", "TEXT DEFAULT 'raw'"),
+            ("analysis_updated_at", "TEXT DEFAULT ''"),
+            ("locked_fields_json", "TEXT DEFAULT '[]'"),
+            ("centroid_blob", "BLOB"),
+            ("recheck_requested", "INTEGER DEFAULT 0"),
+            ("recheck_reason", "TEXT DEFAULT ''"),
         ):
             if col_name not in doc_cols:
                 conn.execute(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def};")
@@ -143,15 +238,50 @@ class HarnessDB:
             if col_name not in page_cols:
                 conn.execute(f"ALTER TABLE pages ADD COLUMN {col_name} {col_def};")
 
-        for tbl_name in ("memory_log", "events", "history_log"):
+        rel_cols = {r["name"] for r in conn.execute("PRAGMA table_info(relations)").fetchall()}
+        for col_name, col_def in (
+            ("status", "TEXT DEFAULT 'auto'"),
+            ("source", "TEXT DEFAULT 'system'"),
+            ("verified_by", "TEXT DEFAULT ''"),
+            ("evidence_note", "TEXT DEFAULT ''"),
+            ("updated_at", "TEXT DEFAULT ''"),
+        ):
+            if col_name not in rel_cols:
+                conn.execute(f"ALTER TABLE relations ADD COLUMN {col_name} {col_def};")
+
+        td_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tag_definitions)").fetchall()}
+        if td_cols and "is_linkable" not in td_cols:
+            conn.execute("ALTER TABLE tag_definitions ADD COLUMN is_linkable INTEGER DEFAULT 1;")
+
+        for tbl_name in ("memory_log", "events", "history_log", "notebooks", "todo_items"):
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()}
             if cols and "privacy_level" not in cols:
                 conn.execute(f"ALTER TABLE {tbl_name} ADD COLUMN privacy_level TEXT DEFAULT 'standard';")
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if cur_ver > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Database schema v{cur_ver} is newer than DocVault v{SCHEMA_VERSION}. "
+                    "Обновите приложение перед запуском, чтобы не повредить данные."
+                )
+
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS folders (
+                    path TEXT PRIMARY KEY,
+                    fold_key TEXT UNIQUE NOT NULL,
+                    parent_path TEXT DEFAULT '',
+                    name TEXT NOT NULL,
+                    depth INTEGER NOT NULL DEFAULT 1,
+                    description TEXT DEFAULT '',
+                    created_by TEXT DEFAULT 'system',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_path);
+
                 CREATE TABLE IF NOT EXISTS documents (
                     doc_id TEXT PRIMARY KEY,
                     filename TEXT NOT NULL,
@@ -175,11 +305,20 @@ class HarnessDB:
                     original_filename TEXT DEFAULT '',
                     original_path TEXT DEFAULT '',
                     doc_date TEXT DEFAULT '',
+                    doc_date_source TEXT DEFAULT 'extracted',
                     visual_hash TEXT DEFAULT '',
                     doc_type TEXT DEFAULT 'document',
                     sender TEXT DEFAULT '',
                     recipient TEXT DEFAULT '',
                     subject TEXT DEFAULT '',
+                    email_message_id TEXT DEFAULT '',
+                    email_in_reply_to TEXT DEFAULT '',
+                    analysis_status TEXT DEFAULT 'raw',
+                    analysis_updated_at TEXT DEFAULT '',
+                    locked_fields_json TEXT DEFAULT '[]',
+                    centroid_blob BLOB,
+                    recheck_requested INTEGER DEFAULT 0,
+                    recheck_reason TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -225,7 +364,12 @@ class HarnessDB:
                     relation_type TEXT NOT NULL,
                     shared_value TEXT NOT NULL,
                     confidence REAL DEFAULT 1.0,
+                    status TEXT DEFAULT 'auto',
+                    source TEXT DEFAULT 'system',
+                    verified_by TEXT DEFAULT '',
+                    evidence_note TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
+                    updated_at TEXT DEFAULT '',
                     UNIQUE(source_doc_id, target_doc_id, relation_type, shared_value)
                 );
 
@@ -259,6 +403,7 @@ class HarnessDB:
                     regex_pattern TEXT DEFAULT '',
                     table_column_hints_json TEXT DEFAULT '[]',
                     link_documents INTEGER DEFAULT 1,
+                    is_linkable INTEGER DEFAULT 1,
                     is_builtin INTEGER DEFAULT 0,
                     created_by TEXT DEFAULT 'system',
                     created_at TEXT NOT NULL,
@@ -283,9 +428,6 @@ class HarnessDB:
                     updated_at TEXT NOT NULL,
                     UNIQUE(doc_id, page_num, table_idx, tag_type, normalized_value)
                 );
-                CREATE INDEX IF NOT EXISTS idx_doc_tags_norm ON document_tags(tag_type, normalized_value);
-                CREATE INDEX IF NOT EXISTS idx_doc_tags_doc ON document_tags(doc_id);
-                CREATE INDEX IF NOT EXISTS idx_doc_tags_status ON document_tags(status);
 
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -325,7 +467,6 @@ class HarnessDB:
                     embedding_blob BLOB,
                     UNIQUE(doc_id, page_num, chunk_idx)
                 );
-                CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                     doc_id UNINDEXED,
@@ -334,10 +475,61 @@ class HarnessDB:
                     header,
                     content
                 );
+
+                CREATE TABLE IF NOT EXISTS notebooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    topic TEXT NOT NULL DEFAULT 'Заметки',
+                    content TEXT NOT NULL DEFAULT '',
+                    doc_id TEXT DEFAULT '',
+                    pinned INTEGER DEFAULT 0,
+                    privacy_level TEXT DEFAULT 'standard',
+                    created_by TEXT DEFAULT 'user',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS todo_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    priority TEXT NOT NULL DEFAULT 'normal',
+                    due_date TEXT DEFAULT '',
+                    topic TEXT NOT NULL DEFAULT 'Задачи',
+                    notes TEXT DEFAULT '',
+                    doc_id TEXT DEFAULT '',
+                    notebook_id INTEGER DEFAULT 0,
+                    privacy_level TEXT DEFAULT 'standard',
+                    created_by TEXT DEFAULT 'user',
+                    completed_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._ensure_columns(conn)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_date ON documents(doc_date);")
+
+            # Create indexes after _ensure_columns so legacy v1/v2 DBs always have all referenced columns
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_docs_date ON documents(doc_date);
+                CREATE INDEX IF NOT EXISTS idx_docs_topic_updated ON documents(topic, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_docs_analysis_status ON documents(analysis_status, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_docs_email_msgid ON documents(email_message_id);
+                CREATE INDEX IF NOT EXISTS idx_pages_doc ON pages(doc_id, page_num);
+                CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+                CREATE INDEX IF NOT EXISTS idx_relations_status ON relations(status, relation_type);
+                CREATE INDEX IF NOT EXISTS idx_relations_src ON relations(source_doc_id);
+                CREATE INDEX IF NOT EXISTS idx_relations_dst ON relations(target_doc_id);
+                CREATE INDEX IF NOT EXISTS idx_doc_tags_norm ON document_tags(tag_type, normalized_value);
+                CREATE INDEX IF NOT EXISTS idx_doc_tags_type_norm ON document_tags(tag_type, normalized_value, status);
+                CREATE INDEX IF NOT EXISTS idx_doc_tags_doc ON document_tags(doc_id);
+                CREATE INDEX IF NOT EXISTS idx_doc_tags_status ON document_tags(status);
+                CREATE INDEX IF NOT EXISTS idx_notebooks_topic ON notebooks(topic, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_todos_done_due ON todo_items(done, due_date, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_todos_doc ON todo_items(doc_id);
+                """
+            )
 
             try:
                 conn.execute(
@@ -373,13 +565,15 @@ class HarnessDB:
                     );
                     """
                 )
+
             now = _utc_now()
             for td in DEFAULT_TAG_DEFINITIONS:
+                link_val = 1 if td.get("link_documents", True) else 0
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO tag_definitions
-                    (tag_type, label, description, regex_pattern, table_column_hints_json, link_documents, is_builtin, created_by, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'system', ?, ?)
+                    (tag_type, label, description, regex_pattern, table_column_hints_json, link_documents, is_linkable, is_builtin, created_by, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'system', ?, ?)
                     """,
                     (
                         td["tag_type"],
@@ -387,71 +581,423 @@ class HarnessDB:
                         td.get("description", ""),
                         td.get("regex_pattern", ""),
                         json.dumps(td.get("table_column_hints", []), ensure_ascii=False),
-                        1 if td.get("link_documents", True) else 0,
+                        link_val,
+                        link_val,
                         1 if td.get("is_builtin", True) else 0,
                         now,
                         now,
                     ),
                 )
+
             self._run_migrations(conn)
             conn.commit()
             self.schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
 
     def _run_migrations(self, conn: sqlite3.Connection) -> None:
-        """Apply sequential non-destructive schema migrations using PRAGMA user_version."""
         cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if cur_ver > SCHEMA_VERSION:
+            raise RuntimeError(f"Database schema v{cur_ver} > app v{SCHEMA_VERSION}")
         if cur_ver < 1:
-            conn.execute("PRAGMA user_version = 1;")
             cur_ver = 1
+            conn.execute("PRAGMA user_version = 1;")
         if cur_ver < 2:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS notebooks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    topic TEXT NOT NULL DEFAULT 'Заметки',
-                    content TEXT NOT NULL DEFAULT '',
-                    doc_id TEXT DEFAULT '',
-                    pinned INTEGER DEFAULT 0,
-                    privacy_level TEXT DEFAULT 'standard',
-                    created_by TEXT DEFAULT 'user',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_notebooks_topic ON notebooks(topic, updated_at);
+            cur_ver = 2
+            conn.execute("PRAGMA user_version = 2;")
+        if cur_ver < 3:
+            now = _utc_now()
+            # 1. Remove local_only segregation cleanly across all tables
+            for tbl in ("documents", "memory_log", "events", "history_log", "notebooks", "todo_items"):
+                conn.execute(f"UPDATE {tbl} SET privacy_level = 'standard' WHERE privacy_level != 'standard' OR privacy_level IS NULL;")
 
-                CREATE TABLE IF NOT EXISTS todo_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    done INTEGER NOT NULL DEFAULT 0,
-                    priority TEXT NOT NULL DEFAULT 'normal',
-                    due_date TEXT DEFAULT '',
-                    topic TEXT NOT NULL DEFAULT 'Задачи',
-                    notes TEXT DEFAULT '',
-                    doc_id TEXT DEFAULT '',
-                    notebook_id INTEGER DEFAULT 0,
-                    privacy_level TEXT DEFAULT 'standard',
-                    created_by TEXT DEFAULT 'user',
-                    completed_at TEXT DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_todos_done_due ON todo_items(done, due_date, updated_at);
-                CREATE INDEX IF NOT EXISTS idx_todos_doc ON todo_items(doc_id);
-                """
-            )
+            # 2. Normalize stored paths to NFC POSIX
+            doc_paths = conn.execute(
+                "SELECT doc_id, archive_path, source_path, md_path, json_path, original_path, topic, quality_tier, recheck_requested, analysis_status, centroid_blob FROM documents"
+            ).fetchall()
+            for r in doc_paths:
+                did = r["doc_id"]
+                new_status = r["analysis_status"] or "raw"
+                if int(r["recheck_requested"] or 0) == 1:
+                    new_status = "needs_recheck"
+                elif new_status == "raw" and str(r["quality_tier"] or "").startswith("high:") and "agent" in str(r["quality_tier"] or ""):
+                    new_status = "verified_agent"
+                norm_topic, parts, _ = normalize_folder_path(r["topic"] or "Без_темы")
+                self._ensure_folder_in_conn(conn, norm_topic, created_by="system", now=now)
+
+                # Backfill centroid_blob if missing
+                cblob = r["centroid_blob"]
+                if cblob is None:
+                    prows = conn.execute("SELECT embedding_blob FROM pages WHERE doc_id = ? AND embedding_blob IS NOT NULL", (did,)).fetchall()
+                    vecs = [deserialize_f32(pr["embedding_blob"]) for pr in prows if pr["embedding_blob"]]
+                    if vecs:
+                        cblob = serialize_f32(_norm_centroid(vecs))
+
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET archive_path = ?, source_path = ?, md_path = ?, json_path = ?, original_path = ?,
+                        topic = ?, analysis_status = ?, centroid_blob = ?
+                    WHERE doc_id = ?
+                    """,
+                    (
+                        _portable_rel_str(r["archive_path"]),
+                        _portable_rel_str(r["source_path"]),
+                        _portable_rel_str(r["md_path"]),
+                        _portable_rel_str(r["json_path"]),
+                        _portable_rel_str(r["original_path"]),
+                        norm_topic,
+                        new_status,
+                        cblob,
+                        did,
+                    ),
+                )
+            for p_row in conn.execute("SELECT id, screenshot_path FROM pages WHERE screenshot_path != ''").fetchall():
+                norm_s = _portable_rel_str(p_row["screenshot_path"])
+                if norm_s != p_row["screenshot_path"]:
+                    conn.execute("UPDATE pages SET screenshot_path = ? WHERE id = ?", (norm_s, p_row["id"]))
+
+            conn.execute("UPDATE relations SET status = 'auto' WHERE status IS NULL OR status = '';")
+            conn.execute("UPDATE relations SET source = 'system' WHERE source IS NULL OR source = '';")
+            conn.execute("UPDATE tag_definitions SET is_linkable = COALESCE(link_documents, 1) WHERE is_linkable IS NULL;")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
-    def _is_doc_blocked(self, conn: sqlite3.Connection, doc_id: str, allow_local_only: bool) -> bool:
-        if allow_local_only:
-            return False
-        row = conn.execute("SELECT privacy_level FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-        return bool(row and row["privacy_level"] == "local_only")
+    # ------------------------------------------------------------------
+    # Legacy privacy helpers preserved as no-op for caller compatibility
+    # ------------------------------------------------------------------
+
+    def _is_doc_blocked(self, conn: sqlite3.Connection, doc_id: str, allow_local_only: bool = True) -> bool:
+        _ = (conn, doc_id, allow_local_only)
+        return False
+
+    def set_privacy_level(self, doc_id: str, privacy_level: str, actor: str = "user") -> bool:
+        _ = (privacy_level, actor)
+        return self.document_exists(doc_id)
 
     def document_exists(self, doc_id: str) -> bool:
         with self._connect() as conn:
-            row = conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-            return row is not None
+            return conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone() is not None
+
+    # ------------------------------------------------------------------
+    # Nested folder management (v3)
+    # ------------------------------------------------------------------
+
+    def _ensure_folder_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        path: str,
+        *,
+        description: str = "",
+        created_by: str = "system",
+        now: str = "",
+    ) -> dict[str, Any]:
+        ts = now or _utc_now()
+        norm, parts, _ = normalize_folder_path(path)
+        canonical_parts: list[str] = []
+        parent = ""
+        for idx, seg in enumerate(parts, start=1):
+            candidate = "/".join([*canonical_parts, seg])
+            fk = folder_fold_key(candidate)
+            existing = conn.execute("SELECT path, name, parent_path, depth, description, created_by FROM folders WHERE fold_key = ?", (fk,)).fetchone()
+            if existing:
+                resolved_seg = existing["name"]
+                full_p = existing["path"]
+                if idx == len(parts) and description.strip():
+                    conn.execute(
+                        "UPDATE folders SET description = ?, updated_at = ? WHERE path = ?",
+                        (description.strip(), ts, full_p),
+                    )
+            else:
+                full_p = candidate
+                desc_val = description.strip() if idx == len(parts) else ""
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO folders (path, fold_key, parent_path, name, depth, description, created_by, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (full_p, fk, parent, seg, idx, desc_val, created_by, ts, ts),
+                )
+                resolved_seg = seg
+            canonical_parts.append(resolved_seg)
+            parent = full_p
+        final_path = "/".join(canonical_parts)
+        return {
+            "ok": True,
+            "path": final_path,
+            "fold_key": folder_fold_key(final_path),
+            "parent_path": "/".join(canonical_parts[:-1]),
+            "name": canonical_parts[-1],
+            "depth": len(canonical_parts),
+        }
+
+    def ensure_folder(
+        self,
+        path: str,
+        *,
+        description: str = "",
+        created_by: str = "system",
+        default_topic: str = "Без_темы",
+    ) -> dict[str, Any]:
+        norm, _, _ = normalize_folder_path(path, default_topic=default_topic)
+        with self._connect() as conn:
+            res = self._ensure_folder_in_conn(conn, norm, description=description, created_by=created_by)
+            conn.commit()
+            return res
+
+    def list_folders_tree(self) -> list[dict[str, Any]]:
+        """Return nested folders metadata with direct & recursive document counts and review queue counts."""
+        with self._connect() as conn:
+            folder_rows = {
+                r["path"]: dict(r)
+                for r in conn.execute("SELECT path, fold_key, parent_path, name, depth, description, created_by, created_at, updated_at FROM folders").fetchall()
+            }
+            doc_agg = conn.execute(
+                """
+                SELECT topic,
+                       COUNT(*) AS direct_cnt,
+                       SUM(CASE WHEN analysis_status IN ('raw', 'needs_recheck') OR quality_tier IN ('raw:no_llm', 'draft:local_llm') THEN 1 ELSE 0 END) AS review_cnt
+                FROM documents
+                GROUP BY topic
+                """
+            ).fetchall()
+
+            direct_counts: dict[str, int] = {}
+            direct_reviews: dict[str, int] = {}
+            for r in doc_agg:
+                norm_t, parts, _ = normalize_folder_path(r["topic"] or "Без_темы")
+                direct_counts[norm_t] = direct_counts.get(norm_t, 0) + int(r["direct_cnt"] or 0)
+                direct_reviews[norm_t] = direct_reviews.get(norm_t, 0) + int(r["review_cnt"] or 0)
+                for depth_i in range(1, len(parts) + 1):
+                    prefix = "/".join(parts[:depth_i])
+                    if prefix not in folder_rows:
+                        folder_rows[prefix] = {
+                            "path": prefix,
+                            "fold_key": folder_fold_key(prefix),
+                            "parent_path": "/".join(parts[: depth_i - 1]),
+                            "name": parts[depth_i - 1],
+                            "depth": depth_i,
+                            "description": "",
+                            "created_by": "system",
+                            "created_at": "",
+                            "updated_at": "",
+                        }
+
+            all_paths = sorted(folder_rows.keys(), key=lambda p: (p.count("/"), p.lower()))
+            out: list[dict[str, Any]] = []
+            for p in all_paths:
+                item = dict(folder_rows[p])
+                prefix = p + "/"
+                total_docs = sum(cnt for tp, cnt in direct_counts.items() if tp == p or tp.startswith(prefix))
+                total_rev = sum(cnt for tp, cnt in direct_reviews.items() if tp == p or tp.startswith(prefix))
+                item["direct_doc_count"] = direct_counts.get(p, 0)
+                item["total_doc_count"] = total_docs
+                item["needs_review_count"] = total_rev
+                out.append(item)
+            return out
+
+    def rename_folder(
+        self,
+        old_path: str,
+        new_path: str,
+        *,
+        cfg: HarnessConfig | None = None,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        old_norm, _, old_fk = normalize_folder_path(old_path)
+        new_norm, new_parts, new_fk = normalize_folder_path(new_path)
+        if not old_norm or not new_norm:
+            return {"ok": False, "error": "Путь папки не может быть пустым"}
+        if new_norm.startswith(old_norm + "/"):
+            return {"ok": False, "error": "Нельзя перенести папку внутрь самой себя"}
+
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT path, fold_key FROM folders WHERE fold_key = ?", (old_fk,)).fetchone()
+            actual_old = row["path"] if row else old_norm
+            collision = conn.execute("SELECT path FROM folders WHERE fold_key = ? AND fold_key != ?", (new_fk, old_fk)).fetchone()
+            if collision:
+                return {"ok": False, "error": f"Папка '{collision['path']}' уже существует (совпадение без учёта регистра)."}
+            if actual_old == new_norm:
+                return {"ok": True, "old_path": actual_old, "new_path": new_norm, "updated_docs": 0}
+
+            # Move archive directories cleanly (2-step rename for Windows / APFS case-only renames)
+            disk_rollback: tuple[Path, Path, Path] | None = None
+            if cfg is not None:
+                arch_root = cfg.archive_dir.resolve()
+                old_dir = arch_root.joinpath(*actual_old.split("/")).resolve()
+                new_dir = arch_root.joinpath(*new_parts).resolve()
+                if not old_dir.is_relative_to(arch_root) or not new_dir.is_relative_to(arch_root):
+                    return {"ok": False, "error": "Некорректный путь папки архива"}
+                if old_dir.exists() and old_dir != new_dir:
+                    new_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if new_dir.exists() and old_fk != new_fk:
+                        if any(new_dir.iterdir()):
+                            return {"ok": False, "error": f"Целевая директория {new_norm} на диске не пуста."}
+                        new_dir.rmdir()
+                    digest = hashlib.sha1(actual_old.encode("utf-8")).hexdigest()[:10]
+                    tmp_dir = arch_root / f"_ren_tmp_{os.getpid()}_{digest}"
+                    if tmp_dir.exists():
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                    old_dir.rename(tmp_dir)
+                    try:
+                        tmp_dir.rename(new_dir)
+                        disk_rollback = (old_dir, new_dir, tmp_dir)
+                    except Exception:
+                        if tmp_dir.exists() and not old_dir.exists():
+                            tmp_dir.rename(old_dir)
+                        raise
+
+            try:
+                # Ensure parent chain of new_norm exists
+                if len(new_parts) > 1:
+                    self._ensure_folder_in_conn(conn, "/".join(new_parts[:-1]), created_by=actor, now=now)
+
+                # Rename folder and all descendant folders in SQLite
+                affected_folders = conn.execute(
+                    "SELECT path, description, created_by, created_at FROM folders WHERE path = ? OR path LIKE ?",
+                    (actual_old, actual_old + "/%"),
+                ).fetchall()
+                for fr in affected_folders:
+                    conn.execute("DELETE FROM folders WHERE path = ?", (fr["path"],))
+                for fr in affected_folders:
+                    fp = str(fr["path"])
+                    suffix = fp[len(actual_old) :]
+                    updated_fp = new_norm + suffix
+                    parts = updated_fp.split("/")
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO folders (path, fold_key, parent_path, name, depth, description, created_by, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            updated_fp,
+                            folder_fold_key(updated_fp),
+                            "/".join(parts[:-1]),
+                            parts[-1],
+                            len(parts),
+                            fr["description"],
+                            fr["created_by"],
+                            fr["created_at"] or now,
+                            now,
+                        ),
+                    )
+                if not affected_folders:
+                    self._ensure_folder_in_conn(conn, new_norm, created_by=actor, now=now)
+
+                affected_docs = conn.execute(
+                    "SELECT doc_id, topic, archive_path FROM documents WHERE topic = ? OR topic LIKE ?",
+                    (actual_old, actual_old + "/%"),
+                ).fetchall()
+                for dr in affected_docs:
+                    did = dr["doc_id"]
+                    old_t = str(dr["topic"])
+                    new_t = new_norm + old_t[len(actual_old) :]
+                    arch = _portable_rel_str(dr["archive_path"])
+                    old_prefix = f"data/archive/{actual_old}/"
+                    new_prefix = f"data/archive/{new_norm}/"
+                    if arch.startswith(old_prefix):
+                        arch = new_prefix + arch[len(old_prefix) :]
+                    elif f"/{actual_old}/" in arch:
+                        arch = arch.replace(f"/{actual_old}/", f"/{new_norm}/", 1)
+                    conn.execute(
+                        "UPDATE documents SET topic = ?, archive_path = ?, updated_at = ? WHERE doc_id = ?",
+                        (new_t, arch, now, did),
+                    )
+                    conn.execute("UPDATE pages_fts SET topic = ? WHERE doc_id = ?", (new_t, did))
+                    if self.trigram_enabled:
+                        conn.execute("UPDATE pages_fts_trigram SET topic = ? WHERE doc_id = ?", (new_t, did))
+                conn.commit()
+            except Exception:
+                if disk_rollback is not None:
+                    old_d, new_d, tmp_d = disk_rollback
+                    try:
+                        if new_d.exists():
+                            new_d.rename(tmp_d)
+                            tmp_d.rename(old_d)
+                    except Exception:
+                        pass
+                raise
+
+        if cfg is not None:
+            new_root = new_parts[0]
+            if not any(folder_fold_key(c) == folder_fold_key(new_root) for c in cfg.topic_categories):
+                cfg.ensure_topic_registered(new_norm)
+
+        self.log_history(
+            event_type="folder_renamed",
+            actor=actor,
+            details={"old_path": actual_old, "new_path": new_norm, "updated_docs": len(affected_docs)},
+        )
+        return {"ok": True, "old_path": actual_old, "new_path": new_norm, "updated_docs": len(affected_docs)}
+
+    def delete_folder(
+        self,
+        path: str,
+        *,
+        cfg: HarnessConfig | None = None,
+        move_docs_to: str | None = None,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        norm, parts, fkey = normalize_folder_path(path)
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT path FROM folders WHERE fold_key = ?", (fkey,)).fetchone()
+            actual_p = row["path"] if row else norm
+            docs = conn.execute(
+                "SELECT doc_id, filename, topic, archive_path FROM documents WHERE topic = ? OR topic LIKE ?",
+                (actual_p, actual_p + "/%"),
+            ).fetchall()
+            moved = 0
+            if docs:
+                if not move_docs_to:
+                    return {"ok": False, "error": f"Папка '{actual_p}' содержит {len(docs)} док. Укажите move_docs_to."}
+                dst_info = self._ensure_folder_in_conn(conn, move_docs_to, created_by=actor, now=now)
+                dst_topic = dst_info["path"]
+                for dr in docs:
+                    did = dr["doc_id"]
+                    new_arch = _portable_rel_str(dr["archive_path"])
+                    if cfg is not None:
+                        arch_root = cfg.archive_dir.resolve()
+                        cur_abs = (cfg.root_dir / new_arch).resolve() if new_arch else Path("")
+                        dst_dir = arch_root.joinpath(*dst_topic.split("/")).resolve()
+                        if dst_dir.is_relative_to(arch_root):
+                            dst_dir.mkdir(parents=True, exist_ok=True)
+                            if cur_abs.is_file() and cur_abs.is_relative_to(arch_root):
+                                target_file = dst_dir / cur_abs.name
+                                if target_file.exists() and target_file != cur_abs:
+                                    target_file = dst_dir / f"{did[:6]}_{cur_abs.name}"
+                                cur_abs.replace(target_file)
+                                new_arch = f"data/archive/{dst_topic}/{target_file.name}"
+                    conn.execute(
+                        "UPDATE documents SET topic = ?, archive_path = ?, updated_at = ? WHERE doc_id = ?",
+                        (dst_topic, new_arch, now, did),
+                    )
+                    conn.execute("UPDATE pages_fts SET topic = ? WHERE doc_id = ?", (dst_topic, did))
+                    if self.trigram_enabled:
+                        conn.execute("UPDATE pages_fts_trigram SET topic = ? WHERE doc_id = ?", (dst_topic, did))
+                    moved += 1
+
+            conn.execute("DELETE FROM folders WHERE path = ? OR path LIKE ?", (actual_p, actual_p + "/%"))
+            conn.commit()
+
+        if cfg is not None:
+            arch_root = cfg.archive_dir.resolve()
+            dir_p = arch_root.joinpath(*actual_p.split("/")).resolve()
+            if dir_p.is_dir() and dir_p != arch_root and dir_p.is_relative_to(arch_root):
+                try:
+                    # Remove empty folder tree safely
+                    for cur_sub in sorted(dir_p.rglob("*"), reverse=True):
+                        if cur_sub.is_dir() and not any(cur_sub.iterdir()):
+                            cur_sub.rmdir()
+                    if not any(dir_p.iterdir()):
+                        dir_p.rmdir()
+                except OSError:
+                    pass
+
+        self.log_history(event_type="folder_deleted", actor=actor, details={"path": actual_p, "moved_docs": moved})
+        return {"ok": True, "deleted": actual_p, "moved_docs": moved}
+
+    # ------------------------------------------------------------------
+    # Document upsert, pages, chunks & relations
+    # ------------------------------------------------------------------
 
     def upsert_document(
         self,
@@ -476,30 +1022,54 @@ class HarnessDB:
         original_filename: str = "",
         original_path: str = "",
         doc_date: str = "",
+        doc_date_source: str = "extracted",
         visual_hash: str = "",
         doc_type: str = "document",
         sender: str = "",
         recipient: str = "",
         subject: str = "",
+        email_message_id: str = "",
+        email_in_reply_to: str = "",
+        analysis_status: str = "raw",
+        centroid: np.ndarray | list[float] | None = None,
     ) -> None:
+        _ = privacy_level
         now = _utc_now()
+        norm_topic, _, _ = normalize_folder_path(topic or "Без_темы")
         with self._connect() as conn:
+            self._ensure_folder_in_conn(conn, norm_topic, created_by="system", now=now)
             existing = conn.execute(
-                "SELECT created_at, superseded_by, is_active, privacy_level, original_filename, original_path, doc_date, visual_hash, doc_type, sender, recipient, subject FROM documents WHERE doc_id = ?",
+                """
+                SELECT created_at, superseded_by, is_active, original_filename, original_path,
+                       doc_date, doc_date_source, visual_hash, doc_type, sender, recipient, subject,
+                       email_message_id, email_in_reply_to, analysis_status, analysis_updated_at,
+                       locked_fields_json, centroid_blob, recheck_requested, recheck_reason
+                FROM documents WHERE doc_id = ?
+                """,
                 (doc_id,),
             ).fetchone()
+
             created_at = existing["created_at"] if existing else now
             superseded_by = existing["superseded_by"] if existing else ""
             is_active = existing["is_active"] if existing else 1
-            final_privacy = existing["privacy_level"] if existing else privacy_level
             final_orig_name = original_filename or (existing["original_filename"] if existing else filename)
-            final_orig_path = original_path or (existing["original_path"] if existing else "")
+            final_orig_path = _portable_rel_str(original_path or (existing["original_path"] if existing else ""))
             final_doc_date = doc_date or (existing["doc_date"] if existing else "")
-            final_vhash = visual_hash or (existing["visual_hash"] if existing and "visual_hash" in existing.keys() else "")
-            final_doc_type = doc_type or (existing["doc_type"] if existing and "doc_type" in existing.keys() else "document")
-            final_sender = sender or (existing["sender"] if existing and "sender" in existing.keys() else "")
-            final_recipient = recipient or (existing["recipient"] if existing and "recipient" in existing.keys() else "")
-            final_subject = subject or (existing["subject"] if existing and "subject" in existing.keys() else "")
+            final_date_src = doc_date_source or (existing["doc_date_source"] if existing else "extracted")
+            final_vhash = visual_hash or (existing["visual_hash"] if existing else "")
+            final_doc_type = doc_type or (existing["doc_type"] if existing else "document")
+            final_sender = sender or (existing["sender"] if existing else "")
+            final_recipient = recipient or (existing["recipient"] if existing else "")
+            final_subject = subject or (existing["subject"] if existing else "")
+            final_msgid = email_message_id or (existing["email_message_id"] if existing else "")
+            final_reply_to = email_in_reply_to or (existing["email_in_reply_to"] if existing else "")
+            final_analysis_status = analysis_status or (existing["analysis_status"] if existing else "raw")
+            final_analysis_at = existing["analysis_updated_at"] if existing else ""
+            final_locked = existing["locked_fields_json"] if existing else "[]"
+            final_recheck_req = existing["recheck_requested"] if existing else 0
+            final_recheck_reason = existing["recheck_reason"] if existing else ""
+            final_centroid = serialize_f32(centroid) if centroid is not None else (existing["centroid_blob"] if existing else None)
+
             conn.execute(
                 """
                 INSERT OR REPLACE INTO documents (
@@ -507,22 +1077,25 @@ class HarnessDB:
                     topic, summary, outline_json, page_count, parser_backend,
                     llm_profile, quality_tier, quality_warning, status,
                     parent_doc_id, superseded_by, is_active, privacy_level,
-                    original_filename, original_path, doc_date, visual_hash,
-                    doc_type, sender, recipient, subject,
+                    original_filename, original_path, doc_date, doc_date_source,
+                    visual_hash, doc_type, sender, recipient, subject,
+                    email_message_id, email_in_reply_to,
+                    analysis_status, analysis_updated_at, locked_fields_json,
+                    centroid_blob, recheck_requested, recheck_reason,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'standard', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc_id,
-                    filename,
-                    source_path,
-                    archive_path,
-                    md_path,
-                    json_path,
-                    topic,
+                    _nfc(filename),
+                    _portable_rel_str(source_path),
+                    _portable_rel_str(archive_path),
+                    _portable_rel_str(md_path),
+                    _portable_rel_str(json_path),
+                    norm_topic,
                     summary,
                     json.dumps(outline, ensure_ascii=False),
-                    page_count,
+                    int(page_count),
                     parser_backend,
                     llm_profile,
                     quality_tier,
@@ -531,15 +1104,23 @@ class HarnessDB:
                     parent_doc_id,
                     superseded_by,
                     is_active,
-                    final_privacy,
-                    final_orig_name,
+                    _nfc(final_orig_name),
                     final_orig_path,
                     final_doc_date,
+                    final_date_src,
                     final_vhash,
                     final_doc_type,
                     final_sender,
                     final_recipient,
                     final_subject,
+                    final_msgid,
+                    final_reply_to,
+                    final_analysis_status,
+                    final_analysis_at,
+                    final_locked,
+                    final_centroid,
+                    final_recheck_req,
+                    final_recheck_reason,
                     created_at,
                     now,
                 ),
@@ -567,11 +1148,14 @@ class HarnessDB:
                 conn.execute("DELETE FROM pages_fts_trigram WHERE doc_id = ?", (doc_id,))
             conn.execute("DELETE FROM tables_data WHERE doc_id = ?", (doc_id,))
 
+            emb_vecs: list[np.ndarray] = []
             for page, emb in zip(pages, embeddings):
-                blob = serialize_f32(emb)
+                arr = np.asarray(emb, dtype=np.float32)
+                emb_vecs.append(arr)
+                blob = serialize_f32(arr)
                 p_num = int(page["page_num"])
                 needs_vlm = 1 if page.get("needs_vlm_ocr") else 0
-                shot_path = str(page.get("screenshot_path", "") or "")
+                shot_path = _portable_rel_str(str(page.get("screenshot_path", "") or ""))
                 cur = conn.execute(
                     """
                     INSERT INTO pages (doc_id, page_num, text, blocks_json, embedding_blob, needs_vlm_ocr, screenshot_path)
@@ -598,10 +1182,11 @@ class HarnessDB:
                         (doc_id, p_num, filename, topic, page["text"]),
                     )
                 if self.vec_enabled and page_id is not None:
-                    conn.execute(
-                        "INSERT INTO vec_pages (page_id, embedding) VALUES (?, ?)",
-                        (page_id, blob),
-                    )
+                    conn.execute("INSERT INTO vec_pages (page_id, embedding) VALUES (?, ?)", (page_id, blob))
+
+            if emb_vecs:
+                c_blob = serialize_f32(_norm_centroid(emb_vecs))
+                conn.execute("UPDATE documents SET centroid_blob = ? WHERE doc_id = ?", (c_blob, doc_id))
 
             for tbl in tables:
                 conn.execute(
@@ -628,7 +1213,6 @@ class HarnessDB:
         chunks: list[dict[str, Any]],
         embeddings: list[np.ndarray],
     ) -> int:
-        """Store parent-child chunks with contextual headers in chunks, chunks_fts, and vec_chunks."""
         with self._connect() as conn:
             old_ids = [r["id"] for r in conn.execute("SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()]
             if self.vec_enabled and old_ids:
@@ -663,8 +1247,176 @@ class HarnessDB:
             conn.commit()
         return added
 
+    def _insert_relation_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        source_doc_id: str,
+        target_doc_id: str,
+        relation_type: str,
+        shared_value: str,
+        confidence: float = 1.0,
+        status: str = "auto",
+        source: str = "system",
+        verified_by: str = "",
+        evidence_note: str = "",
+        unreject: bool = False,
+        now: str = "",
+    ) -> int:
+        if not source_doc_id or not target_doc_id or source_doc_id == target_doc_id:
+            return 0
+        ts = now or _utc_now()
+        existing = conn.execute(
+            """
+            SELECT id, status FROM relations
+            WHERE source_doc_id = ? AND target_doc_id = ? AND relation_type = ? AND shared_value = ?
+            """,
+            (source_doc_id, target_doc_id, relation_type, shared_value),
+        ).fetchone()
+        if existing is None and relation_type in {"semantic_similar", "near_duplicate_scan"}:
+            existing = conn.execute(
+                """
+                SELECT id, status FROM relations
+                WHERE source_doc_id = ? AND target_doc_id = ? AND relation_type = ?
+                ORDER BY CASE WHEN status = 'rejected' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
+                """,
+                (source_doc_id, target_doc_id, relation_type),
+            ).fetchone()
+        if existing is not None:
+            ex_status = str(existing["status"] or "auto")
+            if ex_status == "rejected" and not (unreject or status == "verified"):
+                return 0
+            if status == "verified" or (unreject and ex_status == "rejected"):
+                conn.execute(
+                    """
+                    UPDATE relations
+                    SET status = ?, source = ?, verified_by = ?, evidence_note = ?, confidence = ?, shared_value = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, source, verified_by, evidence_note, float(confidence), shared_value, ts, int(existing["id"])),
+                )
+                return 1
+            return 0
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO relations
+            (source_doc_id, target_doc_id, relation_type, shared_value, confidence, status, source, verified_by, evidence_note, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                source_doc_id,
+                target_doc_id,
+                relation_type,
+                shared_value,
+                float(confidence),
+                status,
+                source,
+                verified_by,
+                evidence_note,
+                ts,
+                ts,
+            ),
+        )
+        return int(cur.rowcount or 0)
+
+    def add_relation(
+        self,
+        *,
+        source_doc_id: str,
+        target_doc_id: str,
+        relation_type: str,
+        shared_value: str,
+        confidence: float = 1.0,
+        status: str = "auto",
+        source: str = "system",
+        verified_by: str = "",
+        evidence_note: str = "",
+        unreject: bool = False,
+        bidirectional: bool = False,
+    ) -> int:
+        if status not in {"auto", "proposed", "verified", "rejected"}:
+            status = "auto"
+        now = _utc_now()
+        with self._connect() as conn:
+            added = self._insert_relation_conn(
+                conn,
+                source_doc_id=source_doc_id,
+                target_doc_id=target_doc_id,
+                relation_type=relation_type,
+                shared_value=shared_value,
+                confidence=confidence,
+                status=status,
+                source=source,
+                verified_by=verified_by,
+                evidence_note=evidence_note,
+                unreject=unreject,
+                now=now,
+            )
+            if bidirectional and relation_type not in _SYMMETRIC_EXCLUDED:
+                added += self._insert_relation_conn(
+                    conn,
+                    source_doc_id=target_doc_id,
+                    target_doc_id=source_doc_id,
+                    relation_type=relation_type,
+                    shared_value=shared_value,
+                    confidence=confidence,
+                    status=status,
+                    source=source,
+                    verified_by=verified_by,
+                    evidence_note=evidence_note,
+                    unreject=unreject,
+                    now=now,
+                )
+            conn.commit()
+        return added
+
+    def review_relation(
+        self,
+        relation_id: int,
+        action: str,
+        *,
+        actor: str = "user",
+        evidence_note: str = "",
+    ) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        status_map = {"verify": "verified", "verified": "verified", "reject": "rejected", "rejected": "rejected", "reset": "auto", "auto": "auto"}
+        new_status = status_map.get(act)
+        if not new_status:
+            raise ValueError("action must be verify, reject, or reset")
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM relations WHERE id = ?", (int(relation_id),)).fetchone()
+            if not row:
+                return {"ok": False, "error": f"Связь {relation_id} не найдена"}
+            src, dst, rtype, sval = row["source_doc_id"], row["target_doc_id"], row["relation_type"], row["shared_value"]
+            note = evidence_note.strip() or (row["evidence_note"] or "")
+            ver_by = actor if new_status in {"verified", "rejected"} else ""
+            if rtype not in _SYMMETRIC_EXCLUDED:
+                conn.execute(
+                    """
+                    UPDATE relations
+                    SET status = ?, verified_by = ?, evidence_note = ?, updated_at = ?
+                    WHERE relation_type = ? AND shared_value = ?
+                      AND ((source_doc_id = ? AND target_doc_id = ?) OR (source_doc_id = ? AND target_doc_id = ?))
+                    """,
+                    (new_status, ver_by, note, now, rtype, sval, src, dst, dst, src),
+                )
+            else:
+                conn.execute(
+                    "UPDATE relations SET status = ?, verified_by = ?, evidence_note = ?, updated_at = ? WHERE id = ?",
+                    (new_status, ver_by, note, now, int(relation_id)),
+                )
+            conn.commit()
+        self.log_history(
+            event_type="relation_reviewed",
+            doc_id=src,
+            actor=actor,
+            details={"relation_id": relation_id, "target_doc_id": dst, "relation_type": rtype, "status": new_status},
+        )
+        return {"ok": True, "relation_id": relation_id, "status": new_status, "verified_by": ver_by}
+
     def link_wikilinks(self, doc_id: str, wikilinks: list[str]) -> int:
-        """Resolve Obsidian [[wikilinks]] against indexed documents and create graph edges."""
         if not wikilinks:
             return 0
         now = _utc_now()
@@ -684,31 +1436,89 @@ class HarnessDB:
                 target_id = next((lookup[k] for k in keys if k in lookup), None)
                 if target_id and target_id != doc_id:
                     for a, b in ((doc_id, target_id), (target_id, doc_id)):
-                        cur = conn.execute(
-                            """
-                            INSERT OR IGNORE INTO relations
-                            (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                            VALUES (?, ?, 'wikilink', ?, 1.0, ?)
-                            """,
-                            (a, b, wl[:80], now),
+                        added += self._insert_relation_conn(
+                            conn,
+                            source_doc_id=a,
+                            target_doc_id=b,
+                            relation_type="wikilink",
+                            shared_value=wl[:80],
+                            confidence=1.0,
+                            status="auto",
+                            source="wikilink",
+                            now=now,
                         )
-                        added += cur.rowcount
+            conn.commit()
+        return added
+
+    def link_email_threads(
+        self,
+        doc_id: str,
+        *,
+        message_id: str = "",
+        in_reply_to: str = "",
+        references: list[str] | None = None,
+    ) -> int:
+        clean_mid = (message_id or "").strip().lower()
+        clean_reply = (in_reply_to or "").strip().lower()
+        ref_ids = [r.strip().lower() for r in (references or []) if r and r.strip()]
+        parent_ids = sorted({x for x in [clean_reply, *ref_ids] if x and x != clean_mid})
+        if not parent_ids and not clean_mid:
+            return 0
+
+        now = _utc_now()
+        added = 0
+        with self._connect() as conn:
+            linked_targets: list[tuple[str, str]] = []
+            if parent_ids:
+                ph = ",".join("?" for _ in parent_ids)
+                parents = conn.execute(
+                    f"SELECT doc_id, email_message_id FROM documents WHERE doc_id != ? AND lower(email_message_id) IN ({ph})",
+                    [doc_id, *parent_ids],
+                ).fetchall()
+                for pr in parents:
+                    linked_targets.append((pr["doc_id"], pr["email_message_id"] or "thread"))
+            if clean_mid:
+                children = conn.execute(
+                    "SELECT doc_id FROM documents WHERE doc_id != ? AND lower(email_in_reply_to) = ?",
+                    (doc_id, clean_mid),
+                ).fetchall()
+                for ch in children:
+                    linked_targets.append((ch["doc_id"], clean_mid))
+
+            for other_id, thread_val in linked_targets:
+                for a, b in ((doc_id, other_id), (other_id, doc_id)):
+                    added += self._insert_relation_conn(
+                        conn,
+                        source_doc_id=a,
+                        target_doc_id=b,
+                        relation_type="email_thread",
+                        shared_value=thread_val[:120],
+                        confidence=1.0,
+                        status="auto",
+                        source="email_header",
+                        now=now,
+                    )
             conn.commit()
         return added
 
     def link_shared_event_dates(self, doc_id: str, event_dates: list[str]) -> int:
-        """Link documents sharing event or appointment dates (YYYY-MM-DD)."""
         clean_dates = sorted({d.strip() for d in event_dates if d and len(d.strip()) == 10})
         if not clean_dates:
             return 0
         now = _utc_now()
         added = 0
         with self._connect() as conn:
+            cur_doc = conn.execute("SELECT doc_date_source FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            cur_src = str(cur_doc["doc_date_source"] or "extracted") if cur_doc else "extracted"
+            if cur_src == "mtime_fallback" and not conn.execute("SELECT 1 FROM events WHERE doc_id = ?", (doc_id,)).fetchone():
+                # Still link if explicit extracted event dates exist in text, only skip pure mtime doc_date noise
+                pass
+
             for dt in clean_dates:
                 matches = conn.execute(
                     """
                     SELECT DISTINCT doc_id FROM (
-                        SELECT doc_id FROM documents WHERE doc_id != ? AND doc_date = ?
+                        SELECT doc_id FROM documents WHERE doc_id != ? AND doc_date = ? AND COALESCE(doc_date_source, 'extracted') != 'mtime_fallback'
                         UNION ALL
                         SELECT doc_id FROM events WHERE doc_id != '' AND doc_id != ? AND event_date = ?
                     )
@@ -718,213 +1528,276 @@ class HarnessDB:
                 for m in matches:
                     other_id = m["doc_id"]
                     for a, b in ((doc_id, other_id), (other_id, doc_id)):
-                        cur = conn.execute(
-                            """
-                            INSERT OR IGNORE INTO relations
-                            (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                            VALUES (?, ?, 'shared_event_date', ?, 0.9, ?)
-                            """,
-                            (a, b, dt, now),
+                        added += self._insert_relation_conn(
+                            conn,
+                            source_doc_id=a,
+                            target_doc_id=b,
+                            relation_type="shared_event_date",
+                            shared_value=dt,
+                            confidence=0.9,
+                            status="auto",
+                            source="parser",
+                            now=now,
                         )
-                        added += cur.rowcount
             conn.commit()
         return added
 
-    def add_relation(
-        self,
-        *,
-        source_doc_id: str,
-        target_doc_id: str,
-        relation_type: str,
-        shared_value: str,
-        confidence: float = 1.0,
-    ) -> int:
-        if not source_doc_id or not target_doc_id or source_doc_id == target_doc_id:
-            return 0
-        now = _utc_now()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO relations
-                (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (source_doc_id, target_doc_id, relation_type, shared_value, confidence, now),
-            )
-            conn.commit()
-            return cur.rowcount
-
     def add_entities_and_build_relations(self, doc_id: str, entities: list[dict[str, Any]]) -> int:
-        """Store extracted entities and automatically link documents sharing key identifiers."""
         now = _utc_now()
-        link_types = {"phone", "inn", "kpp", "ogrn", "email", "doc_number", "iban", "case_number", "tax_id_eu"}
         new_relations = 0
         with self._connect() as conn:
             conn.execute("DELETE FROM entities WHERE doc_id = ?", (doc_id,))
             for ent in entities:
                 conn.execute(
-                    """
-                    INSERT INTO entities (doc_id, page_num, entity_type, value, normalized_value)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        doc_id,
-                        int(ent["page_num"]),
-                        ent["entity_type"],
-                        ent["value"],
-                        ent["normalized_value"],
-                    ),
+                    "INSERT INTO entities (doc_id, page_num, entity_type, value, normalized_value) VALUES (?, ?, ?, ?, ?)",
+                    (doc_id, int(ent["page_num"]), ent["entity_type"], ent["value"], ent["normalized_value"]),
                 )
+
+            rejected_pairs = {
+                (r["tag_type"], r["normalized_value"])
+                for r in conn.execute(
+                    "SELECT tag_type, normalized_value FROM document_tags WHERE doc_id = ? AND status = 'rejected'",
+                    (doc_id,),
+                ).fetchall()
+            }
+            linkable_defs = {
+                r["tag_type"]: bool(r["is_linkable"] if r["is_linkable"] is not None else r["link_documents"])
+                for r in conn.execute("SELECT tag_type, link_documents, is_linkable FROM tag_definitions").fetchall()
+            }
 
             seen_keys = {
                 (e["entity_type"], e["normalized_value"])
                 for e in entities
-                if e["entity_type"] in link_types and len(e["normalized_value"]) >= 5
+                if e["entity_type"] in _ENTITY_LINK_TYPES
+                and len(e["normalized_value"]) >= 5
+                and linkable_defs.get(e["entity_type"], True)
+                and (e["entity_type"], e["normalized_value"]) not in rejected_pairs
             }
             for etype, norm_val in seen_keys:
                 matches = conn.execute(
                     """
-                    SELECT DISTINCT doc_id FROM entities
-                    WHERE entity_type = ? AND normalized_value = ? AND doc_id != ?
+                    SELECT DISTINCT e.doc_id
+                    FROM entities e
+                    WHERE e.entity_type = ? AND e.normalized_value = ? AND e.doc_id != ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM document_tags dt
+                          WHERE dt.doc_id = e.doc_id AND dt.tag_type = e.entity_type
+                            AND dt.normalized_value = e.normalized_value AND dt.status = 'rejected'
+                      )
                     """,
                     (etype, norm_val, doc_id),
                 ).fetchall()
+                rel_type = f"shared_{etype}"
                 for m in matches:
                     other_id = m["doc_id"]
-                    rel_type = f"shared_{etype}"
                     for a, b in ((doc_id, other_id), (other_id, doc_id)):
-                        cur = conn.execute(
-                            """
-                            INSERT OR IGNORE INTO relations
-                            (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                            VALUES (?, ?, ?, ?, 1.0, ?)
-                            """,
-                            (a, b, rel_type, norm_val, now),
+                        new_relations += self._insert_relation_conn(
+                            conn,
+                            source_doc_id=a,
+                            target_doc_id=b,
+                            relation_type=rel_type,
+                            shared_value=norm_val,
+                            confidence=1.0,
+                            status="auto",
+                            source="entity_parser",
+                            now=now,
                         )
-                        new_relations += cur.rowcount
             conn.commit()
         return new_relations
 
-    def build_semantic_relations(self, doc_id: str, threshold: float = 0.78, top_k: int = 3) -> int:
-        """Link doc_id with top-k semantically similar active documents via page-embedding centroids."""
+    def _collect_active_centroids_conn(self, conn: sqlite3.Connection) -> tuple[list[str], np.ndarray]:
+        doc_rows = conn.execute("SELECT doc_id, centroid_blob FROM documents WHERE is_active = 1").fetchall()
+        missing_ids = [r["doc_id"] for r in doc_rows if not r["centroid_blob"]]
+        pages_by_doc: dict[str, list[np.ndarray]] = {}
+        if missing_ids:
+            ph = ",".join("?" for _ in missing_ids)
+            for pr in conn.execute(
+                f"SELECT doc_id, embedding_blob FROM pages WHERE doc_id IN ({ph}) AND embedding_blob IS NOT NULL",
+                missing_ids,
+            ).fetchall():
+                vec = deserialize_f32(pr["embedding_blob"])
+                if vec.size > 0:
+                    pages_by_doc.setdefault(pr["doc_id"], []).append(vec)
+
+        ids: list[str] = []
+        vecs: list[np.ndarray] = []
+        for r in doc_rows:
+            did = r["doc_id"]
+            if r["centroid_blob"]:
+                v = deserialize_f32(r["centroid_blob"])
+            elif did in pages_by_doc:
+                v = _norm_centroid(pages_by_doc[did])
+                conn.execute("UPDATE documents SET centroid_blob = ? WHERE doc_id = ?", (serialize_f32(v), did))
+            else:
+                continue
+            norm = float(np.linalg.norm(v))
+            if norm > 1e-8:
+                ids.append(did)
+                vecs.append((v / norm).astype(np.float32))
+        if not vecs:
+            return [], np.zeros((0, self.embedding_dim), dtype=np.float32)
+        return ids, np.vstack(vecs)
+
+    def build_semantic_relations(self, doc_id: str, threshold: float = 0.86, top_k: int = 3) -> int:
         if top_k <= 0:
             return 0
         now = _utc_now()
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT p.doc_id, p.embedding_blob
-                FROM pages p
-                JOIN documents d ON d.doc_id = p.doc_id
-                WHERE d.is_active = 1 AND p.embedding_blob IS NOT NULL
-                """
-            ).fetchall()
-            if not rows:
+            ids, mat = self._collect_active_centroids_conn(conn)
+            if doc_id not in ids or len(ids) < 2:
                 return 0
-            by_doc: dict[str, list[np.ndarray]] = {}
-            for r in rows:
-                vec = deserialize_f32(r["embedding_blob"])
-                if vec.size > 0:
-                    by_doc.setdefault(r["doc_id"], []).append(vec)
-            if doc_id not in by_doc:
+            idx = ids.index(doc_id)
+            sims = mat @ mat[idx]
+            sims[idx] = -1.0
+            cand_indices = np.where(sims >= float(threshold))[0]
+            if cand_indices.size == 0:
                 return 0
-
-            def _centroid(vecs: list[np.ndarray]) -> np.ndarray:
-                mat = np.vstack(vecs)
-                mean = mat.mean(axis=0)
-                return mean / (np.linalg.norm(mean) + 1e-9)
-
-            target_vec = _centroid(by_doc[doc_id])
-            scored: list[tuple[float, str]] = []
-            for other_id, vecs in by_doc.items():
-                if other_id == doc_id:
-                    continue
-                sim = float(np.dot(target_vec, _centroid(vecs)))
-                if sim >= threshold:
-                    scored.append((sim, other_id))
-            scored.sort(key=lambda x: x[0], reverse=True)
-
+            order = cand_indices[np.argsort(sims[cand_indices])[::-1]][:top_k]
             new_relations = 0
-            for sim, other_id in scored[:top_k]:
+            for j in order:
+                sim = float(sims[int(j)])
+                other_id = ids[int(j)]
                 shared = f"cosine:{sim:.2f}"
                 conf = round(sim, 3)
                 for a, b in ((doc_id, other_id), (other_id, doc_id)):
-                    cur = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO relations
-                        (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                        VALUES (?, ?, 'semantic_similar', ?, ?, ?)
-                        """,
-                        (a, b, shared, conf, now),
+                    # Skip if exact semantic_similar tombstone exists
+                    rej = conn.execute(
+                        "SELECT 1 FROM relations WHERE source_doc_id = ? AND target_doc_id = ? AND relation_type = 'semantic_similar' AND status = 'rejected'",
+                        (a, b),
+                    ).fetchone()
+                    if rej:
+                        continue
+                    new_relations += self._insert_relation_conn(
+                        conn,
+                        source_doc_id=a,
+                        target_doc_id=b,
+                        relation_type="semantic_similar",
+                        shared_value=shared,
+                        confidence=conf,
+                        status="proposed",
+                        source="embedding_centroid",
+                        now=now,
                     )
-                    new_relations += cur.rowcount
             conn.commit()
         return new_relations
 
-    def rebuild_all_semantic_relations(self, threshold: float = 0.78, top_k: int = 3) -> dict[str, int]:
-        """Recompute semantic_similar relations across all active documents."""
+    def rebuild_all_semantic_relations(self, threshold: float = 0.86, top_k: int = 3) -> dict[str, int]:
+        """Vectorized O(N*D) matrix similarity rebuild creating 'proposed' semantic edges cleanly."""
+        now = _utc_now()
         with self._connect() as conn:
-            doc_ids = [r["doc_id"] for r in conn.execute("SELECT doc_id FROM documents WHERE is_active = 1").fetchall()]
-        added = 0
-        for did in doc_ids:
-            added += self.build_semantic_relations(did, threshold=threshold, top_k=top_k)
+            ids, mat = self._collect_active_centroids_conn(conn)
+            n = len(ids)
+            if n < 2 or top_k <= 0:
+                return {"documents_checked": n, "new_relations": 0}
+
+            # Clear old auto-proposed semantic links before recomputing, preserving verified and rejected decisions
+            conn.execute("DELETE FROM relations WHERE relation_type = 'semantic_similar' AND status = 'proposed'")
+
+            rejected_pairs = {
+                (r["source_doc_id"], r["target_doc_id"])
+                for r in conn.execute(
+                    "SELECT source_doc_id, target_doc_id FROM relations WHERE relation_type = 'semantic_similar' AND status = 'rejected'"
+                ).fetchall()
+            }
+
+            sim_mat = mat @ mat.T
+            np.fill_diagonal(sim_mat, -1.0)
+            added = 0
+            k_eff = min(int(top_k), n - 1)
+            for i in range(n):
+                row_sims = sim_mat[i]
+                above = np.where(row_sims >= float(threshold))[0]
+                if above.size == 0:
+                    continue
+                if above.size > k_eff:
+                    top_local = above[np.argpartition(row_sims[above], -k_eff)[-k_eff:]]
+                    order = top_local[np.argsort(row_sims[top_local])[::-1]]
+                else:
+                    order = above[np.argsort(row_sims[above])[::-1]]
+
+                src = ids[i]
+                for j in order:
+                    dst = ids[int(j)]
+                    sim = float(row_sims[int(j)])
+                    shared = f"cosine:{sim:.2f}"
+                    conf = round(sim, 3)
+                    for a, b in ((src, dst), (dst, src)):
+                        if (a, b) in rejected_pairs:
+                            continue
+                        added += self._insert_relation_conn(
+                            conn,
+                            source_doc_id=a,
+                            target_doc_id=b,
+                            relation_type="semantic_similar",
+                            shared_value=shared,
+                            confidence=conf,
+                            status="proposed",
+                            source="embedding_centroid",
+                            now=now,
+                        )
+            conn.commit()
         self.log_history(
             event_type="semantic_relations_rebuilt",
             actor="system",
-            details={"documents_checked": len(doc_ids), "new_relations": added, "threshold": threshold},
+            details={"documents_checked": n, "new_relations": added, "threshold": threshold},
         )
-        return {"documents_checked": len(doc_ids), "new_relations": added}
+        return {"documents_checked": n, "new_relations": added}
+
+    # ------------------------------------------------------------------
+    # Search: Exact + Hybrid with sqlite-vec KNN
+    # ------------------------------------------------------------------
 
     def find_exact(self, query: str, limit: int = 20, allow_local_only: bool = True) -> dict[str, Any]:
-        """Exact search across normalized entities, FTS5 unicode61, and FTS5 trigram (for Russian inflections)."""
-        q = query.strip()
+        _ = allow_local_only
+        q = (query or "").strip()
+        if not q:
+            return {"query": "", "entity_matches": [], "text_matches": []}
         digits_only = "".join(ch for ch in q if ch.isdigit())
-        privacy_clause = "" if allow_local_only else " AND d.privacy_level != 'local_only'"
 
         with self._connect() as conn:
             if digits_only and len(digits_only) >= 4:
+                d_pat = f"%{digits_only[-9:] if len(digits_only) >= 10 else digits_only}%"
+                q_pat = f"%{q}%"
                 ent_rows = conn.execute(
-                    f"""
+                    """
                     SELECT e.doc_id, d.filename, d.topic, e.page_num, e.entity_type, e.value, e.normalized_value
-                    FROM entities e
-                    JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE (e.normalized_value LIKE ? OR e.value LIKE ?){privacy_clause}
+                    FROM entities e JOIN documents d ON d.doc_id = e.doc_id
+                    WHERE e.normalized_value LIKE ? OR e.value LIKE ?
                     LIMIT ?
                     """,
-                    (f"%{digits_only[-9:] if len(digits_only) >= 10 else digits_only}%", f"%{q}%", limit),
+                    (d_pat, q_pat, limit),
                 ).fetchall()
                 tag_rows = conn.execute(
-                    f"""
+                    """
                     SELECT t.doc_id, d.filename, d.topic, t.page_num, t.table_idx, t.tag_type AS entity_type,
                            t.value, t.normalized_value, t.status
-                    FROM document_tags t
-                    JOIN documents d ON d.doc_id = t.doc_id
-                    WHERE t.status != 'rejected' AND (t.normalized_value LIKE ? OR t.value LIKE ?){privacy_clause}
+                    FROM document_tags t JOIN documents d ON d.doc_id = t.doc_id
+                    WHERE t.status != 'rejected' AND (t.normalized_value LIKE ? OR t.value LIKE ?)
                     LIMIT ?
                     """,
-                    (f"%{digits_only[-9:] if len(digits_only) >= 10 else digits_only}%", f"%{q}%", limit),
+                    (d_pat, q_pat, limit),
                 ).fetchall()
             else:
+                ql_pat = f"%{q.lower()}%"
+                q_pat = f"%{q}%"
                 ent_rows = conn.execute(
-                    f"""
+                    """
                     SELECT e.doc_id, d.filename, d.topic, e.page_num, e.entity_type, e.value, e.normalized_value
-                    FROM entities e
-                    JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE (e.normalized_value LIKE ? OR e.value LIKE ?){privacy_clause}
+                    FROM entities e JOIN documents d ON d.doc_id = e.doc_id
+                    WHERE e.normalized_value LIKE ? OR e.value LIKE ?
                     LIMIT ?
                     """,
-                    (f"%{q.lower()}%", f"%{q}%", limit),
+                    (ql_pat, q_pat, limit),
                 ).fetchall()
                 tag_rows = conn.execute(
-                    f"""
+                    """
                     SELECT t.doc_id, d.filename, d.topic, t.page_num, t.table_idx, t.tag_type AS entity_type,
                            t.value, t.normalized_value, t.status
-                    FROM document_tags t
-                    JOIN documents d ON d.doc_id = t.doc_id
-                    WHERE t.status != 'rejected' AND (t.normalized_value LIKE ? OR t.value LIKE ?){privacy_clause}
+                    FROM document_tags t JOIN documents d ON d.doc_id = t.doc_id
+                    WHERE t.status != 'rejected' AND (t.normalized_value LIKE ? OR t.value LIKE ?)
                     LIMIT ?
                     """,
-                    (f"%{q.lower()}%", f"%{q}%", limit),
+                    (ql_pat, q_pat, limit),
                 ).fetchall()
 
             merged_entities: dict[tuple[str, int, str, str], dict[str, Any]] = {}
@@ -932,15 +1805,14 @@ class HarnessDB:
                 d = dict(r)
                 d.setdefault("table_idx", 0)
                 d.setdefault("status", "auto")
-                key = (d["doc_id"], int(d["page_num"]), d["entity_type"], d["normalized_value"])
-                merged_entities[key] = d
+                merged_entities[(d["doc_id"], int(d["page_num"]), d["entity_type"], d["normalized_value"])] = d
             for r in tag_rows:
                 d = dict(r)
                 key = (d["doc_id"], int(d["page_num"]), d["entity_type"], d["normalized_value"])
                 prev = merged_entities.get(key)
                 if prev is None or int(d.get("table_idx", 0)) > int(prev.get("table_idx", 0)) or d.get("status") == "verified":
                     merged_entities[key] = d
-            # Exclude entity rows explicitly marked rejected in document_tags
+
             rejected_rows = conn.execute(
                 "SELECT doc_id, page_num, tag_type, normalized_value FROM document_tags WHERE status = 'rejected'"
             ).fetchall()
@@ -960,9 +1832,8 @@ class HarnessDB:
                                snippet({table_name}, 4, '[', ']', '...', 24) AS snippet
                         FROM {table_name} f
                         JOIN documents d ON d.doc_id = f.doc_id
-                        WHERE {table_name} MATCH ?{privacy_clause}
-                        ORDER BY rank
-                        LIMIT ?
+                        WHERE {table_name} MATCH ?
+                        ORDER BY rank LIMIT ?
                         """,
                         (fts_query, limit),
                     ).fetchall()
@@ -979,28 +1850,28 @@ class HarnessDB:
                 _collect_fts("pages_fts_trigram")
 
             if not text_matches:
-                like_rows = conn.execute(
-                    f"""
+                for r in conn.execute(
+                    """
                     SELECT p.doc_id, p.page_num, d.filename, d.topic, substr(p.text, 1, 240) AS snippet
-                    FROM pages p
-                    JOIN documents d ON d.doc_id = p.doc_id
-                    WHERE p.text LIKE ?{privacy_clause}
-                    LIMIT ?
+                    FROM pages p JOIN documents d ON d.doc_id = p.doc_id
+                    WHERE p.text LIKE ? LIMIT ?
                     """,
                     (f"%{q}%", limit),
-                ).fetchall()
-                text_matches = [dict(r) for r in like_rows]
+                ).fetchall():
+                    key = (r["doc_id"], int(r["page_num"]))
+                    if key not in seen_pages:
+                        seen_pages.add(key)
+                        text_matches.append(dict(r))
 
-            email_meta_rows = conn.execute(
-                f"""
-                SELECT d.doc_id, d.filename, d.topic, d.doc_type, d.doc_date, d.sender, d.recipient, d.subject
+            for r in conn.execute(
+                """
+                SELECT d.doc_id, d.filename, d.topic, d.sender, d.recipient, d.subject
                 FROM documents d
-                WHERE (d.sender LIKE ? OR d.recipient LIKE ? OR d.subject LIKE ?){privacy_clause}
+                WHERE d.sender LIKE ? OR d.recipient LIKE ? OR d.subject LIKE ?
                 LIMIT ?
                 """,
                 (f"%{q}%", f"%{q}%", f"%{q}%", limit),
-            ).fetchall()
-            for r in email_meta_rows:
+            ).fetchall():
                 key = (r["doc_id"], 1)
                 if key not in seen_pages:
                     seen_pages.add(key)
@@ -1030,8 +1901,10 @@ class HarnessDB:
         allow_local_only: bool = True,
         reranker: Any = None,
         candidate_pool: int = 25,
+        include_subfolders: bool = True,
     ) -> list[dict[str, Any]]:
-        """RRF over FTS5 (unicode61 + trigram + chunks_fts) and sqlite-vec (chunks + pages), optional CrossEncoder rerank, and Parent-Child expansion."""
+        """RRF over FTS5 + sqlite-vec KNN (chunks & pages), optional CrossEncoder rerank, and Parent-Child expansion."""
+        _ = allow_local_only
         q_blob = serialize_f32(query_embedding)
         pool = max(int(candidate_pool), int(limit) * 3)
         scores: dict[tuple[str, int], dict[str, Any]] = {}
@@ -1039,12 +1912,15 @@ class HarnessDB:
         doc_filters: list[str] = []
         doc_params: list[Any] = []
         if topic:
-            doc_filters.append("d.topic = ?")
-            doc_params.append(topic)
+            norm_t, _, _ = normalize_folder_path(topic)
+            if include_subfolders:
+                doc_filters.append("(d.topic = ? OR d.topic LIKE ?)")
+                doc_params.extend([norm_t, f"{norm_t}/%"])
+            else:
+                doc_filters.append("d.topic = ?")
+                doc_params.append(norm_t)
         if not include_inactive:
             doc_filters.append("d.is_active = 1")
-        if not allow_local_only:
-            doc_filters.append("d.privacy_level != 'local_only'")
         doc_where_suffix = (" AND " + " AND ".join(doc_filters)) if doc_filters else ""
 
         with self._connect() as conn:
@@ -1062,9 +1938,8 @@ class HarnessDB:
                         WHERE {table_name} MATCH ?{doc_where_suffix}
                         ORDER BY rank LIMIT ?
                     """
-                    params: list[Any] = [fts_expr, *doc_params, pool]
                     try:
-                        for rank_idx, row in enumerate(conn.execute(sql, params).fetchall(), start=1):
+                        for rank_idx, row in enumerate(conn.execute(sql, [fts_expr, *doc_params, pool]).fetchall(), start=1):
                             key = (row["doc_id"], int(row["page_num"]))
                             entry = scores.setdefault(
                                 key,
@@ -1077,12 +1952,10 @@ class HarnessDB:
                                     "score": 0.0,
                                 },
                             )
-                            weight = 1.0 if table_name == "pages_fts" else 0.7
-                            entry["score"] += weight / (60 + rank_idx)
+                            entry["score"] += (1.0 if table_name == "pages_fts" else 0.7) / (60 + rank_idx)
                     except sqlite3.OperationalError:
                         pass
 
-                # Also search child chunks FTS5
                 try:
                     sql_cf = f"""
                         SELECT cf.doc_id, cf.page_num, d.filename, d.topic,
@@ -1111,52 +1984,25 @@ class HarnessDB:
                 except sqlite3.OperationalError:
                     pass
 
-            # Vector search on child chunks first (if populated), plus pages fallback/merge
+            # Vector KNN search on chunks via sqlite-vec MATCH index (fast O(log N))
             chunk_vec_hits: list[tuple[str, int, str, str, str, str, str, float]] = []
             has_chunks = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
-            if has_chunks:
-                if self.vec_enabled:
-                    sql_cv = f"""
-                        SELECT c.doc_id, c.page_num, d.filename, d.topic,
-                               substr(c.text, 1, 260) AS snippet, c.header, c.parent_text,
-                               vec_distance_cosine(vc.embedding, ?) AS dist
-                        FROM vec_chunks vc
-                        JOIN chunks c ON c.id = vc.chunk_id
-                        JOIN documents d ON d.doc_id = c.doc_id
-                        WHERE 1=1{doc_where_suffix}
-                        ORDER BY dist ASC LIMIT ?
-                    """
-                    try:
-                        for row in conn.execute(sql_cv, [q_blob, *doc_params, pool]).fetchall():
-                            chunk_vec_hits.append(
-                                (
-                                    row["doc_id"],
-                                    int(row["page_num"]),
-                                    row["filename"],
-                                    row["topic"],
-                                    row["snippet"],
-                                    row["header"],
-                                    row["parent_text"],
-                                    float(row["dist"]),
-                                )
-                            )
-                    except sqlite3.OperationalError:
-                        chunk_vec_hits = []
-                if not chunk_vec_hits:
-                    sql_cnp = f"""
-                        SELECT c.doc_id, c.page_num, d.filename, d.topic,
-                               substr(c.text, 1, 260) AS snippet, c.header, c.parent_text, c.embedding_blob
-                        FROM chunks c
-                        JOIN documents d ON d.doc_id = c.doc_id
-                        WHERE c.embedding_blob IS NOT NULL{doc_where_suffix}
-                    """
-                    q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9)
-                    temp_c: list[tuple[str, int, str, str, str, str, str, float]] = []
-                    for row in conn.execute(sql_cnp, doc_params).fetchall():
-                        vec = deserialize_f32(row["embedding_blob"])
-                        v_norm = vec / (np.linalg.norm(vec) + 1e-9)
-                        dist = float(1.0 - np.dot(q_norm, v_norm))
-                        temp_c.append(
+            if has_chunks and self.vec_enabled:
+                knn_k = min(600, pool * (6 if doc_filters else 2))
+                sql_knn_c = f"""
+                    SELECT c.doc_id, c.page_num, d.filename, d.topic,
+                           substr(c.text, 1, 260) AS snippet, c.header, c.parent_text, k_hits.distance AS dist
+                    FROM (
+                        SELECT chunk_id, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ?
+                    ) k_hits
+                    JOIN chunks c ON c.id = k_hits.chunk_id
+                    JOIN documents d ON d.doc_id = c.doc_id
+                    WHERE 1=1{doc_where_suffix}
+                    ORDER BY k_hits.distance ASC LIMIT ?
+                """
+                try:
+                    for row in conn.execute(sql_knn_c, [q_blob, knn_k, *doc_params, pool]).fetchall():
+                        chunk_vec_hits.append(
                             (
                                 row["doc_id"],
                                 int(row["page_num"]),
@@ -1165,11 +2011,39 @@ class HarnessDB:
                                 row["snippet"],
                                 row["header"],
                                 row["parent_text"],
-                                dist,
+                                float(row["dist"]),
                             )
                         )
-                    temp_c.sort(key=lambda x: x[7])
-                    chunk_vec_hits = temp_c[:pool]
+                except sqlite3.OperationalError:
+                    chunk_vec_hits = []
+
+            if has_chunks and not chunk_vec_hits:
+                sql_cnp = f"""
+                    SELECT c.doc_id, c.page_num, d.filename, d.topic,
+                           substr(c.text, 1, 260) AS snippet, c.header, c.parent_text, c.embedding_blob
+                    FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
+                    WHERE c.embedding_blob IS NOT NULL{doc_where_suffix}
+                """
+                q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9)
+                temp_c: list[tuple[str, int, str, str, str, str, str, float]] = []
+                for row in conn.execute(sql_cnp, doc_params).fetchall():
+                    vec = deserialize_f32(row["embedding_blob"])
+                    v_norm = vec / (np.linalg.norm(vec) + 1e-9)
+                    dist = float(1.0 - np.dot(q_norm, v_norm))
+                    temp_c.append(
+                        (
+                            row["doc_id"],
+                            int(row["page_num"]),
+                            row["filename"],
+                            row["topic"],
+                            row["snippet"],
+                            row["header"],
+                            row["parent_text"],
+                            dist,
+                        )
+                    )
+                temp_c.sort(key=lambda x: x[7])
+                chunk_vec_hits = temp_c[:pool]
 
             for rank_idx, (doc_id, page_num, filename, dtopic, snippet, header, parent_text, _dist) in enumerate(chunk_vec_hits, start=1):
                 key = (doc_id, page_num)
@@ -1192,32 +2066,37 @@ class HarnessDB:
 
             vec_hits: list[tuple[str, int, str, str, str, float]] = []
             if self.vec_enabled:
-                sql_vec = f"""
-                    SELECT p.doc_id, p.page_num, d.filename, d.topic, substr(p.text, 1, 260) AS snippet,
-                           vec_distance_cosine(v.embedding, ?) AS dist
-                    FROM vec_pages v
-                    JOIN pages p ON p.id = v.page_id
+                knn_k = min(600, pool * (6 if doc_filters else 2))
+                sql_knn_p = f"""
+                    SELECT p.doc_id, p.page_num, d.filename, d.topic,
+                           substr(p.text, 1, 260) AS snippet, k_hits.distance AS dist
+                    FROM (
+                        SELECT page_id, distance FROM vec_pages WHERE embedding MATCH ? AND k = ?
+                    ) k_hits
+                    JOIN pages p ON p.id = k_hits.page_id
                     JOIN documents d ON d.doc_id = p.doc_id
                     WHERE 1=1{doc_where_suffix}
-                    ORDER BY dist ASC LIMIT ?
+                    ORDER BY k_hits.distance ASC LIMIT ?
                 """
-                vparams: list[Any] = [q_blob, *doc_params, pool]
-                for row in conn.execute(sql_vec, vparams).fetchall():
-                    vec_hits.append(
-                        (
-                            row["doc_id"],
-                            int(row["page_num"]),
-                            row["filename"],
-                            row["topic"],
-                            row["snippet"],
-                            float(row["dist"]),
+                try:
+                    for row in conn.execute(sql_knn_p, [q_blob, knn_k, *doc_params, pool]).fetchall():
+                        vec_hits.append(
+                            (
+                                row["doc_id"],
+                                int(row["page_num"]),
+                                row["filename"],
+                                row["topic"],
+                                row["snippet"],
+                                float(row["dist"]),
+                            )
                         )
-                    )
-            else:
+                except sqlite3.OperationalError:
+                    vec_hits = []
+
+            if not vec_hits:
                 sql_np = f"""
                     SELECT p.doc_id, p.page_num, d.filename, d.topic, substr(p.text, 1, 260) AS snippet, p.embedding_blob
-                    FROM pages p
-                    JOIN documents d ON d.doc_id = p.doc_id
+                    FROM pages p JOIN documents d ON d.doc_id = p.doc_id
                     WHERE p.embedding_blob IS NOT NULL{doc_where_suffix}
                 """
                 q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9)
@@ -1247,35 +2126,47 @@ class HarnessDB:
 
             cand_limit = pool if reranker is not None else limit
             ranked = sorted(scores.values(), key=lambda x: x["score"], reverse=True)[:cand_limit]
-            for item in ranked:
-                doc_meta = conn.execute(
-                    """
-                    SELECT summary, quality_tier, quality_warning, is_active, superseded_by, privacy_level,
-                           doc_date, doc_type, sender, recipient, subject
-                    FROM documents WHERE doc_id = ?
-                    """,
-                    (item["doc_id"],),
-                ).fetchone()
-                if doc_meta:
-                    item["quality_tier"] = doc_meta["quality_tier"]
-                    item["quality_warning"] = doc_meta["quality_warning"]
-                    item["doc_summary"] = doc_meta["summary"]
-                    item["is_active"] = bool(doc_meta["is_active"])
-                    item["superseded_by"] = doc_meta["superseded_by"]
-                    item["privacy_level"] = doc_meta["privacy_level"]
-                    item["doc_date"] = doc_meta["doc_date"] or ""
-                    item["doc_type"] = doc_meta["doc_type"] or "document"
-                    item["sender"] = doc_meta["sender"] or ""
-                    item["recipient"] = doc_meta["recipient"] or ""
-                    item["subject"] = doc_meta["subject"] or ""
-                if "parent_text" not in item or not item["parent_text"]:
-                    p_row = conn.execute(
-                        "SELECT text FROM pages WHERE doc_id = ? AND page_num = ?",
-                        (item["doc_id"], item["page_num"]),
-                    ).fetchone()
-                    item["parent_text"] = (p_row["text"][:4000] if p_row else item["snippet"])
-                if "header" not in item or not item["header"]:
-                    item["header"] = f"[Файл: {item['filename']} | Тип: {item.get('doc_type', 'document')} | Тема: {item['topic']} | Дата: {item.get('doc_date', '')}]"
+            if ranked:
+                r_ids = list({item["doc_id"] for item in ranked})
+                ph = ",".join("?" for _ in r_ids)
+                meta_map = {
+                    r["doc_id"]: r
+                    for r in conn.execute(
+                        f"""
+                        SELECT doc_id, summary, quality_tier, quality_warning, is_active, superseded_by,
+                               doc_date, doc_type, sender, recipient, subject, analysis_status
+                        FROM documents WHERE doc_id IN ({ph})
+                        """,
+                        r_ids,
+                    ).fetchall()
+                }
+                need_parent = [(item["doc_id"], item["page_num"]) for item in ranked if not item.get("parent_text")]
+                page_txt_map: dict[tuple[str, int], str] = {}
+                if need_parent:
+                    for did, pnum in need_parent:
+                        prow = conn.execute("SELECT text FROM pages WHERE doc_id = ? AND page_num = ?", (did, pnum)).fetchone()
+                        if prow:
+                            page_txt_map[(did, pnum)] = prow["text"][:4000]
+
+                for item in ranked:
+                    doc_meta = meta_map.get(item["doc_id"])
+                    if doc_meta:
+                        item["quality_tier"] = doc_meta["quality_tier"]
+                        item["quality_warning"] = doc_meta["quality_warning"]
+                        item["doc_summary"] = doc_meta["summary"]
+                        item["is_active"] = bool(doc_meta["is_active"])
+                        item["superseded_by"] = doc_meta["superseded_by"]
+                        item["analysis_status"] = doc_meta["analysis_status"] or "raw"
+                        item["privacy_level"] = "standard"
+                        item["doc_date"] = doc_meta["doc_date"] or ""
+                        item["doc_type"] = doc_meta["doc_type"] or "document"
+                        item["sender"] = doc_meta["sender"] or ""
+                        item["recipient"] = doc_meta["recipient"] or ""
+                        item["subject"] = doc_meta["subject"] or ""
+                    if not item.get("parent_text"):
+                        item["parent_text"] = page_txt_map.get((item["doc_id"], item["page_num"]), item["snippet"])
+                    if not item.get("header"):
+                        item["header"] = f"[Файл: {item['filename']} | Тема: {item['topic']} | Дата: {item.get('doc_date', '')}]"
 
             if reranker is not None and ranked:
                 ranked, _ = reranker.rerank(query, ranked, top_k=limit)
@@ -1283,19 +2174,79 @@ class HarnessDB:
                 ranked = ranked[:limit]
             return ranked
 
+    # ------------------------------------------------------------------
+    # Document listings, passport, analysis updates & recheck
+    # ------------------------------------------------------------------
+
     def list_topics(self, allow_local_only: bool = True) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
-            where = "" if allow_local_only else "WHERE privacy_level != 'local_only'"
             rows = conn.execute(
-                f"""
+                """
                 SELECT topic, COUNT(*) AS doc_count, COALESCE(SUM(page_count), 0) AS total_pages
                 FROM documents
-                {where}
                 GROUP BY topic
                 ORDER BY doc_count DESC, topic ASC
                 """
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def _build_docs_where(
+        self,
+        *,
+        topic: str | None = None,
+        include_subfolders: bool = True,
+        analysis_status: str | None = None,
+        needs_review_only: bool = False,
+        query: str | None = None,
+        cursor: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = ["1=1"]
+        params: list[Any] = []
+        if topic:
+            norm_t, _, _ = normalize_folder_path(topic)
+            if include_subfolders:
+                clauses.append("(topic = ? OR topic LIKE ?)")
+                params.extend([norm_t, f"{norm_t}/%"])
+            else:
+                clauses.append("topic = ?")
+                params.append(norm_t)
+        if analysis_status in {"raw", "verified_agent", "needs_recheck"}:
+            clauses.append("analysis_status = ?")
+            params.append(analysis_status)
+        if needs_review_only:
+            clauses.append(
+                "(analysis_status IN ('raw', 'needs_recheck') OR quality_tier IN ('raw:no_llm', 'draft:local_llm') OR status = 'truncated' OR recheck_requested = 1)"
+            )
+        if query and query.strip():
+            qpat = f"%{query.strip().lower()}%"
+            clauses.append("(lower(filename) LIKE ? OR lower(original_filename) LIKE ? OR lower(summary) LIKE ? OR lower(topic) LIKE ?)")
+            params.extend([qpat, qpat, qpat, qpat])
+        if cursor and "|" in cursor:
+            c_upd, c_id = cursor.split("|", 1)
+            clauses.append("(updated_at < ? OR (updated_at = ? AND doc_id < ?))")
+            params.extend([c_upd, c_upd, c_id])
+        return " AND ".join(clauses), params
+
+    def count_documents(
+        self,
+        *,
+        topic: str | None = None,
+        include_subfolders: bool = True,
+        analysis_status: str | None = None,
+        needs_review_only: bool = False,
+        query: str | None = None,
+    ) -> int:
+        where_sql, params = self._build_docs_where(
+            topic=topic,
+            include_subfolders=include_subfolders,
+            analysis_status=analysis_status,
+            needs_review_only=needs_review_only,
+            query=query,
+        )
+        with self._connect() as conn:
+            row = conn.execute(f"SELECT COUNT(*) AS c FROM documents WHERE {where_sql}", params).fetchone()
+            return int(row["c"]) if row else 0
 
     def list_documents(
         self,
@@ -1303,71 +2254,127 @@ class HarnessDB:
         limit: int = 100,
         allow_local_only: bool = True,
         privacy_level: str | None = None,
+        include_subfolders: bool = True,
+        analysis_status: str | None = None,
+        needs_review_only: bool = False,
+        query: str | None = None,
+        offset: int = 0,
+        cursor: str | None = None,
     ) -> list[dict[str, Any]]:
+        _ = (allow_local_only, privacy_level)
+        where_sql, params = self._build_docs_where(
+            topic=topic,
+            include_subfolders=include_subfolders,
+            analysis_status=analysis_status,
+            needs_review_only=needs_review_only,
+            query=query,
+            cursor=cursor,
+        )
+        sql = f"""
+            SELECT doc_id, filename, original_filename, original_path, doc_date, doc_date_source,
+                   doc_type, sender, recipient, subject,
+                   topic, summary, page_count, quality_tier, quality_warning,
+                   llm_profile, status, parent_doc_id, superseded_by, is_active,
+                   'standard' AS privacy_level,
+                   analysis_status, analysis_updated_at, locked_fields_json,
+                   recheck_requested, recheck_reason,
+                   archive_path, created_at, updated_at,
+                   (SELECT COUNT(*) FROM pages p WHERE p.doc_id = documents.doc_id AND p.needs_vlm_ocr = 1) AS needs_vlm_pages_count
+            FROM documents
+            WHERE {where_sql}
+            ORDER BY updated_at DESC, doc_id DESC
+            LIMIT ? OFFSET ?
+        """
+        params.extend([max(1, int(limit)), max(0, int(offset))])
         with self._connect() as conn:
-            sql = """
-                SELECT doc_id, filename, original_filename, original_path, doc_date,
-                       doc_type, sender, recipient, subject,
-                       topic, summary, page_count, quality_tier, quality_warning,
-                       llm_profile, status, parent_doc_id, superseded_by, is_active, privacy_level,
-                       archive_path, created_at, updated_at,
-                       (SELECT COUNT(*) FROM pages p WHERE p.doc_id = documents.doc_id AND p.needs_vlm_ocr = 1) AS needs_vlm_pages_count
-                FROM documents
-                WHERE 1=1
-            """
-            params: list[Any] = []
-            if topic:
-                sql += " AND topic = ?"
-                params.append(topic)
-            if not allow_local_only:
-                sql += " AND privacy_level != 'local_only'"
-            elif privacy_level in {"standard", "local_only"}:
-                sql += " AND privacy_level = ?"
-                params.append(privacy_level)
-            sql += " ORDER BY updated_at DESC LIMIT ?"
-            params.append(limit)
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            for r in rows:
+                try:
+                    r["locked_fields"] = json.loads(r.pop("locked_fields_json", "[]") or "[]")
+                except Exception:
+                    r["locked_fields"] = []
+                r["recheck_requested"] = bool(r.get("recheck_requested"))
+            return rows
 
-    def list_needs_review(self, limit: int = 50, allow_local_only: bool = True) -> list[dict[str, Any]]:
-        """List documents tagged raw:no_llm, draft:local_llm, or truncated."""
+    def list_needs_review(
+        self,
+        limit: int = 50,
+        allow_local_only: bool = True,
+        *,
+        topic: str | None = None,
+        include_subfolders: bool = True,
+        include_recheck: bool = True,
+        cursor: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _ = allow_local_only
+        clauses = ["(analysis_status = 'raw' OR quality_tier IN ('raw:no_llm', 'draft:local_llm') OR status = 'truncated'"]
+        if include_recheck:
+            clauses[0] += " OR analysis_status = 'needs_recheck' OR recheck_requested = 1)"
+        else:
+            clauses[0] += ")"
+        params: list[Any] = []
+        if topic:
+            norm_t, _, _ = normalize_folder_path(topic)
+            if include_subfolders:
+                clauses.append("(topic = ? OR topic LIKE ?)")
+                params.extend([norm_t, f"{norm_t}/%"])
+            else:
+                clauses.append("topic = ?")
+                params.append(norm_t)
+        if cursor and "|" in cursor:
+            c_upd, c_id = cursor.split("|", 1)
+            clauses.append("(updated_at < ? OR (updated_at = ? AND doc_id < ?))")
+            params.extend([c_upd, c_upd, c_id])
+        where_sql = " AND ".join(clauses)
         with self._connect() as conn:
-            privacy_clause = "" if allow_local_only else " AND privacy_level != 'local_only'"
             rows = conn.execute(
                 f"""
                 SELECT doc_id, filename, original_filename, doc_date, topic, summary, page_count, status,
-                       quality_tier, quality_warning, is_active, updated_at
+                       quality_tier, quality_warning, analysis_status, recheck_requested, recheck_reason,
+                       is_active, updated_at
                 FROM documents
-                WHERE (quality_tier IN ('raw:no_llm', 'draft:local_llm') OR status = 'truncated'){privacy_clause}
-                ORDER BY updated_at DESC
+                WHERE {where_sql}
+                ORDER BY recheck_requested DESC, updated_at DESC, doc_id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                [*params, max(1, int(limit))],
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["recheck_requested"] = bool(d.get("recheck_requested"))
+                out.append(d)
+            return out
 
-    def get_document_passport(self, doc_id: str, allow_local_only: bool = True) -> dict[str, Any] | None:
+    def get_document_passport(
+        self,
+        doc_id: str,
+        allow_local_only: bool = True,
+        *,
+        include_proposed: bool = False,
+    ) -> dict[str, Any] | None:
+        _ = allow_local_only
         with self._connect() as conn:
             doc = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
             if not doc:
                 return None
-            if not allow_local_only and doc["privacy_level"] == "local_only":
-                return {
-                    "doc_id": doc_id,
-                    "blocked": True,
-                    "privacy_level": "local_only",
-                    "error": "Доступ заблокирован политикой приватности: документ помечен как local_only.",
-                }
             result = dict(doc)
+            result["privacy_level"] = "standard"
+            result.pop("centroid_blob", None)
             result["outline"] = json.loads(result.pop("outline_json", "[]") or "[]")
+            try:
+                result["locked_fields"] = json.loads(result.pop("locked_fields_json", "[]") or "[]")
+            except Exception:
+                result["locked_fields"] = []
+            result["recheck_requested"] = bool(result.get("recheck_requested"))
+            result["analysis_status"] = result.get("analysis_status") or "raw"
+
             ents = conn.execute(
-                """
-                SELECT entity_type, value, normalized_value, page_num
-                FROM entities WHERE doc_id = ?
-                ORDER BY entity_type, page_num
-                """,
+                "SELECT entity_type, value, normalized_value, page_num FROM entities WHERE doc_id = ? ORDER BY entity_type, page_num",
                 (doc_id,),
             ).fetchall()
             result["entities"] = [dict(e) for e in ents]
+
             tags = conn.execute(
                 """
                 SELECT t.id, t.page_num, t.table_idx, t.row_idx, t.tag_type, COALESCE(td.label, t.tag_type) AS label,
@@ -1384,35 +2391,38 @@ class HarnessDB:
                 1 for t in result["tags"] if t["status"] in {"auto", "proposed", "needs_review"}
             )
             tbl_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM tables_data WHERE doc_id = ?", (doc_id,)).fetchone()
-            result["table_count"] = tbl_cnt["cnt"] if tbl_cnt else 0
+            result["table_count"] = int(tbl_cnt["cnt"]) if tbl_cnt else 0
             vlm_cnt = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM pages WHERE doc_id = ? AND needs_vlm_ocr = 1", (doc_id,)
             ).fetchone()
-            result["needs_vlm_pages_count"] = vlm_cnt["cnt"] if vlm_cnt else 0
-            privacy_rel = "" if allow_local_only else " AND d.privacy_level != 'local_only'"
+            result["needs_vlm_pages_count"] = int(vlm_cnt["cnt"]) if vlm_cnt else 0
+
+            rel_status_sql = "AND COALESCE(r.status, 'auto') != 'rejected'" if include_proposed else "AND COALESCE(r.status, 'auto') IN ('verified', 'auto')"
             rels = conn.execute(
                 f"""
-                SELECT r.target_doc_id, d.filename AS target_filename, d.topic AS target_topic,
-                       r.relation_type, r.shared_value
+                SELECT r.id AS relation_id, r.target_doc_id, d.filename AS target_filename, d.topic AS target_topic,
+                       r.relation_type, r.shared_value, r.confidence,
+                       COALESCE(r.status, 'auto') AS status, COALESCE(r.source, 'system') AS source,
+                       COALESCE(r.verified_by, '') AS verified_by, COALESCE(r.evidence_note, '') AS evidence_note
                 FROM relations r
                 JOIN documents d ON d.doc_id = r.target_doc_id
-                WHERE r.source_doc_id = ?{privacy_rel}
+                WHERE r.source_doc_id = ? {rel_status_sql}
+                ORDER BY COALESCE(r.status, 'auto') = 'verified' DESC, r.relation_type, d.filename
                 """,
                 (doc_id,),
             ).fetchall()
             result["related_documents"] = [dict(r) for r in rels]
 
+            prop_cnt_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM relations WHERE source_doc_id = ? AND status = 'proposed'",
+                (doc_id,),
+            ).fetchone()
+            result["proposed_relations_count"] = int(prop_cnt_row["c"]) if prop_cnt_row else 0
+
             chunk_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM chunks WHERE doc_id = ?", (doc_id,)).fetchone()
             chunks_count = int(chunk_cnt["cnt"]) if chunk_cnt else 0
-            todo_priv = "" if allow_local_only else " AND COALESCE(privacy_level, 'standard') != 'local_only'"
-            todos_rows = conn.execute(
-                f"SELECT * FROM todo_items WHERE doc_id = ?{todo_priv} ORDER BY done ASC, updated_at DESC",
-                (doc_id,),
-            ).fetchall()
-            nb_rows = conn.execute(
-                f"SELECT * FROM notebooks WHERE doc_id = ?{todo_priv} ORDER BY pinned DESC, updated_at DESC",
-                (doc_id,),
-            ).fetchall()
+            todos_rows = conn.execute("SELECT * FROM todo_items WHERE doc_id = ? ORDER BY done ASC, updated_at DESC", (doc_id,)).fetchall()
+            nb_rows = conn.execute("SELECT * FROM notebooks WHERE doc_id = ? ORDER BY pinned DESC, updated_at DESC", (doc_id,)).fetchall()
             result["todos"] = [dict(t) for t in todos_rows]
             result["notebooks"] = [dict(n) for n in nb_rows]
             result["analysis_stages"] = {
@@ -1423,7 +2433,7 @@ class HarnessDB:
                 "tags_extracted": len(result["tags"]),
                 "tags_verified": sum(1 for t in result["tags"] if t.get("status") == "verified"),
                 "relations_linked": len(result["related_documents"]),
-                "agent_reviewed": str(result.get("quality_tier") or "").startswith("high:"),
+                "agent_reviewed": result["analysis_status"] == "verified_agent",
             }
             return result
 
@@ -1434,9 +2444,8 @@ class HarnessDB:
         end_page: int = 10,
         allow_local_only: bool = True,
     ) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return [{"error": "Доступ заблокирован политикой приватности (local_only)."}]
             rows = conn.execute(
                 """
                 SELECT page_num, text, blocks_json, needs_vlm_ocr, screenshot_path
@@ -1446,47 +2455,49 @@ class HarnessDB:
                 """,
                 (doc_id, start_page, end_page),
             ).fetchall()
-            out = []
-            for r in rows:
-                out.append(
-                    {
-                        "page_num": r["page_num"],
-                        "text": r["text"],
-                        "blocks": json.loads(r["blocks_json"] or "[]"),
-                        "needs_vlm_ocr": bool(r["needs_vlm_ocr"]),
-                        "screenshot_path": r["screenshot_path"],
-                    }
-                )
-            return out
+            return [
+                {
+                    "page_num": r["page_num"],
+                    "text": r["text"],
+                    "blocks": json.loads(r["blocks_json"] or "[]"),
+                    "needs_vlm_ocr": bool(r["needs_vlm_ocr"]),
+                    "screenshot_path": r["screenshot_path"],
+                }
+                for r in rows
+            ]
 
     def get_tables(self, doc_id: str, allow_local_only: bool = True) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return [{"error": "Доступ заблокирован политикой приватности (local_only)."}]
             rows = conn.execute(
                 """
                 SELECT id, page_num, table_idx, markdown, csv_text, row_count, col_count
-                FROM tables_data
-                WHERE doc_id = ?
-                ORDER BY page_num ASC, table_idx ASC
+                FROM tables_data WHERE doc_id = ? ORDER BY page_num ASC, table_idx ASC
                 """,
                 (doc_id,),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_related_documents(self, doc_id: str, allow_local_only: bool = True) -> list[dict[str, Any]]:
+    def get_related_documents(
+        self,
+        doc_id: str,
+        allow_local_only: bool = True,
+        *,
+        include_proposed: bool = False,
+    ) -> list[dict[str, Any]]:
+        _ = allow_local_only
+        status_sql = "COALESCE(r.status, 'auto') != 'rejected'" if include_proposed else "COALESCE(r.status, 'auto') IN ('verified', 'auto')"
         with self._connect() as conn:
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return []
-            privacy_clause = "" if allow_local_only else " AND d.privacy_level != 'local_only'"
             rows = conn.execute(
                 f"""
-                SELECT r.target_doc_id AS doc_id, d.filename, d.topic, d.summary,
-                       d.is_active, d.superseded_by, r.relation_type, r.shared_value, r.confidence
+                SELECT r.id AS relation_id, r.target_doc_id AS doc_id, d.filename, d.topic, d.summary,
+                       d.is_active, d.superseded_by, r.relation_type, r.shared_value, r.confidence,
+                       COALESCE(r.status, 'auto') AS status, COALESCE(r.source, 'system') AS source,
+                       COALESCE(r.verified_by, '') AS verified_by, COALESCE(r.evidence_note, '') AS evidence_note
                 FROM relations r
                 JOIN documents d ON d.doc_id = r.target_doc_id
-                WHERE r.source_doc_id = ?{privacy_clause}
-                ORDER BY r.relation_type, d.filename
+                WHERE r.source_doc_id = ? AND {status_sql}
+                ORDER BY COALESCE(r.status, 'auto') = 'verified' DESC, r.relation_type, d.filename
                 """,
                 (doc_id,),
             ).fetchall()
@@ -1505,25 +2516,79 @@ class HarnessDB:
         new_archive_path: str | None = None,
         new_filename: str | None = None,
         doc_date: str | None = None,
+        force_overwrite_locked: bool = False,
+        locked_fields: list[str] | None = None,
+        analysis_status: str | None = None,
     ) -> bool:
         now = _utc_now()
         with self._connect() as conn:
             doc = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
             if not doc:
                 return False
-            final_topic = topic if topic is not None else doc["topic"]
-            final_summary = summary if summary is not None else doc["summary"]
-            final_outline = json.dumps(outline, ensure_ascii=False) if outline is not None else doc["outline_json"]
-            final_archive = new_archive_path if new_archive_path is not None else doc["archive_path"]
-            final_filename = new_filename if new_filename is not None else doc["filename"]
-            final_doc_date = doc_date if doc_date is not None else (doc["doc_date"] if "doc_date" in doc.keys() else "")
+
+            try:
+                cur_locked = list(json.loads(doc["locked_fields_json"] or "[]") or [])
+            except Exception:
+                cur_locked = []
+            locked_set = set(cur_locked)
+            is_agent = actor not in {"web_ui_user", "user", "system", "maintenance"}
+
+            def _apply(field_name: str, new_val: Any, old_val: Any) -> Any:
+                if new_val is None:
+                    return old_val
+                if is_agent and not force_overwrite_locked and field_name in locked_set:
+                    return old_val
+                return new_val
+
+            cand_topic = _apply("topic", topic, doc["topic"])
+            final_topic, _, _ = normalize_folder_path(cand_topic or doc["topic"] or "Без_темы")
+            self._ensure_folder_in_conn(conn, final_topic, created_by=actor, now=now)
+
+            final_summary = _apply("summary", summary, doc["summary"])
+            final_outline = (
+                json.dumps(outline, ensure_ascii=False)
+                if (outline is not None and not (is_agent and not force_overwrite_locked and "outline" in locked_set))
+                else doc["outline_json"]
+            )
+            final_archive = _portable_rel_str(new_archive_path) if new_archive_path is not None else doc["archive_path"]
+            final_filename = _nfc(_apply("filename", new_filename, doc["filename"]))
+            final_doc_date = _apply("doc_date", doc_date, doc["doc_date"] if "doc_date" in doc.keys() else "")
+            final_date_src = "manual" if (doc_date is not None and not is_agent) else (doc["doc_date_source"] or "extracted")
+
+            if locked_fields is not None:
+                locked_set.update(str(f) for f in locked_fields if f)
+
+            cur_a_status = str(doc["analysis_status"] or "raw")
+            cur_qt = str(doc["quality_tier"] or "raw:no_llm")
+            if analysis_status in {"raw", "verified_agent", "needs_recheck"}:
+                final_a_status = analysis_status
+                final_qt = quality_tier
+                final_recheck = 1 if analysis_status == "needs_recheck" else 0
+                final_recheck_reason = doc["recheck_reason"] if analysis_status == "needs_recheck" else ""
+                final_a_at = now if analysis_status == "verified_agent" else (doc["analysis_updated_at"] or "")
+            elif is_agent:
+                final_a_status = "verified_agent" if str(quality_tier).startswith("high:") else cur_a_status
+                final_qt = quality_tier
+                final_recheck = 0
+                final_recheck_reason = ""
+                final_a_at = now
+            else:
+                # UI manual edits keep agent review state intact instead of faking high:user
+                final_a_status = cur_a_status
+                final_qt = cur_qt
+                final_recheck = int(doc["recheck_requested"] or 0)
+                final_recheck_reason = doc["recheck_reason"] or ""
+                final_a_at = doc["analysis_updated_at"] or ""
 
             conn.execute(
                 """
                 UPDATE documents
                 SET topic = ?, summary = ?, outline_json = ?, archive_path = ?,
-                    filename = ?, doc_date = ?,
-                    quality_tier = ?, quality_warning = ?, updated_at = ?
+                    filename = ?, doc_date = ?, doc_date_source = ?,
+                    quality_tier = ?, quality_warning = ?,
+                    analysis_status = ?, analysis_updated_at = ?,
+                    locked_fields_json = ?, recheck_requested = ?, recheck_reason = ?,
+                    updated_at = ?
                 WHERE doc_id = ?
                 """,
                 (
@@ -1533,8 +2598,14 @@ class HarnessDB:
                     final_archive,
                     final_filename,
                     final_doc_date,
-                    quality_tier,
+                    final_date_src,
+                    final_qt,
                     quality_warning,
+                    final_a_status,
+                    final_a_at,
+                    json.dumps(sorted(locked_set), ensure_ascii=False),
+                    final_recheck,
+                    final_recheck_reason,
                     now,
                     doc_id,
                 ),
@@ -1547,29 +2618,94 @@ class HarnessDB:
             event_type="analysis_updated",
             doc_id=doc_id,
             actor=actor,
-            details={"topic": final_topic, "quality_tier": quality_tier},
+            details={"topic": final_topic, "quality_tier": final_qt, "analysis_status": final_a_status},
         )
         return True
 
+    def request_recheck(
+        self,
+        doc_id: str | None = None,
+        *,
+        topic: str | None = None,
+        include_subfolders: bool = True,
+        all_docs: bool = False,
+        reason: str = "",
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        clean_reason = (reason or "Запрошена перепроверка").strip()
+        with self._connect() as conn:
+            if doc_id:
+                cur = conn.execute(
+                    """
+                    UPDATE documents
+                    SET analysis_status = 'needs_recheck', recheck_requested = 1, recheck_reason = ?, updated_at = ?
+                    WHERE doc_id = ?
+                    """,
+                    (clean_reason, now, doc_id),
+                )
+            elif topic:
+                norm_t, _, _ = normalize_folder_path(topic)
+                if include_subfolders:
+                    cur = conn.execute(
+                        """
+                        UPDATE documents
+                        SET analysis_status = 'needs_recheck', recheck_requested = 1, recheck_reason = ?, updated_at = ?
+                        WHERE topic = ? OR topic LIKE ?
+                        """,
+                        (clean_reason, now, norm_t, f"{norm_t}/%"),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE documents
+                        SET analysis_status = 'needs_recheck', recheck_requested = 1, recheck_reason = ?, updated_at = ?
+                        WHERE topic = ?
+                        """,
+                        (clean_reason, now, norm_t),
+                    )
+            elif all_docs:
+                cur = conn.execute(
+                    """
+                    UPDATE documents
+                    SET analysis_status = 'needs_recheck', recheck_requested = 1, recheck_reason = ?, updated_at = ?
+                    """,
+                    (clean_reason, now),
+                )
+            else:
+                return {"ok": False, "error": "Укажите doc_id, topic или all_docs=True"}
+            count = int(cur.rowcount or 0)
+            conn.commit()
+        self.log_history(
+            event_type="recheck_requested",
+            doc_id=doc_id or "",
+            actor=actor,
+            details={"topic": topic or "", "all_docs": all_docs, "flagged": count, "reason": clean_reason},
+        )
+        return {"ok": True, "flagged_count": count, "reason": clean_reason}
+
     def mark_superseded(self, old_doc_id: str, new_doc_id: str, actor: str = "external_agent") -> bool:
-        """Mark an older document version as superseded by a newer document."""
         now = _utc_now()
         with self._connect() as conn:
-            old_row = conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (old_doc_id,)).fetchone()
-            new_row = conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (new_doc_id,)).fetchone()
-            if not old_row or not new_row:
+            if not conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (old_doc_id,)).fetchone():
+                return False
+            if not conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (new_doc_id,)).fetchone():
                 return False
             conn.execute(
                 "UPDATE documents SET superseded_by = ?, is_active = 0, updated_at = ? WHERE doc_id = ?",
                 (new_doc_id, now, old_doc_id),
             )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO relations
-                (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                VALUES (?, ?, 'supersedes', ?, 1.0, ?)
-                """,
-                (new_doc_id, old_doc_id, old_doc_id[:12], now),
+            self._insert_relation_conn(
+                conn,
+                source_doc_id=new_doc_id,
+                target_doc_id=old_doc_id,
+                relation_type="supersedes",
+                shared_value=old_doc_id[:12],
+                confidence=1.0,
+                status="verified" if actor in {"external_agent", "user", "web_ui_user"} else "auto",
+                source=actor,
+                verified_by=actor,
+                now=now,
             )
             conn.commit()
         self.log_history(
@@ -1580,55 +2716,42 @@ class HarnessDB:
         )
         return True
 
-    def set_privacy_level(self, doc_id: str, privacy_level: str, actor: str = "user") -> bool:
-        if privacy_level not in {"standard", "local_only"}:
-            raise ValueError("privacy_level must be 'standard' or 'local_only'")
-        now = _utc_now()
-        with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE documents SET privacy_level = ?, updated_at = ? WHERE doc_id = ?",
-                (privacy_level, now, doc_id),
-            )
-            conn.commit()
-            updated = cur.rowcount > 0
-        if updated:
-            self.log_history(
-                event_type="privacy_changed",
-                doc_id=doc_id,
-                actor=actor,
-                details={"privacy_level": privacy_level},
-            )
-        return updated
-
     def list_needs_vlm_pages(self, limit: int = 50, allow_local_only: bool = True) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
-            privacy_clause = "" if allow_local_only else " AND d.privacy_level != 'local_only'"
             rows = conn.execute(
-                f"""
+                """
                 SELECT p.doc_id, d.filename, d.topic, p.page_num, p.screenshot_path, length(trim(p.text)) AS char_count
-                FROM pages p
-                JOIN documents d ON d.doc_id = p.doc_id
-                WHERE p.needs_vlm_ocr = 1{privacy_clause}
-                ORDER BY d.updated_at DESC, p.page_num ASC
-                LIMIT ?
+                FROM pages p JOIN documents d ON d.doc_id = p.doc_id
+                WHERE p.needs_vlm_ocr = 1
+                ORDER BY d.updated_at DESC, p.page_num ASC LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
 
     def get_page_screenshot(self, doc_id: str, page_num: int, allow_local_only: bool = True) -> str | None:
+        _ = allow_local_only
         with self._connect() as conn:
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return None
             row = conn.execute(
                 "SELECT screenshot_path FROM pages WHERE doc_id = ? AND page_num = ?",
                 (doc_id, page_num),
             ).fetchone()
             return str(row["screenshot_path"]) if row and row["screenshot_path"] else None
 
+    # ------------------------------------------------------------------
+    # Backups & recovery (plaintext + encrypted AES-256-GCM)
+    # ------------------------------------------------------------------
+
     def checkpoint_and_backup(self, backups_dir: Path, keep_count: int = 3, encrypt_passphrase: str = "") -> Path:
-        """Flush SQLite WAL safely (for flash drive eject) and write a rotated hot backup (encrypted if passphrase is set)."""
         backups_dir.mkdir(parents=True, exist_ok=True)
+        sess = self._session()
+        if sess is not None:
+            res = sess.seal(backups_dir=backups_dir, keep_count=keep_count, force=True)
+            b_str = str(res.get("backup_enc") or "")
+            if b_str:
+                return Path(b_str)
+
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = backups_dir / f"harness_{stamp}.db"
         suffix = 1
@@ -1636,14 +2759,16 @@ class HarnessDB:
             backup_path = backups_dir / f"harness_{stamp}_{suffix}.db"
             suffix += 1
         with self._connect() as src:
-            src.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            with sqlite3.connect(str(backup_path)) as dst:
-                src.backup(dst)
+            raw_src = getattr(src, "_conn", src)
+            raw_src.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            dst = sqlite3.connect(str(backup_path))
+            try:
+                raw_src.backup(dst)
+            finally:
+                dst.close()
         if encrypt_passphrase:
-            from .crypto_vault import encrypt_file
-
             enc_path = backup_path.with_name(backup_path.name + ".enc")
-            encrypt_file(backup_path, enc_path, encrypt_passphrase, delete_src=True)
+            encrypt_file(backup_path, enc_path, encrypt_passphrase, delete_src=True, kind="sqlite_backup")
             for old_plain in backups_dir.glob("harness_*.db"):
                 old_plain.unlink(missing_ok=True)
             backups = sorted(backups_dir.glob("harness_*.db.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1654,6 +2779,103 @@ class HarnessDB:
         for old in backups[max(1, keep_count) :]:
             old.unlink(missing_ok=True)
         return backup_path
+
+    def list_backups(self, backups_dir: Path) -> list[dict[str, Any]]:
+        if not backups_dir.is_dir():
+            return []
+        files = sorted(
+            [p for p in backups_dir.iterdir() if p.is_file() and (p.name.endswith(".db") or p.name.endswith(".db.enc"))],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        out = []
+        for f in files:
+            st = f.stat()
+            out.append(
+                {
+                    "name": f.name,
+                    "path": str(f),
+                    "size_bytes": st.st_size,
+                    "encrypted": f.name.endswith(".enc"),
+                    "modified_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+                }
+            )
+        return out
+
+    def restore_backup(
+        self,
+        backup_path: Path,
+        *,
+        cfg: HarnessConfig,
+        passphrase: str = "",
+    ) -> dict[str, Any]:
+        """Validate SQLite integrity of backup_path and atomically restore it over active DB."""
+        backups_root = cfg.backups_dir.resolve()
+        cand = Path(backup_path)
+        if not cand.is_absolute():
+            cand = backups_root / cand.name
+        cand_res = cand.resolve()
+        if not cand_res.is_relative_to(backups_root) or not cand_res.is_file():
+            return {"ok": False, "error": "Файл резервной копии не найден в data/backups/."}
+
+        if cand_res.name.endswith(".enc"):
+            key = passphrase or cfg.resolve_master_key()
+            if not key:
+                return {"ok": False, "error": "Нужен мастер-ключ для расшифровки бэкапа."}
+            try:
+                raw_bytes = decrypt_bytes(cand_res.read_bytes(), key, kind="sqlite_backup")
+            except Exception as exc:
+                return {"ok": False, "error": f"Не удалось расшифровать бэкап: {exc}"}
+        else:
+            raw_bytes = cand_res.read_bytes()
+
+        if not raw_bytes.startswith(b"SQLite format 3\x00"):
+            return {"ok": False, "error": "Файл не является корректной базой SQLite."}
+
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+            tmp_check = Path(tf.name)
+            tf.write(raw_bytes)
+        try:
+            chk_conn = sqlite3.connect(str(tmp_check))
+            try:
+                integ = str(chk_conn.execute("PRAGMA integrity_check;").fetchone()[0])
+                uv = int(chk_conn.execute("PRAGMA user_version;").fetchone()[0])
+                if integ != "ok":
+                    return {"ok": False, "error": f"PRAGMA integrity_check failed: {integ}"}
+                if uv > SCHEMA_VERSION:
+                    return {"ok": False, "error": f"Бэкап имеет схему v{uv} > v{SCHEMA_VERSION}."}
+            finally:
+                chk_conn.close()
+        finally:
+            tmp_check.unlink(missing_ok=True)
+
+        # Save emergency safety backup before overwriting live DB
+        try:
+            self.checkpoint_and_backup(cfg.backups_dir, keep_count=max(5, cfg.backup_keep_count), encrypt_passphrase=passphrase if cfg.encrypt_vault else "")
+        except Exception:
+            pass
+
+        sess = self._session()
+        if sess is not None:
+            sess.replace_from_raw_bytes(raw_bytes)
+        elif cfg.encrypt_vault:
+            key = passphrase or cfg.resolve_master_key()
+            enc_db = cfg.db_path.with_name(cfg.db_path.name + ".enc")
+            enc_db.write_bytes(encrypt_bytes(raw_bytes, key, kind="sqlite_db"))
+        else:
+            for suf in ("-wal", "-shm"):
+                Path(str(self.db_path) + suf).unlink(missing_ok=True)
+            tmp_dst = self.db_path.with_suffix(f".restore_{os.getpid()}.part")
+            tmp_dst.write_bytes(raw_bytes)
+            tmp_dst.replace(self.db_path)
+
+        # Run migrations if restoring an older v1/v2 backup
+        self._init_schema()
+        return {"ok": True, "restored_from": cand_res.name, "schema_version": self.schema_version}
+
+    # ------------------------------------------------------------------
+    # Memory & History
+    # ------------------------------------------------------------------
 
     def memory_save(
         self,
@@ -1667,23 +2889,17 @@ class HarnessDB:
         privacy_level: str = "standard",
         embedding: np.ndarray | None = None,
     ) -> int:
-        if privacy_level not in {"standard", "local_only"}:
-            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        _ = privacy_level
         now = _utc_now()
         blob = serialize_f32(embedding) if embedding is not None else None
-        final_privacy = privacy_level
         with self._connect() as conn:
-            if doc_id:
-                d_row = conn.execute("SELECT privacy_level FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-                if d_row and d_row["privacy_level"] == "local_only":
-                    final_privacy = "local_only"
             cur = conn.execute(
                 """
                 INSERT INTO memory_log
                 (topic, doc_id, fact, author_agent, quality_tier, quality_warning, privacy_level, embedding_blob, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'standard', ?, ?)
                 """,
-                (topic, doc_id, fact, author_agent, quality_tier, quality_warning, final_privacy, blob, now),
+                (topic, doc_id, fact, author_agent, quality_tier, quality_warning, blob, now),
             )
             mem_id = int(cur.lastrowid or 0)
             conn.commit()
@@ -1691,7 +2907,6 @@ class HarnessDB:
             event_type="memory_saved",
             doc_id=doc_id,
             actor=author_agent,
-            privacy_level=final_privacy,
             details={"memory_id": mem_id, "topic": topic, "quality_tier": quality_tier},
         )
         return mem_id
@@ -1706,10 +2921,11 @@ class HarnessDB:
         doc_id: str | None = None,
         privacy_level: str | None = None,
     ) -> list[dict[str, Any]]:
+        _ = (allow_local_only, privacy_level)
         with self._connect() as conn:
             sql = """
                 SELECT m.id, m.topic, m.doc_id, m.fact, m.author_agent, m.quality_tier, m.quality_warning,
-                       COALESCE(m.privacy_level, 'standard') AS privacy_level, m.embedding_blob, m.created_at,
+                       m.embedding_blob, m.created_at,
                        COALESCE(d.filename, '') AS doc_filename, COALESCE(d.topic, '') AS doc_topic
                 FROM memory_log m
                 LEFT JOIN documents d ON d.doc_id = m.doc_id
@@ -1722,20 +2938,11 @@ class HarnessDB:
             if doc_id:
                 sql += " AND m.doc_id = ?"
                 params.append(doc_id)
-            if not allow_local_only:
-                sql += " AND COALESCE(m.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
-            elif privacy_level == "local_only":
-                sql += " AND (COALESCE(m.privacy_level, 'standard') = 'local_only' OR COALESCE(d.privacy_level, 'standard') = 'local_only')"
-            elif privacy_level == "standard":
-                sql += " AND COALESCE(m.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
             sql += " ORDER BY m.id DESC LIMIT 500"
             rows = conn.execute(sql, params).fetchall()
 
         q_lower = query.strip().lower()
-        q_norm = None
-        if query_embedding is not None:
-            q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9)
-
+        q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9) if query_embedding is not None else None
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rows:
             item = {
@@ -1748,7 +2955,7 @@ class HarnessDB:
                 "author_agent": r["author_agent"],
                 "quality_tier": r["quality_tier"],
                 "quality_warning": r["quality_warning"],
-                "privacy_level": r["privacy_level"],
+                "privacy_level": "standard",
                 "created_at": r["created_at"],
             }
             score = 0.0
@@ -1756,12 +2963,10 @@ class HarnessDB:
                 score += 1.0
             if q_norm is not None and r["embedding_blob"] is not None:
                 vec = deserialize_f32(r["embedding_blob"])
-                v_norm = vec / (np.linalg.norm(vec) + 1e-9)
-                score += float(np.dot(q_norm, v_norm))
+                score += float(np.dot(q_norm, vec / (np.linalg.norm(vec) + 1e-9)))
             elif not q_lower:
                 score = 0.5
             scored.append((score, item))
-
         scored.sort(key=lambda x: x[0], reverse=True)
         return [item for _s, item in scored[:limit]]
 
@@ -1775,23 +2980,17 @@ class HarnessDB:
         embedding: np.ndarray | None = None,
         actor: str = "web_ui_user",
     ) -> dict[str, Any]:
-        if privacy_level is not None and privacy_level not in {"standard", "local_only"}:
-            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        _ = privacy_level
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM memory_log WHERE id = ?", (int(memory_id),)).fetchone()
             if not row:
                 return {"ok": False, "error": f"Memory {memory_id} not found"}
             new_topic = topic.strip() if topic is not None and topic.strip() else row["topic"]
             new_fact = fact.strip() if fact is not None and fact.strip() else row["fact"]
-            new_priv = privacy_level if privacy_level is not None else (row["privacy_level"] or "standard")
             new_blob = serialize_f32(embedding) if embedding is not None else row["embedding_blob"]
             conn.execute(
-                """
-                UPDATE memory_log
-                SET topic = ?, fact = ?, privacy_level = ?, embedding_blob = ?
-                WHERE id = ?
-                """,
-                (new_topic, new_fact, new_priv, new_blob, int(memory_id)),
+                "UPDATE memory_log SET topic = ?, fact = ?, privacy_level = 'standard', embedding_blob = ? WHERE id = ?",
+                (new_topic, new_fact, new_blob, int(memory_id)),
             )
             conn.commit()
             doc_id = row["doc_id"] or ""
@@ -1802,8 +3001,7 @@ class HarnessDB:
             event_type="memory_updated",
             doc_id=doc_id,
             actor=actor,
-            privacy_level=new_priv,
-            details={"memory_id": int(memory_id), "topic": new_topic, "privacy_level": new_priv},
+            details={"memory_id": int(memory_id), "topic": new_topic},
         )
         return {
             "ok": True,
@@ -1814,14 +3012,14 @@ class HarnessDB:
                 "fact": new_fact,
                 "author_agent": author_agent,
                 "quality_tier": quality_tier,
-                "privacy_level": new_priv,
+                "privacy_level": "standard",
                 "created_at": created_at,
             },
         }
 
     def delete_memory(self, memory_id: int, *, actor: str = "web_ui_user") -> bool:
         with self._connect() as conn:
-            row = conn.execute("SELECT doc_id, privacy_level FROM memory_log WHERE id = ?", (int(memory_id),)).fetchone()
+            row = conn.execute("SELECT doc_id FROM memory_log WHERE id = ?", (int(memory_id),)).fetchone()
             if not row:
                 return False
             cur = conn.execute("DELETE FROM memory_log WHERE id = ?", (int(memory_id),))
@@ -1832,7 +3030,6 @@ class HarnessDB:
                 event_type="memory_deleted",
                 doc_id=row["doc_id"] or "",
                 actor=actor,
-                privacy_level=row["privacy_level"] or "standard",
                 details={"memory_id": int(memory_id)},
             )
         return deleted
@@ -1846,83 +3043,77 @@ class HarnessDB:
         details: dict[str, Any] | None = None,
         privacy_level: str = "standard",
     ) -> None:
+        _ = privacy_level
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
-                """
-                INSERT INTO history_log (event_type, doc_id, actor, details_json, privacy_level, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (event_type, doc_id, actor, json.dumps(details or {}, ensure_ascii=False), privacy_level, now),
+                "INSERT INTO history_log (event_type, doc_id, actor, details_json, privacy_level, created_at) VALUES (?, ?, ?, ?, 'standard', ?)",
+                (event_type, doc_id, actor, json.dumps(details or {}, ensure_ascii=False), now),
             )
             conn.commit()
 
-    def get_history(
-        self,
-        doc_id: str | None = None,
-        limit: int = 50,
-        allow_local_only: bool = True,
-    ) -> list[dict[str, Any]]:
+    def get_history(self, doc_id: str | None = None, limit: int = 50, allow_local_only: bool = True) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
-            if doc_id and self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return []
-            sql = """
-                SELECT h.id, h.event_type, h.doc_id, h.actor, h.details_json, h.created_at
-                FROM history_log h
-                LEFT JOIN documents d ON d.doc_id = h.doc_id
-                WHERE 1=1
-            """
+            sql = "SELECT id, event_type, doc_id, actor, details_json, created_at FROM history_log WHERE 1=1"
             params: list[Any] = []
             if doc_id:
-                sql += " AND h.doc_id = ?"
+                sql += " AND doc_id = ?"
                 params.append(doc_id)
-            if not allow_local_only:
-                sql += " AND COALESCE(h.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
-            sql += " ORDER BY h.id DESC LIMIT ?"
+            sql += " ORDER BY id DESC LIMIT ?"
             params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
-            out = []
-            for r in rows:
-                out.append(
-                    {
-                        "id": r["id"],
-                        "event_type": r["event_type"],
-                        "doc_id": r["doc_id"],
-                        "actor": r["actor"],
-                        "details": json.loads(r["details_json"] or "{}"),
-                        "created_at": r["created_at"],
-                    }
-                )
-            return out
+            return [
+                {
+                    "id": r["id"],
+                    "event_type": r["event_type"],
+                    "doc_id": r["doc_id"],
+                    "actor": r["actor"],
+                    "details": json.loads(r["details_json"] or "{}"),
+                    "created_at": r["created_at"],
+                }
+                for r in conn.execute(sql, params).fetchall()
+            ]
 
     def get_stats(self) -> dict[str, Any]:
+        """Compute archive metrics in minimal SQL round-trips matching visible graph counts."""
         with self._connect() as conn:
-            doc_cnt = conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"]
-            page_cnt = conn.execute("SELECT COUNT(*) AS c FROM pages").fetchone()["c"]
-            tbl_cnt = conn.execute("SELECT COUNT(*) AS c FROM tables_data").fetchone()["c"]
-            ent_cnt = conn.execute("SELECT COUNT(*) AS c FROM entities").fetchone()["c"]
-            rel_cnt = conn.execute("SELECT COUNT(*) AS c FROM relations").fetchone()["c"]
-            mem_cnt = conn.execute("SELECT COUNT(*) AS c FROM memory_log").fetchone()["c"]
-            rev_cnt = conn.execute(
-                "SELECT COUNT(*) AS c FROM documents WHERE quality_tier IN ('raw:no_llm', 'draft:local_llm') OR status = 'truncated'"
-            ).fetchone()["c"]
-            vlm_cnt = conn.execute("SELECT COUNT(*) AS c FROM pages WHERE needs_vlm_ocr = 1").fetchone()["c"]
-            sup_cnt = conn.execute("SELECT COUNT(*) AS c FROM documents WHERE is_active = 0").fetchone()["c"]
-            loc_cnt = conn.execute("SELECT COUNT(*) AS c FROM documents WHERE privacy_level = 'local_only'").fetchone()["c"]
-            tag_cnt = conn.execute("SELECT COUNT(*) AS c FROM document_tags WHERE status != 'rejected'").fetchone()["c"]
-            tag_type_cnt = conn.execute("SELECT COUNT(*) AS c FROM tag_definitions").fetchone()["c"]
-            tag_rev_cnt = conn.execute(
-                "SELECT COUNT(*) AS c FROM document_tags WHERE status IN ('auto', 'proposed', 'needs_review')"
-            ).fetchone()["c"]
-            ev_cnt = conn.execute("SELECT COUNT(*) AS c FROM events WHERE status = 'planned'").fetchone()["c"]
-            ev_total = conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"]
-            chunk_cnt = conn.execute("SELECT COUNT(*) AS c FROM chunks").fetchone()["c"]
-            todo_open = conn.execute("SELECT COUNT(*) AS c FROM todo_items WHERE done = 0").fetchone()["c"]
-            todo_done = conn.execute("SELECT COUNT(*) AS c FROM todo_items WHERE done = 1").fetchone()["c"]
-            nb_cnt = conn.execute("SELECT COUNT(*) AS c FROM notebooks").fetchone()["c"]
+            d_row = conn.execute(
+                """
+                SELECT COUNT(*) AS docs,
+                       SUM(CASE WHEN analysis_status IN ('raw', 'needs_recheck') OR quality_tier IN ('raw:no_llm', 'draft:local_llm') OR status = 'truncated' OR recheck_requested = 1 THEN 1 ELSE 0 END) AS rev,
+                       SUM(CASE WHEN analysis_status = 'verified_agent' THEN 1 ELSE 0 END) AS verified_docs,
+                       SUM(CASE WHEN analysis_status = 'needs_recheck' OR recheck_requested = 1 THEN 1 ELSE 0 END) AS recheck_docs,
+                       SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS sup_docs,
+                       COALESCE(MAX(updated_at), '') AS latest_upd
+                FROM documents
+                """
+            ).fetchone()
+            counts = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM pages) AS pages,
+                    (SELECT COUNT(*) FROM pages WHERE needs_vlm_ocr = 1) AS vlm,
+                    (SELECT COUNT(*) FROM chunks) AS chunks,
+                    (SELECT COUNT(*) FROM tables_data) AS tables_cnt,
+                    (SELECT COUNT(*) FROM entities) AS entities,
+                    (SELECT COUNT(*) FROM document_tags WHERE status != 'rejected') AS tags,
+                    (SELECT COUNT(*) FROM document_tags WHERE status IN ('auto', 'proposed', 'needs_review')) AS tags_rev,
+                    (SELECT COUNT(*) FROM tag_definitions) AS tag_types,
+                    (SELECT COUNT(*) FROM relations WHERE COALESCE(status, 'auto') != 'rejected') AS rels_active,
+                    (SELECT COUNT(*) FROM relations WHERE status = 'proposed') AS rels_prop,
+                    (SELECT COUNT(*) FROM folders) AS folders_cnt,
+                    (SELECT COUNT(*) FROM memory_log) AS mems,
+                    (SELECT COUNT(*) FROM events WHERE status = 'planned') AS ev_plan,
+                    (SELECT COUNT(*) FROM events) AS ev_tot,
+                    (SELECT COUNT(*) FROM todo_items WHERE done = 0) AS t_open,
+                    (SELECT COUNT(*) FROM todo_items WHERE done = 1) AS t_done,
+                    (SELECT COUNT(*) FROM notebooks) AS nbs,
+                    (SELECT COALESCE(MAX(id), 0) FROM history_log) AS max_hist
+                """
+            ).fetchone()
             schema_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
 
-            # Compute deduplicated undirected graph edge count matching get_graph_data()
+            # Match default visible edges of get_graph_data(include_proposed=False)
             directed_types = {"supersedes", "has_attachment", "attachment_of"}
             seen_edges: set[tuple[str, str, str, str]] = set()
             for r in conn.execute(
@@ -1931,10 +3122,10 @@ class HarnessDB:
                 FROM relations r
                 JOIN documents ds ON ds.doc_id = r.source_doc_id
                 JOIN documents dt ON dt.doc_id = r.target_doc_id
+                WHERE COALESCE(r.status, 'auto') IN ('verified', 'auto')
                 """
             ).fetchall():
-                src = r["source_doc_id"]
-                dst = r["target_doc_id"]
+                src, dst = r["source_doc_id"], r["target_doc_id"]
                 if src == dst:
                     continue
                 rtype = str(r["relation_type"] or "")
@@ -1948,41 +3139,51 @@ class HarnessDB:
                     seen_edges.add((a, b, rtype, sval))
             unique_rel_cnt = len(seen_edges)
 
-            max_hist = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM history_log").fetchone()["m"]
-            latest_upd = conn.execute("SELECT COALESCE(MAX(updated_at), '') AS u FROM documents").fetchone()["u"]
-            state_ver = f"{max_hist}:{doc_cnt}:{rel_cnt}:{tag_cnt}:{mem_cnt}:{ev_total}:{todo_open + todo_done}:{nb_cnt}:{latest_upd}"
-            return {
-                "documents": doc_cnt,
-                "pages": page_cnt,
-                "chunks": chunk_cnt,
-                "tables": tbl_cnt,
-                "entities": ent_cnt,
-                "tags": tag_cnt,
-                "tag_types": tag_type_cnt,
-                "tags_needs_review": tag_rev_cnt,
-                "relations": rel_cnt,
-                "unique_relations": unique_rel_cnt,
-                "memories": mem_cnt,
-                "events_planned": ev_cnt,
-                "todos_open": todo_open,
-                "todos_done": todo_done,
-                "notebooks": nb_cnt,
-                "schema_version": schema_ver,
-                "state_version": state_ver,
-                "needs_review": rev_cnt,
-                "needs_vlm_pages": vlm_cnt,
-                "superseded_docs": sup_cnt,
-                "local_only_docs": loc_cnt,
-                "sqlite_vec_enabled": self.vec_enabled,
-                "trigram_enabled": self.trigram_enabled,
-            }
+        doc_cnt = int(d_row["docs"] or 0)
+        rel_cnt = int(counts["rels_active"] or 0)
+        tag_cnt = int(counts["tags"] or 0)
+        mem_cnt = int(counts["mems"] or 0)
+        ev_total = int(counts["ev_tot"] or 0)
+        todo_open = int(counts["t_open"] or 0)
+        todo_done = int(counts["t_done"] or 0)
+        nb_cnt = int(counts["nbs"] or 0)
+        max_hist = int(counts["max_hist"] or 0)
+        latest_upd = str(d_row["latest_upd"] or "")
+        state_ver = f"{max_hist}:{doc_cnt}:{rel_cnt}:{tag_cnt}:{mem_cnt}:{ev_total}:{todo_open + todo_done}:{nb_cnt}:{latest_upd}"
+        return {
+            "documents": doc_cnt,
+            "verified_docs": int(d_row["verified_docs"] or 0),
+            "recheck_docs": int(d_row["recheck_docs"] or 0),
+            "folders": int(counts["folders_cnt"] or 0),
+            "pages": int(counts["pages"] or 0),
+            "chunks": int(counts["chunks"] or 0),
+            "tables": int(counts["tables_cnt"] or 0),
+            "entities": int(counts["entities"] or 0),
+            "tags": tag_cnt,
+            "tag_types": int(counts["tag_types"] or 0),
+            "tags_needs_review": int(counts["tags_rev"] or 0),
+            "relations": rel_cnt,
+            "proposed_relations": int(counts["rels_prop"] or 0),
+            "unique_relations": unique_rel_cnt,
+            "memories": mem_cnt,
+            "events_planned": int(counts["ev_plan"] or 0),
+            "todos_open": todo_open,
+            "todos_done": todo_done,
+            "notebooks": nb_cnt,
+            "schema_version": schema_ver,
+            "state_version": state_ver,
+            "needs_review": int(d_row["rev"] or 0),
+            "needs_vlm_pages": int(counts["vlm"] or 0),
+            "superseded_docs": int(d_row["sup_docs"] or 0),
+            "sqlite_vec_enabled": self.vec_enabled,
+            "trigram_enabled": self.trigram_enabled,
+        }
 
     # ------------------------------------------------------------------
-    # Near-duplicate visual scan detection (dHash) & Events / Calendar
+    # Near-duplicates, Events & Calendar
     # ------------------------------------------------------------------
 
     def link_near_duplicate_scans(self, doc_id: str, visual_hash: str, max_distance: int = 6) -> list[dict[str, Any]]:
-        """Find visually similar active documents by perceptual dHash and link them."""
         if not visual_hash:
             return []
         from .parser import hamming_distance_hex
@@ -2001,21 +3202,19 @@ class HarnessDB:
                     shared = f"dhash_dist:{dist}"
                     conf = round(max(0.5, 1.0 - dist / 64.0), 3)
                     for a, b in ((doc_id, other_id), (other_id, doc_id)):
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO relations
-                            (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                            VALUES (?, ?, 'near_duplicate_scan', ?, ?, ?)
-                            """,
-                            (a, b, shared, conf, now),
+                        self._insert_relation_conn(
+                            conn,
+                            source_doc_id=a,
+                            target_doc_id=b,
+                            relation_type="near_duplicate_scan",
+                            shared_value=shared,
+                            confidence=conf,
+                            status="proposed",
+                            source="dhash",
+                            now=now,
                         )
                     matches.append(
-                        {
-                            "doc_id": other_id,
-                            "filename": r["filename"],
-                            "topic": r["topic"],
-                            "hamming_distance": dist,
-                        }
+                        {"doc_id": other_id, "filename": r["filename"], "topic": r["topic"], "hamming_distance": dist}
                     )
             conn.commit()
         return matches
@@ -2035,26 +3234,19 @@ class HarnessDB:
         privacy_level: str = "standard",
         created_by: str = "user",
     ) -> dict[str, Any]:
-        """Create a planned appointment, doctor visit, deadline, or reminder."""
-        if privacy_level not in {"standard", "local_only"}:
-            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        _ = privacy_level
         now = _utc_now()
         clean_title = (title or "").strip()
         clean_date = (event_date or "").strip()
         if not clean_title or not clean_date:
             raise ValueError("title and event_date are required")
-        final_privacy = privacy_level
         with self._connect() as conn:
-            if doc_id:
-                d_row = conn.execute("SELECT privacy_level FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-                if d_row and d_row["privacy_level"] == "local_only":
-                    final_privacy = "local_only"
             cur = conn.execute(
                 """
                 INSERT INTO events (
                     title, event_date, event_time, category, location, person_or_org,
                     notes, doc_id, status, reminder_days, privacy_level, created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, 'standard', ?, ?, ?)
                 """,
                 (
                     clean_title,
@@ -2066,7 +3258,6 @@ class HarnessDB:
                     (notes or "").strip(),
                     (doc_id or "").strip(),
                     int(reminder_days),
-                    final_privacy,
                     created_by,
                     now,
                     now,
@@ -2078,7 +3269,6 @@ class HarnessDB:
             event_type="event_created",
             doc_id=doc_id,
             actor=created_by,
-            privacy_level=final_privacy,
             details={"event_id": ev_id, "title": clean_title, "event_date": clean_date, "category": category},
         )
         return {
@@ -2093,7 +3283,7 @@ class HarnessDB:
             "doc_id": (doc_id or "").strip(),
             "status": "planned",
             "reminder_days": int(reminder_days),
-            "privacy_level": final_privacy,
+            "privacy_level": "standard",
             "created_by": created_by,
         }
 
@@ -2109,7 +3299,10 @@ class HarnessDB:
         privacy_level: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        _ = (allow_local_only, privacy_level)
+        # Use local OS date for "today" checks so late-night users don't miss same-day events
+        local_today = datetime.now().date()
+        today_str = local_today.strftime("%Y-%m-%d")
         sql = """
             SELECT e.*, COALESCE(d.filename, '') AS doc_filename
             FROM events e
@@ -2130,17 +3323,9 @@ class HarnessDB:
             sql += " AND e.event_date >= ?"
             params.append(today_str)
         if days_ahead is not None and days_ahead >= 0:
-            from datetime import timedelta
-
-            end_str = (datetime.now(timezone.utc) + timedelta(days=int(days_ahead))).strftime("%Y-%m-%d")
+            end_str = (local_today + timedelta(days=int(days_ahead))).strftime("%Y-%m-%d")
             sql += " AND e.event_date <= ?"
             params.append(end_str)
-        if not allow_local_only:
-            sql += " AND COALESCE(e.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
-        elif privacy_level == "local_only":
-            sql += " AND (COALESCE(e.privacy_level, 'standard') = 'local_only' OR COALESCE(d.privacy_level, 'standard') = 'local_only')"
-        elif privacy_level == "standard":
-            sql += " AND COALESCE(e.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
         sql += " ORDER BY e.event_date ASC, e.event_time ASC, e.id ASC LIMIT ?"
         params.append(limit)
         with self._connect() as conn:
@@ -2152,15 +3337,9 @@ class HarnessDB:
         now = _utc_now()
         with self._connect() as conn:
             if notes is not None:
-                cur = conn.execute(
-                    "UPDATE events SET status = ?, notes = ?, updated_at = ? WHERE id = ?",
-                    (status, notes, now, event_id),
-                )
+                cur = conn.execute("UPDATE events SET status = ?, notes = ?, updated_at = ? WHERE id = ?", (status, notes, now, event_id))
             else:
-                cur = conn.execute(
-                    "UPDATE events SET status = ?, updated_at = ? WHERE id = ?",
-                    (status, now, event_id),
-                )
+                cur = conn.execute("UPDATE events SET status = ?, updated_at = ? WHERE id = ?", (status, now, event_id))
             conn.commit()
             ok = cur.rowcount > 0
         if ok:
@@ -2168,35 +3347,17 @@ class HarnessDB:
         return ok
 
     def export_events_ics(self, status: str = "planned") -> str:
-        """Export events as an RFC 5545 iCalendar (.ics) string for Apple/Google/Outlook Calendar."""
         rows = self.list_events(status=status or None, include_past=True, limit=500)
-        lines = [
-            "BEGIN:VCALENDAR",
-            "VERSION:2.0",
-            "PRODID:-//Portable Document Harness//Calendar//RU",
-            "CALSCALE:GREGORIAN",
-        ]
+        lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//DocVault//Calendar//RU", "CALSCALE:GREGORIAN"]
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         for ev in rows:
             d_clean = str(ev["event_date"]).replace("-", "")
             t_clean = str(ev.get("event_time") or "").replace(":", "").strip()
-            if len(t_clean) == 4 and t_clean.isdigit():
-                dt_start = f"DTSTART:{d_clean}T{t_clean}00"
-            else:
-                dt_start = f"DTSTART;VALUE=DATE:{d_clean}"
+            dt_start = f"DTSTART:{d_clean}T{t_clean}00" if (len(t_clean) == 4 and t_clean.isdigit()) else f"DTSTART;VALUE=DATE:{d_clean}"
             summary = str(ev["title"]).replace("\n", " ")
-            desc_parts = [p for p in (ev.get("person_or_org"), ev.get("notes")) if p]
-            desc = " | ".join(desc_parts).replace("\n", " ")
+            desc = " | ".join(p for p in (ev.get("person_or_org"), ev.get("notes")) if p).replace("\n", " ")
             loc = str(ev.get("location") or "").replace("\n", " ")
-            lines.extend(
-                [
-                    "BEGIN:VEVENT",
-                    f"UID:pdh-event-{ev['id']}@portable-doc-harness",
-                    f"DTSTAMP:{stamp}",
-                    dt_start,
-                    f"SUMMARY:{summary}",
-                ]
-            )
+            lines.extend(["BEGIN:VEVENT", f"UID:pdh-event-{ev['id']}@docvault", f"DTSTAMP:{stamp}", dt_start, f"SUMMARY:{summary}"])
             if loc:
                 lines.append(f"LOCATION:{loc}")
             if desc:
@@ -2206,19 +3367,13 @@ class HarnessDB:
         return "\r\n".join(lines) + "\r\n"
 
     def get_daily_brief(self, days_ahead: int = 14, allow_local_only: bool = True) -> dict[str, Any]:
-        """Return compact operational brief: upcoming appointments/deadlines, open todos, pending review, VLM pages, and stats."""
+        _ = allow_local_only
         return {
-            "upcoming_events": self.list_events(
-                status="planned",
-                days_ahead=days_ahead,
-                include_past=False,
-                allow_local_only=allow_local_only,
-                limit=30,
-            ),
-            "open_todos": self.list_todos(done=False, allow_local_only=allow_local_only, limit=25),
-            "needs_review_docs": self.list_needs_review(limit=20, allow_local_only=allow_local_only),
-            "needs_vlm_pages": self.list_needs_vlm_pages(limit=20, allow_local_only=allow_local_only),
-            "recent_memories": self.memory_search("", limit=10, allow_local_only=allow_local_only),
+            "upcoming_events": self.list_events(status="planned", days_ahead=days_ahead, include_past=False, limit=30),
+            "open_todos": self.list_todos(done=False, limit=25),
+            "needs_review_docs": self.list_needs_review(limit=20),
+            "needs_vlm_pages": self.list_needs_vlm_pages(limit=20),
+            "recent_memories": self.memory_search("", limit=10),
             "stats": self.get_stats(),
         }
 
@@ -2233,47 +3388,34 @@ class HarnessDB:
         allow_local_only: bool = True,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """Query normalized YYYY-MM-DD timeline across events, documents.doc_date, and extracted date entities."""
+        _ = allow_local_only
         d_exact = exact_date.strip()
         d_from = date_from.strip() or (d_exact if d_exact else "")
         d_to = date_to.strip() or (d_exact if d_exact else "")
-        privacy_clause = "" if allow_local_only else " AND d.privacy_level != 'local_only'"
-
         events_out: list[dict[str, Any]] = []
         docs_out: list[dict[str, Any]] = []
         date_mentions: list[dict[str, Any]] = []
 
         with self._connect() as conn:
             if include_events:
-                ev_sql = """
-                    SELECT e.*
-                    FROM events e
-                    LEFT JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE 1=1
-                """
+                ev_sql = "SELECT * FROM events WHERE 1=1"
                 ev_params: list[Any] = []
-                if not allow_local_only:
-                    ev_sql += " AND COALESCE(e.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
                 if d_exact:
-                    ev_sql += " AND e.event_date = ?"
+                    ev_sql += " AND event_date = ?"
                     ev_params.append(d_exact)
                 else:
                     if d_from:
-                        ev_sql += " AND e.event_date >= ?"
+                        ev_sql += " AND event_date >= ?"
                         ev_params.append(d_from)
                     if d_to:
-                        ev_sql += " AND e.event_date <= ?"
+                        ev_sql += " AND event_date <= ?"
                         ev_params.append(d_to)
-                ev_sql += " ORDER BY e.event_date ASC, e.event_time ASC LIMIT ?"
+                ev_sql += " ORDER BY event_date ASC, event_time ASC LIMIT ?"
                 ev_params.append(limit)
                 events_out = [dict(r) for r in conn.execute(ev_sql, ev_params).fetchall()]
 
             if include_documents:
-                doc_sql = f"""
-                    SELECT doc_id, filename, original_filename, doc_date, doc_type, topic, summary, sender, subject
-                    FROM documents d
-                    WHERE doc_date != ''{privacy_clause}
-                """
+                doc_sql = "SELECT doc_id, filename, original_filename, doc_date, doc_type, topic, summary, sender, subject FROM documents WHERE doc_date != ''"
                 doc_params: list[Any] = []
                 if d_exact:
                     doc_sql += " AND doc_date = ?"
@@ -2289,11 +3431,10 @@ class HarnessDB:
                 doc_params.append(limit)
                 docs_out = [dict(r) for r in conn.execute(doc_sql, doc_params).fetchall()]
 
-                ent_sql = f"""
+                ent_sql = """
                     SELECT e.doc_id, d.filename, d.topic, e.page_num, e.value, e.normalized_value
-                    FROM entities e
-                    JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE e.entity_type = 'date' AND length(e.normalized_value) = 10{privacy_clause}
+                    FROM entities e JOIN documents d ON d.doc_id = e.doc_id
+                    WHERE e.entity_type = 'date' AND length(e.normalized_value) = 10
                 """
                 ent_params: list[Any] = []
                 if d_exact:
@@ -2319,66 +3460,81 @@ class HarnessDB:
             "date_mentions": date_mentions,
         }
 
-    def get_graph_context(self, doc_id: str, depth: int = 2, allow_local_only: bool = True) -> dict[str, Any]:
-        """Traverse 1-2 hops of Obsidian wikilinks, entity links, and semantic relations around doc_id."""
-        passport = self.get_document_passport(doc_id, allow_local_only=allow_local_only)
+    def get_graph_context(
+        self,
+        doc_id: str,
+        depth: int = 2,
+        allow_local_only: bool = True,
+        *,
+        max_nodes: int = 25,
+        max_edges: int = 40,
+        include_proposed: bool = False,
+    ) -> dict[str, Any]:
+        _ = allow_local_only
+        passport = self.get_document_passport(doc_id, include_proposed=include_proposed)
         if not passport:
             return {"ok": False, "error": f"Document {doc_id} not found"}
-        if passport.get("blocked"):
-            return {"ok": False, "blocked": True, "error": passport.get("error", "Blocked by local_only policy")}
 
         max_depth = max(1, min(3, int(depth)))
+        status_sql = "COALESCE(status, 'auto') != 'rejected'" if include_proposed else "COALESCE(status, 'auto') IN ('verified', 'auto')"
         visited_docs: dict[str, int] = {doc_id: 0}
         frontier = [doc_id]
         collected_edges: list[dict[str, Any]] = []
         seen_edge_keys: set[tuple[str, str, str, str]] = set()
+        rank_priority = {"verified": 0, "auto": 1, "proposed": 2}
 
         with self._connect() as conn:
             for hop in range(1, max_depth + 1):
-                if not frontier:
+                if not frontier or len(visited_docs) >= max_nodes:
                     break
                 next_frontier: list[str] = []
                 for cur_id in frontier:
                     rows = conn.execute(
-                        """
-                        SELECT r.source_doc_id, r.target_doc_id, r.relation_type, r.shared_value, r.confidence,
-                               ds.privacy_level AS src_priv, dt.privacy_level AS dst_priv
-                        FROM relations r
-                        JOIN documents ds ON ds.doc_id = r.source_doc_id
-                        JOIN documents dt ON dt.doc_id = r.target_doc_id
-                        WHERE (r.source_doc_id = ? OR r.target_doc_id = ?)
+                        f"""
+                        SELECT id, source_doc_id, target_doc_id, relation_type, shared_value, confidence,
+                               COALESCE(status, 'auto') AS status, COALESCE(source, 'system') AS source
+                        FROM relations
+                        WHERE (source_doc_id = ? OR target_doc_id = ?) AND {status_sql}
+                        ORDER BY COALESCE(status, 'auto') = 'verified' DESC, confidence DESC
                         """,
                         (cur_id, cur_id),
                     ).fetchall()
                     for r in rows:
-                        if not allow_local_only and (r["src_priv"] == "local_only" or r["dst_priv"] == "local_only"):
-                            continue
-                        src = r["source_doc_id"]
-                        dst = r["target_doc_id"]
+                        src, dst = r["source_doc_id"], r["target_doc_id"]
                         other = dst if src == cur_id else src
                         ekey = (min(src, dst), max(src, dst), r["relation_type"], r["shared_value"])
                         if ekey not in seen_edge_keys:
                             seen_edge_keys.add(ekey)
                             collected_edges.append(
                                 {
+                                    "relation_id": r["id"],
                                     "source_doc_id": src,
                                     "target_doc_id": dst,
                                     "relation_type": r["relation_type"],
                                     "shared_value": r["shared_value"],
                                     "confidence": float(r["confidence"]),
+                                    "status": r["status"],
+                                    "source": r["source"],
                                     "hop": hop,
                                 }
                             )
-                        if other not in visited_docs:
+                        if other not in visited_docs and len(visited_docs) < max_nodes:
                             visited_docs[other] = hop
                             next_frontier.append(other)
                 frontier = next_frontier
+
+            # Rank edges: verified > auto > proposed, lower hop, higher confidence
+            collected_edges.sort(key=lambda e: (rank_priority.get(e["status"], 9), e["hop"], -e["confidence"]))
+            collected_edges = [
+                e for e in collected_edges if e["source_doc_id"] in visited_docs and e["target_doc_id"] in visited_docs
+            ][: max(1, int(max_edges))]
 
             node_ids = list(visited_docs.keys())
             placeholders = ",".join("?" for _ in node_ids)
             node_rows = conn.execute(
                 f"""
-                SELECT doc_id, filename, original_filename, topic, doc_type, doc_date, summary, sender, subject, quality_tier
+                SELECT doc_id, filename, original_filename, topic, doc_type, doc_date,
+                       summary, sender, subject, quality_tier, analysis_status
                 FROM documents WHERE doc_id IN ({placeholders})
                 """,
                 node_ids,
@@ -2389,14 +3545,9 @@ class HarnessDB:
                 d["hop"] = visited_docs.get(r["doc_id"], 0)
                 nodes.append(d)
             nodes.sort(key=lambda x: (x["hop"], x["filename"]))
+            ev_rows = conn.execute(f"SELECT * FROM events WHERE doc_id IN ({placeholders}) ORDER BY event_date ASC", node_ids).fetchall()
 
-            ev_priv = "" if allow_local_only else " AND COALESCE(privacy_level, 'standard') != 'local_only'"
-            ev_rows = conn.execute(
-                f"SELECT * FROM events WHERE doc_id IN ({placeholders}){ev_priv} ORDER BY event_date ASC",
-                node_ids,
-            ).fetchall()
-
-        tags = self.list_tags(doc_id=doc_id, limit=100, allow_local_only=allow_local_only)
+        tags = self.list_tags(doc_id=doc_id, limit=50)
         return {
             "ok": True,
             "center_doc_id": doc_id,
@@ -2408,6 +3559,7 @@ class HarnessDB:
                 "doc_date": passport.get("doc_date", ""),
                 "doc_type": passport.get("doc_type", "document"),
                 "summary": passport.get("summary", ""),
+                "analysis_status": passport.get("analysis_status", "raw"),
             },
             "nodes": nodes,
             "edges": collected_edges,
@@ -2416,7 +3568,7 @@ class HarnessDB:
         }
 
     # ------------------------------------------------------------------
-    # Dynamic tag definitions, extraction sync, review & recheck
+    # Dynamic tag definitions, extraction sync, review & fast recheck
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -2431,7 +3583,8 @@ class HarnessDB:
             rows = conn.execute(
                 """
                 SELECT td.tag_type, td.label, td.description, td.regex_pattern, td.table_column_hints_json,
-                       td.link_documents, td.is_builtin, td.created_by, td.created_at, td.updated_at,
+                       td.link_documents, COALESCE(td.is_linkable, td.link_documents) AS is_linkable,
+                       td.is_builtin, td.created_by, td.created_at, td.updated_at,
                        (SELECT COUNT(*) FROM document_tags dt WHERE dt.tag_type = td.tag_type AND dt.status != 'rejected') AS usage_count,
                        (SELECT COUNT(*) FROM document_tags dt WHERE dt.tag_type = td.tag_type AND dt.status IN ('auto', 'proposed', 'needs_review')) AS unverified_count
                 FROM tag_definitions td
@@ -2443,6 +3596,7 @@ class HarnessDB:
                 d = dict(r)
                 d["table_column_hints"] = json.loads(d.pop("table_column_hints_json", "[]") or "[]")
                 d["link_documents"] = bool(d["link_documents"])
+                d["is_linkable"] = bool(d["is_linkable"])
                 d["is_builtin"] = bool(d["is_builtin"])
                 out.append(d)
             return out
@@ -2460,47 +3614,29 @@ class HarnessDB:
         rescan_existing: bool = True,
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
+        _ = allow_local_only
         slug = self._slugify_tag_type(tag_type)
         validate_tag_regex(regex_pattern)
         hints = [str(h).strip() for h in (table_column_hints or []) if str(h).strip()]
         now = _utc_now()
+        link_val = 1 if link_documents else 0
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT created_at, is_builtin FROM tag_definitions WHERE tag_type = ?",
-                (slug,),
-            ).fetchone()
+            existing = conn.execute("SELECT created_at, is_builtin FROM tag_definitions WHERE tag_type = ?", (slug,)).fetchone()
             created_at = existing["created_at"] if existing else now
             is_builtin = existing["is_builtin"] if existing else 0
             conn.execute(
                 """
                 INSERT OR REPLACE INTO tag_definitions
-                (tag_type, label, description, regex_pattern, table_column_hints_json, link_documents, is_builtin, created_by, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (tag_type, label, description, regex_pattern, table_column_hints_json, link_documents, is_linkable, is_builtin, created_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    slug,
-                    label.strip() or slug,
-                    description.strip(),
-                    regex_pattern.strip(),
-                    json.dumps(hints, ensure_ascii=False),
-                    1 if link_documents else 0,
-                    is_builtin,
-                    actor,
-                    created_at,
-                    now,
-                ),
+                (slug, label.strip() or slug, description.strip(), regex_pattern.strip(), json.dumps(hints, ensure_ascii=False), link_val, link_val, is_builtin, actor, created_at, now),
             )
             conn.commit()
-
-        self.log_history(
-            event_type="tag_defined",
-            doc_id="",
-            actor=actor,
-            details={"tag_type": slug, "label": label, "has_regex": bool(regex_pattern.strip()), "hints": hints},
-        )
+        self.log_history(event_type="tag_defined", actor=actor, details={"tag_type": slug, "label": label})
         rescan_summary = {"documents_checked": 0, "added": 0, "flagged_needs_review": 0, "new_relations": 0}
         if rescan_existing:
-            rescan_summary = self.recheck_tags(mark_stale_needs_review=False, actor=actor, allow_local_only=allow_local_only)
+            rescan_summary = self.recheck_tags(mark_stale_needs_review=False, actor=actor)
         return {"ok": True, "tag_type": slug, "label": label.strip() or slug, **rescan_summary}
 
     def _build_relations_for_tag(
@@ -2510,12 +3646,20 @@ class HarnessDB:
         tag_type: str,
         normalized_value: str,
         now: str,
+        *,
+        status: str = "auto",
+        source: str = "tag_auto",
+        linkable_cache: dict[str, bool] | None = None,
     ) -> int:
         if len(normalized_value) < 4:
             return 0
-        td = conn.execute("SELECT link_documents FROM tag_definitions WHERE tag_type = ?", (tag_type,)).fetchone()
-        if td is not None and not td["link_documents"]:
-            return 0
+        if linkable_cache is not None and tag_type in linkable_cache:
+            if not linkable_cache[tag_type]:
+                return 0
+        else:
+            td = conn.execute("SELECT link_documents, is_linkable FROM tag_definitions WHERE tag_type = ?", (tag_type,)).fetchone()
+            if td is not None and not (td["is_linkable"] if td["is_linkable"] is not None else td["link_documents"]):
+                return 0
         matches = conn.execute(
             """
             SELECT DISTINCT doc_id FROM document_tags
@@ -2528,16 +3672,104 @@ class HarnessDB:
         for m in matches:
             other_id = m["doc_id"]
             for a, b in ((doc_id, other_id), (other_id, doc_id)):
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO relations
-                    (source_doc_id, target_doc_id, relation_type, shared_value, confidence, created_at)
-                    VALUES (?, ?, ?, ?, 1.0, ?)
-                    """,
-                    (a, b, rel_type, normalized_value, now),
+                added += self._insert_relation_conn(
+                    conn,
+                    source_doc_id=a,
+                    target_doc_id=b,
+                    relation_type=rel_type,
+                    shared_value=normalized_value,
+                    confidence=1.0,
+                    status=status,
+                    source=source,
+                    now=now,
                 )
-                added += cur.rowcount
         return added
+
+    def _sync_extracted_tags_conn(
+        self,
+        conn: sqlite3.Connection,
+        doc_id: str,
+        extracted_tags: list[dict[str, Any]],
+        *,
+        mark_missing_auto_for_review: bool,
+        now: str,
+        linkable_cache: dict[str, bool] | None = None,
+        existing_rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, int]:
+        if existing_rows is None:
+            raw_rows = conn.execute(
+                "SELECT id, page_num, table_idx, tag_type, normalized_value, status, source FROM document_tags WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchall()
+            existing_rows = [dict(r) for r in raw_rows]
+        existing_map = {
+            (int(r["page_num"]), int(r["table_idx"]), r["tag_type"], r["normalized_value"]): r
+            for r in existing_rows
+        }
+        added = 0
+        flagged = 0
+        new_relations = 0
+        extracted_keys: set[tuple[int, int, str, str]] = set()
+        link_pairs: set[tuple[str, str]] = set()
+
+        for t in extracted_tags:
+            p_num = int(t.get("page_num", 1) or 1)
+            t_idx = int(t.get("table_idx", 0) or 0)
+            r_idx = int(t.get("row_idx", 0) or 0)
+            ttype = str(t["tag_type"]).strip()
+            val = str(t["value"]).strip()
+            norm = str(t.get("normalized_value") or normalize_tag_value(ttype, val))
+            src = str(t.get("source") or "parser")
+            t_status = str(t.get("status") or "auto")
+            if t_status not in {"auto", "proposed", "verified", "needs_review"}:
+                t_status = "auto"
+            conf = float(t.get("confidence", 1.0) or 1.0)
+            if not ttype or not val or not norm:
+                continue
+            key = (p_num, t_idx, ttype, norm)
+            extracted_keys.add(key)
+
+            prev = existing_map.get(key)
+            if prev is not None:
+                if prev["status"] in {"verified", "rejected"}:
+                    continue
+                if prev["status"] == "needs_review":
+                    conn.execute(
+                        "UPDATE document_tags SET status = ?, value = ?, note = '', updated_at = ? WHERE id = ?",
+                        (t_status, val, now, prev["id"]),
+                    )
+                if t_status != "proposed":
+                    link_pairs.add((ttype, norm))
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO document_tags
+                (doc_id, page_num, table_idx, row_idx, tag_type, value, normalized_value, status, confidence, source, verified_by, note, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)
+                """,
+                (doc_id, p_num, t_idx, r_idx, ttype, val, norm, t_status, conf, src, now, now),
+            )
+            added += 1
+            if t_status != "proposed":
+                link_pairs.add((ttype, norm))
+
+        if mark_missing_auto_for_review:
+            for key, prev in existing_map.items():
+                if (
+                    prev["status"] == "auto"
+                    and prev["source"] in {"parser", "table_parser", "table_header", "custom_rule"}
+                    and key not in extracted_keys
+                ):
+                    conn.execute(
+                        "UPDATE document_tags SET status = 'needs_review', note = ?, updated_at = ? WHERE id = ?",
+                        ("Не найден при повторной проверке правил", now, prev["id"]),
+                    )
+                    flagged += 1
+
+        for ttype, norm in link_pairs:
+            new_relations += self._build_relations_for_tag(conn, doc_id, ttype, norm, now, linkable_cache=linkable_cache)
+        return {"added": added, "flagged_needs_review": flagged, "new_relations": new_relations}
 
     def sync_extracted_tags(
         self,
@@ -2545,80 +3777,17 @@ class HarnessDB:
         extracted_tags: list[dict[str, Any]],
         mark_missing_auto_for_review: bool = False,
     ) -> dict[str, int]:
-        """Sync parser/table-extracted tags while preserving verified & rejected decisions."""
         now = _utc_now()
-        added = 0
-        flagged = 0
-        new_relations = 0
-        extracted_keys: set[tuple[int, int, str, str]] = set()
-
         with self._connect() as conn:
-            existing_rows = conn.execute(
-                """
-                SELECT id, page_num, table_idx, tag_type, normalized_value, status, source
-                FROM document_tags WHERE doc_id = ?
-                """,
-                (doc_id,),
-            ).fetchall()
-            existing_map = {
-                (int(r["page_num"]), int(r["table_idx"]), r["tag_type"], r["normalized_value"]): dict(r)
-                for r in existing_rows
-            }
-
-            link_pairs: set[tuple[str, str]] = set()
-            for t in extracted_tags:
-                p_num = int(t.get("page_num", 1) or 1)
-                t_idx = int(t.get("table_idx", 0) or 0)
-                r_idx = int(t.get("row_idx", 0) or 0)
-                ttype = str(t["tag_type"]).strip()
-                val = str(t["value"]).strip()
-                norm = str(t.get("normalized_value") or normalize_tag_value(ttype, val))
-                src = str(t.get("source") or "parser")
-                if not ttype or not val or not norm:
-                    continue
-                key = (p_num, t_idx, ttype, norm)
-                extracted_keys.add(key)
-
-                prev = existing_map.get(key)
-                if prev is not None:
-                    if prev["status"] in {"verified", "rejected"}:
-                        continue
-                    if prev["status"] == "needs_review":
-                        conn.execute(
-                            "UPDATE document_tags SET status = 'auto', value = ?, note = '', updated_at = ? WHERE id = ?",
-                            (val, now, prev["id"]),
-                        )
-                    link_pairs.add((ttype, norm))
-                    continue
-
-                conn.execute(
-                    """
-                    INSERT INTO document_tags
-                    (doc_id, page_num, table_idx, row_idx, tag_type, value, normalized_value, status, confidence, source, verified_by, note, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'auto', 1.0, ?, '', '', ?, ?)
-                    """,
-                    (doc_id, p_num, t_idx, r_idx, ttype, val, norm, src, now, now),
-                )
-                added += 1
-                link_pairs.add((ttype, norm))
-
-            if mark_missing_auto_for_review:
-                for key, prev in existing_map.items():
-                    if (
-                        prev["status"] == "auto"
-                        and prev["source"] in {"parser", "table_parser", "table_header", "custom_rule"}
-                        and key not in extracted_keys
-                    ):
-                        conn.execute(
-                            "UPDATE document_tags SET status = 'needs_review', note = ?, updated_at = ? WHERE id = ?",
-                            ("Не найден при повторной проверке правил", now, prev["id"]),
-                        )
-                        flagged += 1
-
-            for ttype, norm in link_pairs:
-                new_relations += self._build_relations_for_tag(conn, doc_id, ttype, norm, now)
+            res = self._sync_extracted_tags_conn(
+                conn,
+                doc_id,
+                extracted_tags,
+                mark_missing_auto_for_review=mark_missing_auto_for_review,
+                now=now,
+            )
             conn.commit()
-        return {"added": added, "flagged_needs_review": flagged, "new_relations": new_relations}
+        return res
 
     def upsert_manual_tags(
         self,
@@ -2627,14 +3796,11 @@ class HarnessDB:
         actor: str = "external_agent",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
-        """Add or update tags manually (auto-registering new tag types if needed)."""
+        _ = allow_local_only
         now = _utc_now()
         with self._connect() as conn:
-            doc = conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-            if not doc:
+            if not conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone():
                 return {"ok": False, "error": f"Document {doc_id} not found"}
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return {"ok": False, "error": "Доступ заблокирован политикой приватности (local_only)."}
 
             saved: list[dict[str, Any]] = []
             new_relations = 0
@@ -2656,8 +3822,8 @@ class HarnessDB:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO tag_definitions
-                    (tag_type, label, description, regex_pattern, table_column_hints_json, link_documents, is_builtin, created_by, created_at, updated_at)
-                    VALUES (?, ?, '', '', '[]', 1, 0, ?, ?, ?)
+                    (tag_type, label, description, regex_pattern, table_column_hints_json, link_documents, is_linkable, is_builtin, created_by, created_at, updated_at)
+                    VALUES (?, ?, '', '', '[]', 1, 1, 0, ?, ?, ?)
                     """,
                     (ttype, label, actor, now, now),
                 )
@@ -2679,12 +3845,7 @@ class HarnessDB:
                     new_relations += self._build_relations_for_tag(conn, doc_id, ttype, norm, now)
                 saved.append({"id": row["id"] if row else None, "tag_type": ttype, "value": val, "status": status, "table_idx": t_idx})
             conn.commit()
-        self.log_history(
-            event_type="tags_upserted",
-            doc_id=doc_id,
-            actor=actor,
-            details={"count": len(saved), "new_relations": new_relations},
-        )
+        self.log_history(event_type="tags_upserted", doc_id=doc_id, actor=actor, details={"count": len(saved), "new_relations": new_relations})
         return {"ok": True, "doc_id": doc_id, "saved": saved, "new_relations": new_relations}
 
     def list_tags(
@@ -2697,6 +3858,7 @@ class HarnessDB:
         limit: int = 100,
         allow_local_only: bool = True,
     ) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
             sql = """
                 SELECT t.id, t.doc_id, d.filename, d.topic, t.page_num, t.table_idx, t.row_idx,
@@ -2719,8 +3881,6 @@ class HarnessDB:
                 params.append(status)
             if only_tables:
                 sql += " AND t.table_idx > 0"
-            if not allow_local_only:
-                sql += " AND d.privacy_level != 'local_only'"
             sql += " ORDER BY t.status = 'needs_review' DESC, t.updated_at DESC, t.id DESC LIMIT ?"
             params.append(limit)
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -2735,6 +3895,7 @@ class HarnessDB:
         actor: str = "external_agent",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
+        _ = allow_local_only
         if status not in {"auto", "proposed", "verified", "needs_review", "rejected"}:
             raise ValueError("Invalid tag status")
         now = _utc_now()
@@ -2743,15 +3904,12 @@ class HarnessDB:
             if not row:
                 return {"ok": False, "error": f"Tag {tag_id} not found"}
             doc_id = row["doc_id"]
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return {"ok": False, "error": "Доступ заблокирован политикой приватности (local_only)."}
 
             final_val = str(new_value).strip() if new_value is not None and str(new_value).strip() else row["value"]
             final_norm = normalize_tag_value(row["tag_type"], final_val)
             final_note = note if note is not None else row["note"]
             verified_by = actor if status in {"verified", "rejected"} else row["verified_by"]
 
-            # Avoid UNIQUE collision if edited value already exists on same (doc_id, page_num, table_idx, tag_type)
             dup = conn.execute(
                 """
                 SELECT id FROM document_tags
@@ -2781,12 +3939,16 @@ class HarnessDB:
                 ).fetchone()
                 if not still_active:
                     rel_type = f"shared_{row['tag_type']}"
+                    # Mark derived auto relations as rejected tombstones so re-scans never recreate them
                     conn.execute(
                         """
-                        DELETE FROM relations
-                        WHERE relation_type = ? AND shared_value = ? AND (source_doc_id = ? OR target_doc_id = ?)
+                        UPDATE relations
+                        SET status = 'rejected', verified_by = ?, updated_at = ?
+                        WHERE relation_type = ? AND shared_value = ?
+                          AND (source_doc_id = ? OR target_doc_id = ?)
+                          AND COALESCE(status, 'auto') != 'verified'
                         """,
-                        (rel_type, row["normalized_value"], doc_id, doc_id),
+                        (actor, now, rel_type, row["normalized_value"], doc_id, doc_id),
                     )
             else:
                 self._build_relations_for_tag(conn, doc_id, row["tag_type"], final_norm, now)
@@ -2807,55 +3969,77 @@ class HarnessDB:
         actor: str = "system",
         allow_local_only: bool = True,
     ) -> dict[str, int]:
-        """Re-apply current tag rules across existing documents & tables and flag stale auto tags."""
+        """Batch-loaded re-application of tag rules across documents (<1s on 1000+ docs)."""
+        _ = allow_local_only
         tag_defs = self.list_tag_definitions()
-        with self._connect() as conn:
-            if doc_id:
-                if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                    return {"documents_checked": 0, "added": 0, "flagged_needs_review": 0, "new_relations": 0}
-                doc_rows = conn.execute("SELECT doc_id FROM documents WHERE doc_id = ?", (doc_id,)).fetchall()
-            elif allow_local_only:
-                doc_rows = conn.execute("SELECT doc_id FROM documents").fetchall()
-            else:
-                doc_rows = conn.execute("SELECT doc_id FROM documents WHERE privacy_level != 'local_only'").fetchall()
-            doc_ids = [r["doc_id"] for r in doc_rows]
-
+        linkable_cache = {td["tag_type"]: bool(td.get("is_linkable", td.get("link_documents", True))) for td in tag_defs}
+        now = _utc_now()
         checked = 0
         total_added = 0
         total_flagged = 0
         total_rels = 0
-        for did in doc_ids:
-            with self._connect() as conn:
-                pages = conn.execute(
-                    "SELECT page_num, text FROM pages WHERE doc_id = ? ORDER BY page_num ASC", (did,)
+
+        with self._connect() as conn:
+            if doc_id:
+                doc_ids = [r["doc_id"] for r in conn.execute("SELECT doc_id FROM documents WHERE doc_id = ?", (doc_id,)).fetchall()]
+                pages_all = conn.execute("SELECT doc_id, page_num, text FROM pages WHERE doc_id = ? ORDER BY page_num ASC", (doc_id,)).fetchall()
+                tables_all = conn.execute(
+                    "SELECT doc_id, page_num, table_idx, markdown, csv_text FROM tables_data WHERE doc_id = ? ORDER BY page_num ASC, table_idx ASC",
+                    (doc_id,),
                 ).fetchall()
-                tables = conn.execute(
-                    "SELECT page_num, table_idx, markdown, csv_text FROM tables_data WHERE doc_id = ? ORDER BY page_num ASC, table_idx ASC",
-                    (did,),
+                tags_all = conn.execute(
+                    "SELECT id, doc_id, page_num, table_idx, tag_type, normalized_value, status, source FROM document_tags WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchall()
+            else:
+                doc_ids = [r["doc_id"] for r in conn.execute("SELECT doc_id FROM documents").fetchall()]
+                pages_all = conn.execute("SELECT doc_id, page_num, text FROM pages ORDER BY doc_id, page_num ASC").fetchall()
+                tables_all = conn.execute(
+                    "SELECT doc_id, page_num, table_idx, markdown, csv_text FROM tables_data ORDER BY doc_id, page_num ASC, table_idx ASC"
+                ).fetchall()
+                tags_all = conn.execute(
+                    "SELECT id, doc_id, page_num, table_idx, tag_type, normalized_value, status, source FROM document_tags"
                 ).fetchall()
 
-            tables_by_page: dict[int, list[dict[str, Any]]] = {}
-            for t in tables:
-                tables_by_page.setdefault(int(t["page_num"]), []).append(dict(t))
+            pages_by_doc: dict[str, list[sqlite3.Row]] = {}
+            for p in pages_all:
+                pages_by_doc.setdefault(p["doc_id"], []).append(p)
+            tables_by_doc_page: dict[str, dict[int, list[dict[str, Any]]]] = {}
+            for t in tables_all:
+                tables_by_doc_page.setdefault(t["doc_id"], {}).setdefault(int(t["page_num"]), []).append(dict(t))
+            tags_by_doc: dict[str, list[dict[str, Any]]] = {}
+            for tg in tags_all:
+                tags_by_doc.setdefault(tg["doc_id"], []).append(dict(tg))
 
-            extracted: list[dict[str, Any]] = []
-            for p in pages:
-                p_num = int(p["page_num"])
-                base_ents = extract_entities(p["text"], p_num)
-                extracted.extend(
-                    extract_dynamic_tags_from_page_and_tables(
-                        p_num,
-                        p["text"],
-                        tables_by_page.get(p_num, []),
-                        tag_defs,
-                        base_entities=base_ents,
+            for did in doc_ids:
+                tmap = tables_by_doc_page.get(did, {})
+                extracted: list[dict[str, Any]] = []
+                for p in pages_by_doc.get(did, []):
+                    p_num = int(p["page_num"])
+                    base_ents = extract_entities(p["text"], p_num)
+                    extracted.extend(
+                        extract_dynamic_tags_from_page_and_tables(
+                            p_num,
+                            p["text"],
+                            tmap.get(p_num, []),
+                            tag_defs,
+                            base_entities=base_ents,
+                        )
                     )
+                res = self._sync_extracted_tags_conn(
+                    conn,
+                    did,
+                    extracted,
+                    mark_missing_auto_for_review=mark_stale_needs_review,
+                    now=now,
+                    linkable_cache=linkable_cache,
+                    existing_rows=tags_by_doc.get(did, []),
                 )
-            res = self.sync_extracted_tags(did, extracted, mark_missing_auto_for_review=mark_stale_needs_review)
-            checked += 1
-            total_added += res["added"]
-            total_flagged += res["flagged_needs_review"]
-            total_rels += res["new_relations"]
+                checked += 1
+                total_added += res["added"]
+                total_flagged += res["flagged_needs_review"]
+                total_rels += res["new_relations"]
+            conn.commit()
 
         if checked > 0:
             self.log_history(
@@ -2870,6 +4054,7 @@ class HarnessDB:
                 },
             )
         return {
+            "ok": True,
             "documents_checked": checked,
             "added": total_added,
             "flagged_needs_review": total_flagged,
@@ -2888,30 +4073,25 @@ class HarnessDB:
         clear_vlm_flag: bool = True,
         actor: str = "external_agent",
         allow_local_only: bool = True,
+        embedder: Any = None,
     ) -> dict[str, Any]:
-        """Update transcribed Markdown for one page, re-index FTS5/vec/tables/entities/tags, and clear needs_vlm_ocr."""
+        """Update page markdown, re-index FTS5/trigram/chunks/vec/centroid/tables/entities/tags."""
+        _ = allow_local_only
         now = _utc_now()
-        blob = serialize_f32(embedding)
+        arr_emb = np.asarray(embedding, dtype=np.float32)
+        blob = serialize_f32(arr_emb)
         with self._connect() as conn:
-            doc = conn.execute("SELECT filename, topic, page_count FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            doc = conn.execute("SELECT filename, topic, doc_type, doc_date FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
             if not doc:
                 return {"ok": False, "error": f"Document {doc_id} not found"}
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return {"ok": False, "error": "Доступ заблокирован политикой приватности (local_only)."}
 
             filename = doc["filename"]
             topic = doc["topic"]
-            existing = conn.execute(
-                "SELECT id, needs_vlm_ocr FROM pages WHERE doc_id = ? AND page_num = ?",
-                (doc_id, page_num),
-            ).fetchone()
+            existing = conn.execute("SELECT id, needs_vlm_ocr FROM pages WHERE doc_id = ? AND page_num = ?", (doc_id, page_num)).fetchone()
             if existing:
                 page_id = int(existing["id"])
                 vlm_val = 0 if clear_vlm_flag else int(existing["needs_vlm_ocr"])
-                conn.execute(
-                    "UPDATE pages SET text = ?, embedding_blob = ?, needs_vlm_ocr = ? WHERE id = ?",
-                    (text, blob, vlm_val, page_id),
-                )
+                conn.execute("UPDATE pages SET text = ?, embedding_blob = ?, needs_vlm_ocr = ? WHERE id = ?", (text, blob, vlm_val, page_id))
             else:
                 vlm_val = 0 if clear_vlm_flag else 1
                 cur = conn.execute(
@@ -2925,10 +4105,7 @@ class HarnessDB:
                 conn.execute("INSERT INTO vec_pages (page_id, embedding) VALUES (?, ?)", (page_id, blob))
 
             conn.execute("DELETE FROM pages_fts WHERE doc_id = ? AND page_num = ?", (doc_id, page_num))
-            conn.execute(
-                "INSERT INTO pages_fts (doc_id, page_num, filename, topic, content) VALUES (?, ?, ?, ?, ?)",
-                (doc_id, page_num, filename, topic, text),
-            )
+            conn.execute("INSERT INTO pages_fts (doc_id, page_num, filename, topic, content) VALUES (?, ?, ?, ?, ?)", (doc_id, page_num, filename, topic, text))
             if self.trigram_enabled:
                 conn.execute("DELETE FROM pages_fts_trigram WHERE doc_id = ? AND page_num = ?", (doc_id, page_num))
                 conn.execute(
@@ -2936,49 +4113,71 @@ class HarnessDB:
                     (doc_id, page_num, filename, topic, text),
                 )
 
+            # Re-chunk this page so RAG search finds updated OCR transcription
+            old_cids = [r["id"] for r in conn.execute("SELECT id FROM chunks WHERE doc_id = ? AND page_num = ?", (doc_id, page_num)).fetchall()]
+            if self.vec_enabled and old_cids:
+                ph = ",".join("?" for _ in old_cids)
+                conn.execute(f"DELETE FROM vec_chunks WHERE chunk_id IN ({ph})", old_cids)
+            conn.execute("DELETE FROM chunks WHERE doc_id = ? AND page_num = ?", (doc_id, page_num))
+            conn.execute("DELETE FROM chunks_fts WHERE doc_id = ? AND page_num = ?", (doc_id, page_num))
+
+            new_chunks = build_parent_child_chunks(
+                [{"page_num": page_num, "text": text}],
+                filename=filename,
+                doc_type=doc["doc_type"] or "document",
+                topic=topic,
+                doc_date=doc["doc_date"] or "",
+            )
+            if new_chunks:
+                if embedder is not None:
+                    c_embs = embedder.embed_passages([c["header"] + "\n" + c["text"] for c in new_chunks])
+                else:
+                    c_embs = [arr_emb] * len(new_chunks)
+                for ch, c_emb in zip(new_chunks, c_embs):
+                    c_blob = serialize_f32(c_emb)
+                    ccur = conn.execute(
+                        "INSERT INTO chunks (doc_id, page_num, chunk_idx, header, text, parent_text, embedding_blob) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (doc_id, page_num, int(ch["chunk_idx"]), ch["header"], ch["text"], ch["parent_text"], c_blob),
+                    )
+                    cid = ccur.lastrowid
+                    conn.execute(
+                        "INSERT INTO chunks_fts (doc_id, page_num, chunk_idx, header, content) VALUES (?, ?, ?, ?, ?)",
+                        (doc_id, page_num, int(ch["chunk_idx"]), ch["header"], ch["text"]),
+                    )
+                    if self.vec_enabled and cid is not None:
+                        conn.execute("INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?, ?)", (cid, c_blob))
+
             conn.execute("DELETE FROM tables_data WHERE doc_id = ? AND page_num = ?", (doc_id, page_num))
             for tbl in tables:
                 conn.execute(
-                    """
-                    INSERT INTO tables_data (doc_id, page_num, table_idx, markdown, csv_text, row_count, col_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        doc_id,
-                        page_num,
-                        int(tbl["table_idx"]),
-                        tbl["markdown"],
-                        tbl["csv_text"],
-                        int(tbl["row_count"]),
-                        int(tbl["col_count"]),
-                    ),
+                    "INSERT INTO tables_data (doc_id, page_num, table_idx, markdown, csv_text, row_count, col_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (doc_id, page_num, int(tbl["table_idx"]), tbl["markdown"], tbl["csv_text"], int(tbl["row_count"]), int(tbl["col_count"])),
                 )
 
             conn.execute("DELETE FROM entities WHERE doc_id = ? AND page_num = ?", (doc_id, page_num))
             for ent in entities:
                 conn.execute(
-                    """
-                    INSERT INTO entities (doc_id, page_num, entity_type, value, normalized_value)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
+                    "INSERT INTO entities (doc_id, page_num, entity_type, value, normalized_value) VALUES (?, ?, ?, ?, ?)",
                     (doc_id, page_num, ent["entity_type"], ent["value"], ent["normalized_value"]),
                 )
 
-            all_pages = conn.execute(
-                "SELECT page_num, text FROM pages WHERE doc_id = ? ORDER BY page_num ASC", (doc_id,)
-            ).fetchall()
+            all_pages = conn.execute("SELECT page_num, text, embedding_blob FROM pages WHERE doc_id = ? ORDER BY page_num ASC", (doc_id,)).fetchall()
             outline: list[dict[str, Any]] = []
             md_parts: list[str] = []
+            vecs: list[np.ndarray] = []
             for p_row in all_pages:
                 p_n = int(p_row["page_num"])
                 p_txt = p_row["text"]
                 md_parts.append(f"<!-- Page {p_n} -->\n{p_txt}")
                 for m in HEADING_RE.finditer(p_txt):
                     outline.append({"level": len(m.group(1)), "title": m.group(2).strip(), "page": p_n})
+                if p_row["embedding_blob"]:
+                    vecs.append(deserialize_f32(p_row["embedding_blob"]))
 
+            c_blob = serialize_f32(_norm_centroid(vecs)) if vecs else blob
             conn.execute(
-                "UPDATE documents SET outline_json = ?, page_count = ?, updated_at = ? WHERE doc_id = ?",
-                (json.dumps(outline, ensure_ascii=False), len(all_pages), now, doc_id),
+                "UPDATE documents SET outline_json = ?, page_count = ?, centroid_blob = ?, updated_at = ? WHERE doc_id = ?",
+                (json.dumps(outline, ensure_ascii=False), len(all_pages), c_blob, now, doc_id),
             )
             conn.commit()
 
@@ -3008,7 +4207,7 @@ class HarnessDB:
         limit: int = 25,
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
-        """Generate regex from example (if needed) and preview matches across existing documents and tables without saving."""
+        _ = allow_local_only
         pat = (regex_pattern or "").strip()
         if not pat and (example or "").strip():
             pat = build_regex_from_example(example)
@@ -3016,56 +4215,35 @@ class HarnessDB:
         hints = [str(h).strip() for h in (table_column_hints or []) if str(h).strip()]
         if not pat and not hints:
             raise ValueError("Укажите пример значения, регулярное выражение или названия колонок таблиц.")
-
-        temp_def = [
-            {
-                "tag_type": "_preview",
-                "label": "Preview",
-                "regex_pattern": pat,
-                "table_column_hints": hints,
-                "is_builtin": False,
-            }
-        ]
+        temp_def = [{"tag_type": "_preview", "label": "Preview", "regex_pattern": pat, "table_column_hints": hints, "is_builtin": False}]
         samples: list[dict[str, Any]] = []
         matched_docs: set[str] = set()
         total_matches = 0
         with self._connect() as conn:
-            doc_sql = (
-                "SELECT doc_id, filename FROM documents"
-                if allow_local_only
-                else "SELECT doc_id, filename FROM documents WHERE privacy_level != 'local_only'"
-            )
-            doc_rows = conn.execute(doc_sql).fetchall()
-            for doc in doc_rows:
-                did = doc["doc_id"]
-                pages = conn.execute("SELECT page_num, text FROM pages WHERE doc_id = ? ORDER BY page_num ASC", (did,)).fetchall()
-                tables = conn.execute("SELECT page_num, table_idx, markdown, csv_text FROM tables_data WHERE doc_id = ?", (did,)).fetchall()
-                tables_by_page: dict[int, list[dict[str, Any]]] = {}
-                for t in tables:
-                    tables_by_page.setdefault(int(t["page_num"]), []).append(dict(t))
-                for p in pages:
-                    p_num = int(p["page_num"])
-                    hits = extract_dynamic_tags_from_page_and_tables(
-                        p_num,
-                        p["text"],
-                        tables_by_page.get(p_num, []),
-                        temp_def,
-                        base_entities=[],
-                    )
-                    if hits:
-                        matched_docs.add(did)
-                        total_matches += len(hits)
-                        for h in hits:
-                            if len(samples) < limit:
-                                samples.append(
-                                    {
-                                        "doc_id": did,
-                                        "filename": doc["filename"],
-                                        "page_num": h["page_num"],
-                                        "table_idx": h["table_idx"],
-                                        "value": h["value"],
-                                    }
-                                )
+            docs_map = {r["doc_id"]: r["filename"] for r in conn.execute("SELECT doc_id, filename FROM documents").fetchall()}
+            pages_all = conn.execute("SELECT doc_id, page_num, text FROM pages ORDER BY doc_id, page_num ASC").fetchall()
+            tables_all = conn.execute("SELECT doc_id, page_num, table_idx, markdown, csv_text FROM tables_data").fetchall()
+            t_map: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            for t in tables_all:
+                t_map.setdefault((t["doc_id"], int(t["page_num"])), []).append(dict(t))
+            for p in pages_all:
+                did = p["doc_id"]
+                p_num = int(p["page_num"])
+                hits = extract_dynamic_tags_from_page_and_tables(p_num, p["text"], t_map.get((did, p_num), []), temp_def, base_entities=[])
+                if hits:
+                    matched_docs.add(did)
+                    total_matches += len(hits)
+                    for h in hits:
+                        if len(samples) < limit:
+                            samples.append(
+                                {
+                                    "doc_id": did,
+                                    "filename": docs_map.get(did, did),
+                                    "page_num": h["page_num"],
+                                    "table_idx": h["table_idx"],
+                                    "value": h["value"],
+                                }
+                            )
         return {
             "ok": True,
             "generated_regex": pat,
@@ -3075,70 +4253,53 @@ class HarnessDB:
             "sample_matches": samples,
         }
 
-    def verify_all_document_tags(
-        self,
-        doc_id: str,
-        actor: str = "web_ui_user",
-        allow_local_only: bool = True,
-    ) -> dict[str, Any]:
-        """Batch-verify all pending/auto tags on a document."""
+    def verify_all_document_tags(self, doc_id: str, actor: str = "web_ui_user", allow_local_only: bool = True) -> dict[str, Any]:
+        _ = allow_local_only
         now = _utc_now()
         with self._connect() as conn:
-            doc = conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-            if not doc:
+            if not conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone():
                 return {"ok": False, "error": f"Document {doc_id} not found"}
-            if self._is_doc_blocked(conn, doc_id, allow_local_only):
-                return {"ok": False, "error": "Доступ заблокирован политикой приватности (local_only)."}
             cur = conn.execute(
-                """
-                UPDATE document_tags
-                SET status = 'verified', verified_by = ?, updated_at = ?
-                WHERE doc_id = ? AND status IN ('auto', 'proposed', 'needs_review')
-                """,
+                "UPDATE document_tags SET status = 'verified', verified_by = ?, updated_at = ? WHERE doc_id = ? AND status IN ('auto', 'proposed', 'needs_review')",
                 (actor, now, doc_id),
             )
             conn.commit()
             count = int(cur.rowcount or 0)
-        self.log_history(
-            event_type="tags_verified_all",
-            doc_id=doc_id,
-            actor=actor,
-            details={"verified_count": count},
-        )
+        self.log_history(event_type="tags_verified_all", doc_id=doc_id, actor=actor, details={"verified_count": count})
         return {"ok": True, "doc_id": doc_id, "verified_count": count}
 
-    def build_registry_rows(self, topic: str | None = None, allow_local_only: bool = True) -> list[dict[str, Any]]:
-        """Build consolidated active-document registry rows for CSV/XLSX export."""
+    def build_registry_rows(self, topic: str | None = None, allow_local_only: bool = True, include_subfolders: bool = True) -> list[dict[str, Any]]:
+        _ = allow_local_only
         with self._connect() as conn:
             sql = """
-                SELECT doc_id, filename, topic, quality_tier, page_count, summary, archive_path, updated_at,
+                SELECT doc_id, filename, topic, quality_tier, analysis_status, page_count, summary, archive_path, updated_at,
                        (SELECT COUNT(*) FROM tables_data td WHERE td.doc_id = documents.doc_id) AS table_count
-                FROM documents
-                WHERE is_active = 1
+                FROM documents WHERE is_active = 1
             """
             params: list[Any] = []
             if topic:
-                sql += " AND topic = ?"
-                params.append(topic)
-            if not allow_local_only:
-                sql += " AND privacy_level != 'local_only'"
+                norm_t, _, _ = normalize_folder_path(topic)
+                if include_subfolders:
+                    sql += " AND (topic = ? OR topic LIKE ?)"
+                    params.extend([norm_t, f"{norm_t}/%"])
+                else:
+                    sql += " AND topic = ?"
+                    params.append(norm_t)
             sql += " ORDER BY updated_at DESC"
             docs = conn.execute(sql, params).fetchall()
+            tags_by_doc: dict[str, list[sqlite3.Row]] = {}
+            for tg in conn.execute("SELECT doc_id, tag_type, value FROM document_tags WHERE status != 'rejected' ORDER BY tag_type, page_num").fetchall():
+                tags_by_doc.setdefault(tg["doc_id"], []).append(tg)
 
             rows_out: list[dict[str, Any]] = []
+            known = {"date", "doc_number", "counterparty", "inn", "phone", "money", "sku"}
             for d in docs:
                 did = d["doc_id"]
-                tags = conn.execute(
-                    "SELECT tag_type, value FROM document_tags WHERE doc_id = ? AND status != 'rejected' ORDER BY tag_type, page_num",
-                    (did,),
-                ).fetchall()
                 buckets: dict[str, list[str]] = {}
-                for t in tags:
+                for t in tags_by_doc.get(did, []):
                     vals = buckets.setdefault(t["tag_type"], [])
                     if t["value"] not in vals:
                         vals.append(t["value"])
-
-                known = {"date", "doc_number", "counterparty", "inn", "phone", "money", "sku"}
                 other_parts = [f"{k}: {', '.join(v)}" for k, v in buckets.items() if k not in known]
                 rows_out.append(
                     {
@@ -3146,6 +4307,7 @@ class HarnessDB:
                         "filename": d["filename"],
                         "topic": d["topic"],
                         "quality_tier": d["quality_tier"],
+                        "analysis_status": d["analysis_status"] or "raw",
                         "page_count": int(d["page_count"]),
                         "table_count": int(d["table_count"]),
                         "dates": "; ".join(buckets.get("date", [])),
@@ -3162,8 +4324,19 @@ class HarnessDB:
                 )
             return rows_out
 
-    def check_integrity(self, root_dir: Path | None = None) -> dict[str, Any]:
-        """Run SQLite PRAGMA integrity_check/foreign_key_check, index parity counts, and disk artifact checks."""
+    # ------------------------------------------------------------------
+    # Integrity, Reconcile & Encrypted Artifact Verification
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _artifact_exists(target: Path, *, may_be_encrypted: bool) -> bool:
+        if target.is_file():
+            return True
+        if may_be_encrypted and target.with_name(target.name + ".enc").is_file():
+            return True
+        return False
+
+    def check_integrity(self, root_dir: Path | None = None, *, encrypt_vault: bool | None = None) -> dict[str, Any]:
         with self._connect() as conn:
             integ = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
             fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -3171,34 +4344,28 @@ class HarnessDB:
             pages_cnt = int(conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0])
             fts_cnt = int(conn.execute("SELECT COUNT(*) FROM pages_fts").fetchone()[0])
             tri_cnt = int(conn.execute("SELECT COUNT(*) FROM pages_fts_trigram").fetchone()[0]) if self.trigram_enabled else pages_cnt
-            vec_cnt: int | None = None
-            if self.vec_enabled:
-                vec_cnt = int(conn.execute("SELECT COUNT(*) FROM vec_pages").fetchone()[0])
+            vec_cnt = int(conn.execute("SELECT COUNT(*) FROM vec_pages").fetchone()[0]) if self.vec_enabled else None
 
             missing_files: list[str] = []
             if root_dir is not None:
                 root_res = root_dir.resolve()
-                doc_rows = conn.execute(
-                    "SELECT doc_id, filename, archive_path, md_path, json_path FROM documents"
-                ).fetchall()
-                for row in doc_rows:
+                enc_mode = (self._session() is not None) if encrypt_vault is None else bool(encrypt_vault)
+                for row in conn.execute("SELECT doc_id, filename, archive_path, md_path, json_path FROM documents").fetchall():
                     for key in ("archive_path", "md_path", "json_path"):
-                        rel = str(row[key] or "").strip()
+                        rel = _portable_rel_str(row[key] or "")
                         if not rel:
                             continue
                         p = Path(rel)
                         target = p if p.is_absolute() else (root_res / p).resolve()
-                        if not target.is_file():
+                        check_enc = key in {"md_path", "json_path"} or enc_mode
+                        if not self._artifact_exists(target, may_be_encrypted=check_enc):
                             missing_files.append(f"{row['filename']}:{key}")
 
-                shot_rows = conn.execute(
-                    "SELECT doc_id, page_num, screenshot_path FROM pages WHERE screenshot_path != ''"
-                ).fetchall()
-                for srow in shot_rows:
-                    rel = str(srow["screenshot_path"] or "").strip()
+                for srow in conn.execute("SELECT doc_id, page_num, screenshot_path FROM pages WHERE screenshot_path != ''").fetchall():
+                    rel = _portable_rel_str(srow["screenshot_path"] or "")
                     p = Path(rel)
                     target = p if p.is_absolute() else (root_res / p).resolve()
-                    if not target.is_file():
+                    if not self._artifact_exists(target, may_be_encrypted=True):
                         missing_files.append(f"{str(srow['doc_id'])[:8]}:p{srow['page_num']}.png")
 
         parity_ok = (pages_cnt == fts_cnt) and (not self.trigram_enabled or pages_cnt == tri_cnt) and (vec_cnt is None or vec_cnt == pages_cnt)
@@ -3216,31 +4383,137 @@ class HarnessDB:
             "missing_files": missing_files,
         }
 
+    def reconcile_archive(self, cfg: HarnessConfig) -> dict[str, Any]:
+        """Audit & repair DB-vs-filesystem sync across archive/, originals/, parsed/, and folders."""
+        root_res = cfg.root_dir.resolve()
+        arch_res = cfg.archive_dir.resolve()
+        parsed_res = cfg.parsed_dir.resolve()
+        now = _utc_now()
+
+        missing_archive: list[dict[str, str]] = []
+        missing_original: list[dict[str, str]] = []
+        missing_parsed: list[dict[str, str]] = []
+        tracked_archive_files: set[Path] = set()
+        tracked_doc_ids: set[str] = set()
+        repaired_paths = 0
+        folders_synced = 0
+
+        with self._connect() as conn:
+            docs = conn.execute(
+                "SELECT doc_id, filename, topic, archive_path, original_path, md_path, json_path FROM documents"
+            ).fetchall()
+            for r in docs:
+                did = r["doc_id"]
+                tracked_doc_ids.add(did)
+                norm_t, _, _ = normalize_folder_path(r["topic"] or cfg.default_topic)
+                if not conn.execute("SELECT 1 FROM folders WHERE path = ?", (norm_t,)).fetchone():
+                    self._ensure_folder_in_conn(conn, norm_t, created_by="reconcile", now=now)
+                    folders_synced += 1
+
+                arch_rel = _portable_rel_str(r["archive_path"] or "")
+                arch_abs = (root_res / arch_rel).resolve() if arch_rel else Path("")
+                if not arch_abs or not arch_abs.is_file():
+                    # Try finding file by filename or doc_id prefix in archive/
+                    found: Path | None = None
+                    if arch_res.is_dir():
+                        cand = next((p for p in arch_res.rglob(r["filename"]) if p.is_file() and "_duplicates" not in p.parts), None)
+                        if cand is None:
+                            cand = next((p for p in arch_res.rglob(f"*{did[:8]}*") if p.is_file()), None)
+                        if cand is not None:
+                            found = cand.resolve()
+                    if found is not None:
+                        new_rel = found.relative_to(root_res).as_posix()
+                        conn.execute("UPDATE documents SET archive_path = ?, updated_at = ? WHERE doc_id = ?", (new_rel, now, did))
+                        tracked_archive_files.add(found)
+                        repaired_paths += 1
+                    else:
+                        missing_archive.append({"doc_id": did, "filename": r["filename"], "expected": arch_rel})
+                else:
+                    tracked_archive_files.add(arch_abs)
+
+                orig_rel = _portable_rel_str(r["original_path"] or "")
+                if orig_rel:
+                    orig_abs = (root_res / orig_rel).resolve()
+                    if not orig_abs.is_file():
+                        missing_original.append({"doc_id": did, "filename": r["filename"], "expected": orig_rel})
+
+                for key in ("md_path", "json_path"):
+                    prel = _portable_rel_str(r[key] or "")
+                    if prel:
+                        pabs = (root_res / prel).resolve()
+                        if not self._artifact_exists(pabs, may_be_encrypted=True):
+                            missing_parsed.append({"doc_id": did, "field": key, "expected": prel})
+            conn.commit()
+
+        orphan_archive: list[str] = []
+        if arch_res.is_dir():
+            for f in arch_res.rglob("*"):
+                if not f.is_file():
+                    continue
+                if "_duplicates" in f.parts or f.name.startswith("."):
+                    continue
+                if f.resolve() not in tracked_archive_files:
+                    orphan_archive.append(f.relative_to(root_res).as_posix())
+
+        orphan_parsed: list[str] = []
+        if parsed_res.is_dir():
+            for f in parsed_res.iterdir():
+                if not f.is_file() or f.name.startswith("."):
+                    continue
+                base_name = f.name[:-4] if f.name.endswith(".enc") else f.name
+                stem_id = Path(base_name).stem.split("_p")[0]
+                if stem_id and len(stem_id) >= 32 and stem_id not in tracked_doc_ids:
+                    orphan_parsed.append(f.name)
+
+        integrity = self.check_integrity(cfg.root_dir, encrypt_vault=cfg.encrypt_vault)
+        return {
+            "ok": len(missing_archive) == 0 and bool(integrity.get("ok")),
+            "documents_checked": len(tracked_doc_ids),
+            "repaired_paths": repaired_paths,
+            "folders_synced": folders_synced,
+            "missing_archive": missing_archive,
+            "missing_original": missing_original,
+            "missing_parsed": missing_parsed,
+            "orphan_archive_files": orphan_archive,
+            "orphan_parsed_files": orphan_parsed,
+            "integrity": integrity,
+        }
+
+    # ------------------------------------------------------------------
+    # Knowledge Graph Visualization Data & Bulk Export Helper
+    # ------------------------------------------------------------------
+
     def get_graph_data(
         self,
         *,
         topic: str | None = None,
+        include_subfolders: bool = True,
         relation_type: str | None = None,
         allow_local_only: bool = True,
         limit_nodes: int = 120,
         include_entities: bool = False,
         include_topics: bool = False,
         hide_semantic: bool = False,
+        include_proposed: bool = False,
+        status_filter: str | None = None,
     ) -> dict[str, Any]:
-        """Build deduplicated multi-layer nodes (documents, entities, topics) and edges for Web UI."""
+        """Build multi-layer nodes and deduplicated edges respecting relation verification status."""
+        _ = allow_local_only
         with self._connect() as conn:
             sql = """
                 SELECT doc_id, filename, topic, summary, page_count, quality_tier,
-                       is_active, superseded_by, privacy_level
-                FROM documents
-                WHERE 1=1
+                       analysis_status, recheck_requested, is_active, superseded_by
+                FROM documents WHERE 1=1
             """
             params: list[Any] = []
             if topic:
-                sql += " AND topic = ?"
-                params.append(topic)
-            if not allow_local_only:
-                sql += " AND privacy_level != 'local_only'"
+                norm_t, _, _ = normalize_folder_path(topic)
+                if include_subfolders:
+                    sql += " AND (topic = ? OR topic LIKE ?)"
+                    params.extend([norm_t, f"{norm_t}/%"])
+                else:
+                    sql += " AND topic = ?"
+                    params.append(norm_t)
             sql += " ORDER BY is_active DESC, updated_at DESC LIMIT ?"
             params.append(max(1, int(limit_nodes)))
             doc_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -3248,53 +4521,35 @@ class HarnessDB:
             by_id = {r["doc_id"]: r for r in doc_rows}
 
             rel_rows = conn.execute(
-                "SELECT source_doc_id, target_doc_id, relation_type, shared_value, confidence FROM relations ORDER BY id ASC"
+                """
+                SELECT id, source_doc_id, target_doc_id, relation_type, shared_value, confidence,
+                       COALESCE(status, 'auto') AS status, COALESCE(source, 'system') AS source,
+                       COALESCE(verified_by, '') AS verified_by, COALESCE(evidence_note, '') AS evidence_note
+                FROM relations
+                WHERE COALESCE(status, 'auto') != 'rejected'
+                ORDER BY id ASC
+                """
             ).fetchall()
             raw_relations_total = len(rel_rows)
-            mem_counts = {
-                r["doc_id"]: int(r["c"])
-                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM memory_log WHERE doc_id != '' GROUP BY doc_id").fetchall()
-            }
-            ev_counts = {
-                r["doc_id"]: int(r["c"])
-                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM events WHERE doc_id != '' GROUP BY doc_id").fetchall()
-            }
-            ent_counts = {
-                r["doc_id"]: int(r["c"])
-                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM entities GROUP BY doc_id").fetchall()
-            }
-            tag_counts = {
-                r["doc_id"]: int(r["c"])
-                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM document_tags WHERE status != 'rejected' GROUP BY doc_id").fetchall()
-            }
-            tbl_counts = {
-                r["doc_id"]: int(r["c"])
-                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM tables_data GROUP BY doc_id").fetchall()
-            }
-            todo_counts = {
-                r["doc_id"]: int(r["c"])
-                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM todo_items WHERE doc_id != '' AND done = 0 GROUP BY doc_id").fetchall()
-            }
+
+            mem_counts = {r["doc_id"]: int(r["c"]) for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM memory_log WHERE doc_id != '' GROUP BY doc_id").fetchall()}
+            ev_counts = {r["doc_id"]: int(r["c"]) for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM events WHERE doc_id != '' GROUP BY doc_id").fetchall()}
+            ent_counts = {r["doc_id"]: int(r["c"]) for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM entities GROUP BY doc_id").fetchall()}
+            tag_counts = {r["doc_id"]: int(r["c"]) for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM document_tags WHERE status != 'rejected' GROUP BY doc_id").fetchall()}
+            tbl_counts = {r["doc_id"]: int(r["c"]) for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM tables_data GROUP BY doc_id").fetchall()}
+            todo_counts = {r["doc_id"]: int(r["c"]) for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM todo_items WHERE doc_id != '' AND done = 0 GROUP BY doc_id").fetchall()}
 
             ent_tag_rows: list[sqlite3.Row] = []
             tag_labels: dict[str, str] = {}
             if include_entities and node_ids:
-                tag_labels = {
-                    r["tag_type"]: str(r["label"])
-                    for r in conn.execute("SELECT tag_type, label FROM tag_definitions").fetchall()
-                }
+                tag_labels = {r["tag_type"]: str(r["label"]) for r in conn.execute("SELECT tag_type, label FROM tag_definitions").fetchall()}
                 ph = ",".join("?" for _ in node_ids)
                 ent_tag_rows = conn.execute(
                     f"""
                     SELECT DISTINCT doc_id, tag_type, value, normalized_value
                     FROM document_tags
-                    WHERE doc_id IN ({ph})
-                      AND status != 'rejected'
-                      AND tag_type IN (
-                        'inn', 'phone', 'email', 'iban', 'doc_number',
-                        'counterparty', 'organization', 'person',
-                        'case_number', 'tax_id_eu', 'cadastral_number', 'sku', 'project_code'
-                      )
+                    WHERE doc_id IN ({ph}) AND status != 'rejected'
+                      AND tag_type IN ('inn','phone','email','iban','doc_number','counterparty','organization','person','case_number','tax_id_eu','cadastral_number','sku','project_code')
                     ORDER BY doc_id, tag_type
                     """,
                     list(node_ids),
@@ -3306,28 +4561,35 @@ class HarnessDB:
         rel_types_all: set[str] = set()
         degree: dict[str, int] = {did: 0 for did in node_ids}
         edge_breakdown: dict[str, int] = {}
+        proposed_hidden = 0
 
         for r in rel_rows:
-            src = r["source_doc_id"]
-            dst = r["target_doc_id"]
+            src, dst = r["source_doc_id"], r["target_doc_id"]
             if src not in node_ids or dst not in node_ids or src == dst:
                 continue
+            rstatus = str(r["status"] or "auto")
             rtype = str(r["relation_type"])
             sval = str(r["shared_value"] or "")
             if rtype == "attachment_of":
                 src, dst, rtype = dst, src, "has_attachment"
+
+            if rstatus == "proposed":
+                proposed_hidden += 1
+                if not include_proposed and status_filter != "proposed":
+                    continue
+            if status_filter in {"verified", "auto", "proposed"} and rstatus != status_filter:
+                continue
+
             rel_types_all.add(rtype)
             if hide_semantic and rtype == "semantic_similar":
                 continue
             if relation_type and rtype != relation_type:
                 continue
             if rtype in directed_types:
-                key = (src, dst, rtype, sval)
-                u, v = src, dst
+                key, u, v = (src, dst, rtype, sval), src, dst
             else:
                 a, b = (src, dst) if src <= dst else (dst, src)
-                key = (a, b, rtype, sval)
-                u, v = a, b
+                key, u, v = (a, b, rtype, sval), a, b
             if key in seen:
                 continue
             seen.add(key)
@@ -3337,6 +4599,7 @@ class HarnessDB:
             edge_breakdown[cat] = edge_breakdown.get(cat, 0) + 1
             edges.append(
                 {
+                    "relation_id": r["id"],
                     "source": u,
                     "target": v,
                     "source_filename": by_id[u]["filename"],
@@ -3347,6 +4610,10 @@ class HarnessDB:
                     "shared_value": sval,
                     "directed": rtype in directed_types,
                     "confidence": float(r["confidence"]),
+                    "status": rstatus,
+                    "source_kind": r["source"],
+                    "verified_by": r["verified_by"],
+                    "evidence_note": r["evidence_note"],
                 }
             )
 
@@ -3360,9 +4627,11 @@ class HarnessDB:
                 "summary": r["summary"],
                 "page_count": int(r["page_count"]),
                 "quality_tier": r["quality_tier"],
+                "analysis_status": r["analysis_status"] or "raw",
+                "recheck_requested": bool(r["recheck_requested"]),
                 "is_active": bool(r["is_active"]),
                 "superseded_by": r["superseded_by"] or "",
-                "privacy_level": r["privacy_level"],
+                "privacy_level": "standard",
                 "degree": degree.get(r["doc_id"], 0),
                 "memory_count": mem_counts.get(r["doc_id"], 0),
                 "event_count": ev_counts.get(r["doc_id"], 0),
@@ -3383,23 +4652,13 @@ class HarnessDB:
                 val = str(er["value"] or "").strip()
                 if not norm or len(norm) < 3:
                     continue
-                bucket = ent_buckets.setdefault(
-                    (ttype, norm),
-                    {"tag_type": ttype, "value": val, "norm": norm, "docs": []},
-                )
-                if er["doc_id"] not in bucket["docs"]:
-                    bucket["docs"].append(er["doc_id"])
-
-            # Prioritize shared entities (>= 2 docs) first, then key identifiers, up to 40 entity hubs
+                b = ent_buckets.setdefault((ttype, norm), {"tag_type": ttype, "value": val, "norm": norm, "docs": []})
+                if er["doc_id"] not in b["docs"]:
+                    b["docs"].append(er["doc_id"])
             priority_types = {"inn": 0, "phone": 1, "doc_number": 2, "iban": 3, "email": 4, "counterparty": 5}
-            ranked_ents = sorted(
-                ent_buckets.values(),
-                key=lambda b: (-len(b["docs"]), priority_types.get(b["tag_type"], 9), b["value"]),
-            )[:40]
-            for b in ranked_ents:
+            for b in sorted(ent_buckets.values(), key=lambda x: (-len(x["docs"]), priority_types.get(x["tag_type"], 9), x["value"]))[:40]:
                 ent_id = f"ent:{b['tag_type']}:{b['norm']}"
                 tlabel = tag_labels.get(b["tag_type"], b["tag_type"])
-                all_priv = all(by_id[did]["privacy_level"] == "local_only" for did in b["docs"] if did in by_id)
                 nodes.append(
                     {
                         "id": ent_id,
@@ -3410,9 +4669,10 @@ class HarnessDB:
                         "summary": f"Реквизит «{b['value']}» встречается в {len(b['docs'])} док.",
                         "page_count": 0,
                         "quality_tier": b["tag_type"],
+                        "analysis_status": "verified_agent",
                         "is_active": True,
                         "superseded_by": "",
-                        "privacy_level": "local_only" if all_priv else "standard",
+                        "privacy_level": "standard",
                         "degree": len(b["docs"]),
                         "memory_count": 0,
                         "event_count": 0,
@@ -3426,6 +4686,7 @@ class HarnessDB:
                 for did in b["docs"]:
                     edges.append(
                         {
+                            "relation_id": 0,
                             "source": did,
                             "target": ent_id,
                             "source_filename": by_id[did]["filename"],
@@ -3436,6 +4697,10 @@ class HarnessDB:
                             "shared_value": b["value"],
                             "directed": False,
                             "confidence": 1.0,
+                            "status": "auto",
+                            "source_kind": "tag_hub",
+                            "verified_by": "",
+                            "evidence_note": "",
                         }
                     )
                     edge_breakdown["entity_hub"] = edge_breakdown.get("entity_hub", 0) + 1
@@ -3447,7 +4712,6 @@ class HarnessDB:
                 topics_map.setdefault(str(r["topic"] or "Разное"), []).append(r)
             for tname, tdocs in sorted(topics_map.items()):
                 tid = f"topic:{tname}"
-                all_priv = all(d["privacy_level"] == "local_only" for d in tdocs)
                 nodes.append(
                     {
                         "id": tid,
@@ -3458,9 +4722,10 @@ class HarnessDB:
                         "summary": f"Тематический раздел: {len(tdocs)} док.",
                         "page_count": sum(int(d["page_count"]) for d in tdocs),
                         "quality_tier": "topic",
+                        "analysis_status": "verified_agent",
                         "is_active": True,
                         "superseded_by": "",
-                        "privacy_level": "local_only" if all_priv else "standard",
+                        "privacy_level": "standard",
                         "degree": len(tdocs),
                         "memory_count": 0,
                         "event_count": 0,
@@ -3474,6 +4739,7 @@ class HarnessDB:
                 for d in tdocs:
                     edges.append(
                         {
+                            "relation_id": 0,
                             "source": d["doc_id"],
                             "target": tid,
                             "source_filename": d["filename"],
@@ -3484,6 +4750,10 @@ class HarnessDB:
                             "shared_value": tname,
                             "directed": False,
                             "confidence": 1.0,
+                            "status": "auto",
+                            "source_kind": "topic_hub",
+                            "verified_by": "",
+                            "evidence_note": "",
                         }
                     )
                     edge_breakdown["topic_hub"] = edge_breakdown.get("topic_hub", 0) + 1
@@ -3499,10 +4769,69 @@ class HarnessDB:
             "topic_node_count": topic_nodes_count,
             "edge_count": len(edges),
             "raw_relations_total": raw_relations_total,
+            "proposed_edge_count": proposed_hidden,
+        }
+
+    def get_bulk_export_data(self, limit: int = 5000) -> dict[str, Any]:
+        """Fetch documents, tags, relations, memories, notebooks, and todos in <=6 SQL queries for fast Obsidian export."""
+        with self._connect() as conn:
+            docs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT doc_id, filename, original_filename, topic, summary, page_count, quality_tier, analysis_status, is_active, md_path, updated_at FROM documents ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            ]
+            tags_by_doc: dict[str, list[dict[str, Any]]] = {}
+            for t in conn.execute(
+                """
+                SELECT t.doc_id, t.tag_type, COALESCE(td.label, t.tag_type) AS label, t.value, t.normalized_value, t.status
+                FROM document_tags t LEFT JOIN tag_definitions td ON td.tag_type = t.tag_type
+                WHERE t.status != 'rejected'
+                ORDER BY t.doc_id, t.tag_type
+                """
+            ).fetchall():
+                tags_by_doc.setdefault(t["doc_id"], []).append(dict(t))
+
+            rels_by_doc: dict[str, list[dict[str, Any]]] = {}
+            for r in conn.execute(
+                """
+                SELECT r.source_doc_id, r.target_doc_id, d.filename AS target_filename, r.relation_type, r.shared_value,
+                       COALESCE(r.status, 'auto') AS status
+                FROM relations r
+                JOIN documents d ON d.doc_id = r.target_doc_id
+                WHERE COALESCE(r.status, 'auto') != 'rejected'
+                ORDER BY r.source_doc_id, COALESCE(r.status, 'auto') = 'verified' DESC
+                """
+            ).fetchall():
+                rels_by_doc.setdefault(r["source_doc_id"], []).append(dict(r))
+
+            memories = [
+                dict(r)
+                for r in conn.execute("SELECT id, topic, doc_id, fact, author_agent, created_at FROM memory_log ORDER BY id DESC LIMIT 1000").fetchall()
+            ]
+            notebooks = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT n.*, COALESCE(d.filename, '') AS doc_filename FROM notebooks n LEFT JOIN documents d ON d.doc_id = n.doc_id ORDER BY n.pinned DESC, n.updated_at DESC LIMIT 500"
+                ).fetchall()
+            ]
+            todos = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT t.*, COALESCE(d.filename, '') AS doc_filename FROM todo_items t LEFT JOIN documents d ON d.doc_id = t.doc_id ORDER BY t.done ASC, t.due_date ASC LIMIT 2000"
+                ).fetchall()
+            ]
+        return {
+            "documents": docs,
+            "tags_by_doc": tags_by_doc,
+            "rels_by_doc": rels_by_doc,
+            "memories": memories,
+            "notebooks": notebooks,
+            "todos": todos,
         }
 
     def get_doc_paths_map(self, doc_ids: list[str]) -> dict[str, dict[str, Any]]:
-        """Batch-fetch archive/original path metadata for building evidence links without N+1 queries."""
         clean_ids = list(dict.fromkeys(str(did).strip() for did in doc_ids if str(did).strip()))
         if not clean_ids:
             return {}
@@ -3510,22 +4839,20 @@ class HarnessDB:
         with self._connect() as conn:
             for idx in range(0, len(clean_ids), 200):
                 batch = clean_ids[idx : idx + 200]
-                placeholders = ",".join("?" for _ in batch)
-                rows = conn.execute(
+                ph = ",".join("?" for _ in batch)
+                for r in conn.execute(
                     f"""
-                    SELECT doc_id, filename, original_filename, archive_path, original_path,
-                           doc_type, topic, doc_date, privacy_level
-                    FROM documents
-                    WHERE doc_id IN ({placeholders})
+                    SELECT doc_id, filename, original_filename, archive_path, original_path, doc_type, topic, doc_date, analysis_status
+                    FROM documents WHERE doc_id IN ({ph})
                     """,
                     batch,
-                ).fetchall()
-                for r in rows:
-                    out[r["doc_id"]] = dict(r)
+                ).fetchall():
+                    d = dict(r)
+                    d["privacy_level"] = "standard"
+                    out[r["doc_id"]] = d
         return out
 
     def prune_non_vlm_screenshots(self, root_dir: Path, parsed_dir: Path | None = None) -> dict[str, Any]:
-        """Remove cached PNGs for non-VLM pages while keeping active needs_vlm_ocr=1 screenshots."""
         root_res = root_dir.resolve()
         parsed_res = (parsed_dir or (root_res / "data" / "parsed")).resolve()
         deleted_files = 0
@@ -3534,40 +4861,36 @@ class HarnessDB:
         freed_bytes = 0
 
         with self._connect() as conn:
-            vlm_rows = conn.execute(
-                "SELECT screenshot_path FROM pages WHERE needs_vlm_ocr = 1 AND screenshot_path != ''"
-            ).fetchall()
             keep_abs: set[Path] = set()
-            for r in vlm_rows:
-                rel = str(r["screenshot_path"] or "").strip()
+            for r in conn.execute("SELECT screenshot_path FROM pages WHERE needs_vlm_ocr = 1 AND screenshot_path != ''").fetchall():
+                rel = _portable_rel_str(r["screenshot_path"] or "")
                 if rel:
                     p = Path(rel)
-                    keep_abs.add((p if p.is_absolute() else (root_res / p)).resolve())
-            kept_vlm = len(keep_abs)
+                    abs_p = (p if p.is_absolute() else (root_res / p)).resolve()
+                    keep_abs.add(abs_p)
+                    keep_abs.add(abs_p.with_name(abs_p.name + ".enc"))
+            kept_vlm = len(keep_abs) // 2
 
-            non_vlm_rows = conn.execute(
-                "SELECT id, screenshot_path FROM pages WHERE needs_vlm_ocr = 0 AND screenshot_path != ''"
-            ).fetchall()
-            for r in non_vlm_rows:
-                rel = str(r["screenshot_path"] or "").strip()
+            for r in conn.execute("SELECT id, screenshot_path FROM pages WHERE needs_vlm_ocr = 0 AND screenshot_path != ''").fetchall():
+                rel = _portable_rel_str(r["screenshot_path"] or "")
                 if rel:
                     p = Path(rel)
-                    target = (p if p.is_absolute() else (root_res / p)).resolve()
-                    if target.is_relative_to(parsed_res) and target.is_file() and target not in keep_abs:
-                        try:
-                            freed_bytes += target.stat().st_size
-                            target.unlink(missing_ok=True)
-                            deleted_files += 1
-                        except OSError:
-                            pass
+                    base_target = (p if p.is_absolute() else (root_res / p)).resolve()
+                    for cand in (base_target, base_target.with_name(base_target.name + ".enc")):
+                        if cand.is_relative_to(parsed_res) and cand.is_file() and cand not in keep_abs:
+                            try:
+                                freed_bytes += cand.stat().st_size
+                                cand.unlink(missing_ok=True)
+                                deleted_files += 1
+                            except OSError:
+                                pass
                 conn.execute("UPDATE pages SET screenshot_path = '' WHERE id = ?", (int(r["id"]),))
                 cleared_rows += 1
             conn.commit()
 
         if parsed_res.is_dir():
-            for png in parsed_res.glob("*_p*.png"):
-                rp = png.resolve()
-                if rp not in keep_abs:
+            for png in list(parsed_res.glob("*_p*.png")) + list(parsed_res.glob("*_p*.png.enc")):
+                if png.resolve() not in keep_abs:
                     try:
                         freed_bytes += png.stat().st_size
                         png.unlink(missing_ok=True)
@@ -3575,22 +4898,11 @@ class HarnessDB:
                     except OSError:
                         pass
 
-        self.log_history(
-            event_type="screenshots_pruned",
-            doc_id="",
-            actor="maintenance",
-            details={"deleted_files": deleted_files, "cleared_rows": cleared_rows, "kept_vlm": kept_vlm},
-        )
-        return {
-            "ok": True,
-            "deleted_files": deleted_files,
-            "cleared_rows": cleared_rows,
-            "kept_vlm_screenshots": kept_vlm,
-            "freed_bytes": freed_bytes,
-        }
+        self.log_history(event_type="screenshots_pruned", actor="maintenance", details={"deleted_files": deleted_files, "cleared_rows": cleared_rows, "kept_vlm": kept_vlm})
+        return {"ok": True, "deleted_files": deleted_files, "cleared_rows": cleared_rows, "kept_vlm_screenshots": kept_vlm, "freed_bytes": freed_bytes}
 
     # ------------------------------------------------------------------
-    # Notebooks & To-Do checklists (v2) with local_only privacy isolation
+    # To-Dos & Notebooks
     # ------------------------------------------------------------------
 
     def add_todo(
@@ -3607,71 +4919,31 @@ class HarnessDB:
         created_by: str = "user",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
+        _ = (privacy_level, allow_local_only)
         clean_title = (title or "").strip()
         if not clean_title:
             raise ValueError("Название задачи не может быть пустым")
         if priority not in {"low", "normal", "high"}:
             priority = "normal"
-        if privacy_level not in {"standard", "local_only"}:
-            raise ValueError("privacy_level must be 'standard' or 'local_only'")
         now = _utc_now()
-        final_privacy = privacy_level
         clean_doc_id = (doc_id or "").strip()
         nb_id = int(notebook_id or 0)
         with self._connect() as conn:
-            if clean_doc_id:
-                d_row = conn.execute("SELECT privacy_level FROM documents WHERE doc_id = ?", (clean_doc_id,)).fetchone()
-                if d_row and d_row["privacy_level"] == "local_only":
-                    if not allow_local_only:
-                        return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
-                    final_privacy = "local_only"
-            if nb_id:
-                n_row = conn.execute("SELECT privacy_level FROM notebooks WHERE id = ?", (nb_id,)).fetchone()
-                if n_row and n_row["privacy_level"] == "local_only":
-                    if not allow_local_only:
-                        return {"ok": False, "blocked": True, "error": "Блокнот помечен как local_only."}
-                    final_privacy = "local_only"
-            if not allow_local_only and final_privacy == "local_only":
-                return {"ok": False, "blocked": True, "error": "Создание local_only задач запрещено в cloud-safe MCP."}
-
             cur = conn.execute(
                 """
                 INSERT INTO todo_items
                 (title, done, priority, due_date, topic, notes, doc_id, notebook_id, privacy_level, created_by, completed_at, created_at, updated_at)
-                VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                VALUES (?, 0, ?, ?, ?, ?, ?, ?, 'standard', ?, '', ?, ?)
                 """,
-                (
-                    clean_title,
-                    priority,
-                    (due_date or "").strip(),
-                    (topic or "Задачи").strip(),
-                    (notes or "").strip(),
-                    clean_doc_id,
-                    nb_id,
-                    final_privacy,
-                    created_by,
-                    now,
-                    now,
-                ),
+                (clean_title, priority, (due_date or "").strip(), (topic or "Задачи").strip(), (notes or "").strip(), clean_doc_id, nb_id, created_by, now, now),
             )
             todo_id = int(cur.lastrowid or 0)
             conn.commit()
             row = conn.execute(
-                """
-                SELECT t.*, COALESCE(d.filename, '') AS doc_filename
-                FROM todo_items t
-                LEFT JOIN documents d ON d.doc_id = t.doc_id
-                WHERE t.id = ?
-                """,
+                "SELECT t.*, COALESCE(d.filename, '') AS doc_filename FROM todo_items t LEFT JOIN documents d ON d.doc_id = t.doc_id WHERE t.id = ?",
                 (todo_id,),
             ).fetchone()
-        self.log_history(
-            event_type="todo_created",
-            doc_id=clean_doc_id,
-            actor=created_by,
-            privacy_level=final_privacy,
-            details={"todo_id": todo_id, "title": clean_title[:120]},
-        )
+        self.log_history(event_type="todo_created", doc_id=clean_doc_id, actor=created_by, details={"todo_id": todo_id, "title": clean_title[:120]})
         return dict(row) if row else {"id": todo_id, "title": clean_title, "done": 0}
 
     def list_todos(
@@ -3681,10 +4953,12 @@ class HarnessDB:
         topic: str | None = None,
         doc_id: str | None = None,
         notebook_id: int | None = None,
+        query: str | None = None,
         privacy_level: str | None = None,
         allow_local_only: bool = True,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        _ = (privacy_level, allow_local_only)
         sql = """
             SELECT t.*, COALESCE(d.filename, '') AS doc_filename, COALESCE(n.title, '') AS notebook_title
             FROM todo_items t
@@ -3705,15 +4979,10 @@ class HarnessDB:
         if notebook_id:
             sql += " AND t.notebook_id = ?"
             params.append(int(notebook_id))
-        if not allow_local_only:
-            sql += (
-                " AND COALESCE(t.privacy_level, 'standard') != 'local_only'"
-                " AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
-                " AND COALESCE(n.privacy_level, 'standard') != 'local_only'"
-            )
-        elif privacy_level in {"standard", "local_only"}:
-            sql += " AND COALESCE(t.privacy_level, 'standard') = ?"
-            params.append(privacy_level)
+        if query and query.strip():
+            qpat = f"%{query.strip().lower()}%"
+            sql += " AND (lower(t.title) LIKE ? OR lower(t.notes) LIKE ?)"
+            params.extend([qpat, qpat])
         sql += " ORDER BY t.done ASC, CASE t.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, t.due_date ASC, t.updated_at DESC LIMIT ?"
         params.append(max(1, int(limit)))
         with self._connect() as conn:
@@ -3734,17 +5003,12 @@ class HarnessDB:
         actor: str = "user",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
+        _ = (privacy_level, allow_local_only)
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM todo_items WHERE id = ?", (todo_id,)).fetchone()
             if not row:
                 return {"ok": False, "error": f"Задача {todo_id} не найдена"}
-            if not allow_local_only and (
-                row["privacy_level"] == "local_only"
-                or (row["doc_id"] and self._is_doc_blocked(conn, row["doc_id"], False))
-            ):
-                return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
-
             new_title = title.strip() if (title is not None and title.strip()) else row["title"]
             new_done = (1 if done else 0) if done is not None else int(row["done"])
             new_prio = priority if priority in {"low", "normal", "high"} else row["priority"]
@@ -3752,48 +5016,31 @@ class HarnessDB:
             new_topic = (topic.strip() or "Задачи") if topic is not None else row["topic"]
             new_notes = notes.strip() if notes is not None else row["notes"]
             new_doc_id = doc_id.strip() if doc_id is not None else row["doc_id"]
-            new_priv = privacy_level if privacy_level in {"standard", "local_only"} else row["privacy_level"]
-            if new_doc_id and self._is_doc_blocked(conn, new_doc_id, False):
-                if not allow_local_only:
-                    return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
-                new_priv = "local_only"
             completed_at = now if (new_done == 1 and int(row["done"]) == 0) else ("" if new_done == 0 else row["completed_at"])
 
             conn.execute(
                 """
                 UPDATE todo_items
                 SET title = ?, done = ?, priority = ?, due_date = ?, topic = ?, notes = ?,
-                    doc_id = ?, privacy_level = ?, completed_at = ?, updated_at = ?
+                    doc_id = ?, privacy_level = 'standard', completed_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_title, new_done, new_prio, new_due, new_topic, new_notes, new_doc_id, new_priv, completed_at, now, todo_id),
+                (new_title, new_done, new_prio, new_due, new_topic, new_notes, new_doc_id, completed_at, now, todo_id),
             )
             conn.commit()
             updated = conn.execute(
-                """
-                SELECT t.*, COALESCE(d.filename, '') AS doc_filename
-                FROM todo_items t
-                LEFT JOIN documents d ON d.doc_id = t.doc_id
-                WHERE t.id = ?
-                """,
+                "SELECT t.*, COALESCE(d.filename, '') AS doc_filename FROM todo_items t LEFT JOIN documents d ON d.doc_id = t.doc_id WHERE t.id = ?",
                 (todo_id,),
             ).fetchone()
-        self.log_history(
-            event_type="todo_updated",
-            doc_id=new_doc_id,
-            actor=actor,
-            privacy_level=new_priv,
-            details={"todo_id": todo_id, "done": bool(new_done)},
-        )
+        self.log_history(event_type="todo_updated", doc_id=new_doc_id, actor=actor, details={"todo_id": todo_id, "done": bool(new_done)})
         return {"ok": True, "todo": dict(updated) if updated else {}}
 
     def delete_todo(self, todo_id: int, *, actor: str = "user", allow_local_only: bool = True) -> dict[str, Any]:
+        _ = allow_local_only
         with self._connect() as conn:
-            row = conn.execute("SELECT privacy_level, doc_id FROM todo_items WHERE id = ?", (todo_id,)).fetchone()
+            row = conn.execute("SELECT 1 FROM todo_items WHERE id = ?", (todo_id,)).fetchone()
             if not row:
                 return {"ok": False, "error": "Задача не найдена"}
-            if not allow_local_only and row["privacy_level"] == "local_only":
-                return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
             conn.execute("DELETE FROM todo_items WHERE id = ?", (todo_id,))
             conn.commit()
         self.log_history(event_type="todo_deleted", actor=actor, details={"todo_id": todo_id})
@@ -3813,8 +5060,7 @@ class HarnessDB:
         created_by: str = "user",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
-        if privacy_level not in {"standard", "local_only"}:
-            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        _ = (privacy_level, allow_local_only)
         now = _utc_now()
         clean_doc_id = (doc_id or "").strip()
         with self._connect() as conn:
@@ -3822,8 +5068,6 @@ class HarnessDB:
                 existing = conn.execute("SELECT * FROM notebooks WHERE id = ?", (int(notebook_id),)).fetchone()
                 if not existing:
                     return {"ok": False, "error": f"Блокнот {notebook_id} не найден"}
-                if not allow_local_only and existing["privacy_level"] == "local_only":
-                    return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
                 new_title = title.strip() or existing["title"]
                 new_topic = topic.strip() or existing["topic"]
                 if append and content.strip():
@@ -3833,65 +5077,29 @@ class HarnessDB:
                     new_content = content if content != "" or not append else existing["content"]
                 new_doc = clean_doc_id if doc_id != "" else existing["doc_id"]
                 new_pinned = (1 if pinned else 0) if pinned is not None else int(existing["pinned"])
-                new_priv = privacy_level if privacy_level in {"standard", "local_only"} else existing["privacy_level"]
-                if new_doc and self._is_doc_blocked(conn, new_doc, False):
-                    if not allow_local_only:
-                        return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
-                    new_priv = "local_only"
                 conn.execute(
-                    """
-                    UPDATE notebooks
-                    SET title = ?, topic = ?, content = ?, doc_id = ?, pinned = ?, privacy_level = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_title, new_topic, new_content, new_doc, new_pinned, new_priv, now, int(notebook_id)),
+                    "UPDATE notebooks SET title = ?, topic = ?, content = ?, doc_id = ?, pinned = ?, privacy_level = 'standard', updated_at = ? WHERE id = ?",
+                    (new_title, new_topic, new_content, new_doc, new_pinned, now, int(notebook_id)),
                 )
                 conn.commit()
                 nb_id = int(notebook_id)
                 ev_type = "notebook_updated"
             else:
                 clean_title = (title or "").strip() or "Новый блокнот"
-                final_priv = privacy_level
-                if clean_doc_id and self._is_doc_blocked(conn, clean_doc_id, False):
-                    if not allow_local_only:
-                        return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
-                    final_priv = "local_only"
-                if not allow_local_only and final_priv == "local_only":
-                    return {"ok": False, "blocked": True, "error": "Создание local_only блокнотов запрещено в cloud-safe MCP."}
                 cur = conn.execute(
-                    """
-                    INSERT INTO notebooks
-                    (title, topic, content, doc_id, pinned, privacy_level, created_by, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        clean_title,
-                        (topic or "Заметки").strip(),
-                        content or "",
-                        clean_doc_id,
-                        1 if pinned else 0,
-                        final_priv,
-                        created_by,
-                        now,
-                        now,
-                    ),
+                    "INSERT INTO notebooks (title, topic, content, doc_id, pinned, privacy_level, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'standard', ?, ?, ?)",
+                    (clean_title, (topic or "Заметки").strip(), content or "", clean_doc_id, 1 if pinned else 0, created_by, now, now),
                 )
                 nb_id = int(cur.lastrowid or 0)
                 conn.commit()
                 ev_type = "notebook_created"
                 new_doc = clean_doc_id
-                new_priv = final_priv
 
             row = conn.execute(
-                """
-                SELECT n.*, COALESCE(d.filename, '') AS doc_filename
-                FROM notebooks n
-                LEFT JOIN documents d ON d.doc_id = n.doc_id
-                WHERE n.id = ?
-                """,
+                "SELECT n.*, COALESCE(d.filename, '') AS doc_filename FROM notebooks n LEFT JOIN documents d ON d.doc_id = n.doc_id WHERE n.id = ?",
                 (nb_id,),
             ).fetchone()
-        self.log_history(event_type=ev_type, doc_id=new_doc, actor=created_by, privacy_level=new_priv, details={"notebook_id": nb_id})
+        self.log_history(event_type=ev_type, doc_id=new_doc, actor=created_by, details={"notebook_id": nb_id})
         return {"ok": True, "notebook": dict(row) if row else {}}
 
     def list_notebooks(
@@ -3904,6 +5112,7 @@ class HarnessDB:
         allow_local_only: bool = True,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        _ = (privacy_level, allow_local_only)
         sql = """
             SELECT n.*, COALESCE(d.filename, '') AS doc_filename
             FROM notebooks n
@@ -3921,40 +5130,26 @@ class HarnessDB:
             q = f"%{query.strip().lower()}%"
             sql += " AND (lower(n.title) LIKE ? OR lower(n.content) LIKE ?)"
             params.extend([q, q])
-        if not allow_local_only:
-            sql += " AND COALESCE(n.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
-        elif privacy_level in {"standard", "local_only"}:
-            sql += " AND COALESCE(n.privacy_level, 'standard') = ?"
-            params.append(privacy_level)
         sql += " ORDER BY n.pinned DESC, n.updated_at DESC LIMIT ?"
         params.append(max(1, int(limit)))
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def get_notebook(self, notebook_id: int, *, allow_local_only: bool = True) -> dict[str, Any] | None:
+        _ = allow_local_only
         with self._connect() as conn:
             row = conn.execute(
-                """
-                SELECT n.*, COALESCE(d.filename, '') AS doc_filename
-                FROM notebooks n
-                LEFT JOIN documents d ON d.doc_id = n.doc_id
-                WHERE n.id = ?
-                """,
+                "SELECT n.*, COALESCE(d.filename, '') AS doc_filename FROM notebooks n LEFT JOIN documents d ON d.doc_id = n.doc_id WHERE n.id = ?",
                 (int(notebook_id),),
             ).fetchone()
-            if not row:
-                return None
-            if not allow_local_only and row["privacy_level"] == "local_only":
-                return {"blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
-            return dict(row)
+            return dict(row) if row else None
 
     def delete_notebook(self, notebook_id: int, *, actor: str = "user", allow_local_only: bool = True) -> dict[str, Any]:
+        _ = allow_local_only
         with self._connect() as conn:
-            row = conn.execute("SELECT privacy_level FROM notebooks WHERE id = ?", (int(notebook_id),)).fetchone()
+            row = conn.execute("SELECT 1 FROM notebooks WHERE id = ?", (int(notebook_id),)).fetchone()
             if not row:
                 return {"ok": False, "error": "Блокнот не найден"}
-            if not allow_local_only and row["privacy_level"] == "local_only":
-                return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
             conn.execute("DELETE FROM notebooks WHERE id = ?", (int(notebook_id),))
             conn.commit()
         self.log_history(event_type="notebook_deleted", actor=actor, details={"notebook_id": notebook_id})

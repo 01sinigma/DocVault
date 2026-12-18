@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import zipfile
 from email.message import EmailMessage
 from pathlib import Path
@@ -37,16 +40,23 @@ def shared_embedder() -> LocalEmbedder:
 
 @pytest.fixture()
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_embedder: LocalEmbedder):
-    """Create an isolated HarnessConfig + DB + Parser + Embedder + LLMRouter inside tmp_path."""
+    """Create an isolated HarnessConfig + encrypted VaultSession + DB + Parser + Embedder inside tmp_path."""
+    from src.crypto_vault import close_vault_sessions, resolve_runtime_db_path
+    from src.runtime import get_model_manager
+
+    monkeypatch.setenv("HARNESS_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("HARNESS_MASTER_KEY", "pytest-docvault-key-2026")
+    get_model_manager().clear()
+
     cfg_path = tmp_path / "config.toml"
-    shutil.copy2(REPO_ROOT / "config.toml", cfg_path)
+    shutil.copy2(REPO_ROOT / "config.default.toml", cfg_path)
     cfg = HarnessConfig.load(cfg_path)
     cfg.raw["paths"]["ocria_cache_dir"] = str(REPO_ROOT / "models" / "ocria-nano")
     cfg.raw["paths"]["embedder_cache_dir"] = str(REPO_ROOT / "models" / "embedder")
     cfg.save()
     cfg.ensure_directories()
 
-    db = HarnessDB(cfg.db_path, embedding_dim=cfg.embedding_dimensions)
+    db = HarnessDB(resolve_runtime_db_path(cfg), embedding_dim=cfg.embedding_dimensions)
     parser = DocumentParser(
         backend=cfg.ocr_backend,
         cache_dir=cfg.ocria_cache_dir,
@@ -54,7 +64,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_embedder: LocalE
         min_chars_per_page=cfg.min_chars_per_page,
     )
 
-    # Isolate MCP and Web UI runtimes to this temporary HarnessConfig
     import tomllib
 
     def _load_isolated(cls, path: Path | None = None) -> HarnessConfig:
@@ -66,18 +75,24 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_embedder: LocalE
     monkeypatch.setenv("HARNESS_SKIP_AUTO_REGISTER", "1")
     monkeypatch.setattr(HarnessConfig, "load", classmethod(_load_isolated))
     monkeypatch.setattr(mcp_server, "_CFG", cfg)
+    monkeypatch.setattr(mcp_server, "_CFG_MTIME", 0.0)
     monkeypatch.setattr(mcp_server, "_DB", db)
     monkeypatch.setattr(mcp_server, "_EMBEDDER", shared_embedder)
+    monkeypatch.setattr("src.runtime.LocalEmbedder", lambda *a, **kw: shared_embedder)
     monkeypatch.setattr("src.ingest.LocalEmbedder", lambda *a, **kw: shared_embedder)
     monkeypatch.setattr("src.web_ui.LocalEmbedder", lambda *a, **kw: shared_embedder)
 
-    return SimpleNamespace(
-        cfg=cfg,
-        db=db,
-        parser=parser,
-        embedder=shared_embedder,
-        tmp_path=tmp_path,
-    )
+    try:
+        yield SimpleNamespace(
+            cfg=cfg,
+            db=db,
+            parser=parser,
+            embedder=shared_embedder,
+            tmp_path=tmp_path,
+        )
+    finally:
+        close_vault_sessions(seal=False)
+        get_model_manager().clear()
 
 
 def _make_sample_pdf(path: Path, page_texts: list[str]) -> Path:
@@ -166,8 +181,13 @@ def test_pdf_vlm_screenshot_and_max_pages_limit(env):
     assert res["needs_vlm_pages"] >= 1
 
     doc_id = res["doc_id"]
+    from src.crypto_vault import read_protected_bytes
+
     shot = env.cfg.parsed_dir / f"{doc_id}_p2.png"
-    assert shot.exists() and shot.stat().st_size > 0
+    shot_enc = env.cfg.parsed_dir / f"{doc_id}_p2.png.enc"
+    assert not shot.exists() and shot_enc.is_file()
+    raw_png = read_protected_bytes(shot, encrypt=env.cfg.encrypt_vault, passphrase=env.cfg.resolve_master_key(), kind="parsed_png")
+    assert len(raw_png) > 0 and raw_png.startswith(b"\x89PNG")
     vlm_list = env.db.list_needs_vlm_pages()
     assert any(p["doc_id"] == doc_id and p["page_num"] == 2 for p in vlm_list)
 
@@ -459,22 +479,8 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     assert any(n["doc_id"] == doc_id for n in ctx_rel.get("nodes", []))
     assert mcp_server.mark_document_superseded(ing_rel["doc_id"], doc_id)["ok"] is True
 
-    # Privacy: mark local_only via Web UI -> blocked in MCP, visible & toggleable in Web UI
-    r_priv = client.post(f"/api/documents/{doc_id}/privacy", json={"privacy_level": "local_only"})
-    assert r_priv.status_code == 200
-    assert env.cfg.enforce_local_only_in_mcp is True
-
-    # MCP must block reading
-    assert mcp_server.get_document_passport(doc_id).get("blocked") is True
-    assert mcp_server.get_document_markdown(doc_id, start_page=1, end_page=5).get("blocked") is True
-    assert "error" in mcp_server.get_document_tables(doc_id)[0]
-    assert not any(d["doc_id"] == doc_id for d in mcp_server.list_documents())
-
-    # Web UI still sees local_only document and can unlock it
-    assert any(d["doc_id"] == doc_id for d in client.get("/api/documents").json())
-    assert client.get(f"/api/documents/{doc_id}").json()["privacy_level"] == "local_only"
-    assert client.post(f"/api/documents/{doc_id}/privacy", json={"privacy_level": "standard"}).status_code == 200
     assert mcp_server.get_document_passport(doc_id).get("blocked") is None
+    assert client.get(f"/api/documents/{doc_id}/privacy").status_code in {404, 405}
 
     # Shared memory via MCP & Web UI
     m_save = mcp_server.memory_save(
@@ -493,22 +499,22 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     assert any("5 дней" in m["fact"] for m in r_mem_get.json())
 
     # Audit history via DB & Web UI
-    hist_db = env.db.get_history(limit=30, allow_local_only=True)
+    hist_db = env.db.get_history(limit=30)
     event_types = {h["event_type"] for h in hist_db}
-    assert {"document_ingested", "privacy_changed", "memory_saved"} <= event_types
+    assert {"document_ingested", "memory_saved"} <= event_types
     assert client.get("/api/history").status_code == 200
     assert client.get("/api/vlm-pages").status_code == 200
 
-    # WAL checkpoint & backup rotation (keep_count=2)
+    # Encrypted backup rotation (keep_count=2) + verify decryptable SQLite header
+    from src.crypto_vault import decrypt_bytes
+
     b1 = env.db.checkpoint_and_backup(env.cfg.backups_dir, keep_count=2)
     b2 = env.db.checkpoint_and_backup(env.cfg.backups_dir, keep_count=2)
     b3 = env.db.checkpoint_and_backup(env.cfg.backups_dir, keep_count=2)
-    assert b3.exists()
-    backups = list(env.cfg.backups_dir.glob("harness_*.db"))
+    assert b3.exists() and b3.name.endswith(".db.enc")
+    backups = list(env.cfg.backups_dir.glob("harness_*.db.enc"))
     assert len(backups) == 2
-    with sqlite3.connect(str(b3)) as bconn:
-        cnt = bconn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        assert cnt >= 1
+    assert decrypt_bytes(b3.read_bytes(), "pytest-docvault-key-2026", kind="sqlite_backup").startswith(b"SQLite format 3\x00")
     assert client.post("/api/backup").json()["ok"] is True
     assert b1 != b2
 
@@ -525,7 +531,9 @@ def test_rules_mcp_configs_and_tool_inventory(env):
         "scan_inboxes_now",
         "ingest_file_now",
         "list_documents",
+        "get_review_queue",
         "get_document_passport",
+        "batch_get_passports",
         "get_document_markdown",
         "get_document_tables",
         "get_page_image",
@@ -534,6 +542,10 @@ def test_rules_mcp_configs_and_tool_inventory(env):
         "search_documents",
         "get_graph_context",
         "update_document_analysis",
+        "batch_update_document_analysis",
+        "manage_folders",
+        "review_graph_relations",
+        "request_recheck",
         "update_page_markdown",
         "mark_document_superseded",
         "memory_save",
@@ -680,16 +692,11 @@ def test_markdown_viewer_and_webui_tags_and_connect(env):
     r_pdf = ingest_file(vlm_pdf, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     pdf_id = r_pdf["doc_id"]
 
-    # MCP get_document_markdown + local_only blocking
+    # MCP get_document_markdown
     md_mcp = mcp_server.get_document_markdown(doc_id)
     assert md_mcp["ok"] is True
     assert "Договор поставки оборудования" in md_mcp["markdown"]
     assert "| Товар | Кол-во | Цена |" in md_mcp["markdown"]
-
-    env.db.set_privacy_level(doc_id, "local_only", actor="test")
-    md_blocked = mcp_server.get_document_markdown(doc_id)
-    assert md_blocked["ok"] is False and md_blocked["blocked"] is True
-    env.db.set_privacy_level(doc_id, "standard", actor="test")
 
     # Web UI Markdown endpoints & CSV download & VLM PNG screenshot
     r_md = client.get(f"/api/documents/{doc_id}/markdown")
@@ -791,7 +798,8 @@ def test_installer_verify_and_mcp_registration(env):
     assert target_cfg.with_name("client_mcp.json.bak").exists()
 
 
-def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
+def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env, monkeypatch: pytest.MonkeyPatch):
+    import setup as harness_setup
     import io
     import json
     import xlwt
@@ -900,6 +908,7 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
     assert "vlm_wb.pdf" in sheet_text
 
     custom_mcp_target = env.tmp_path / "ui_reg_mcp.json"
+    monkeypatch.setattr(harness_setup, "client_mcp_paths", lambda: {"antigravity": custom_mcp_target})
     r_creg = client.post("/api/connect-register", json={"client": "antigravity", "target_file": str(custom_mcp_target)})
     assert r_creg.status_code == 200 and r_creg.json()["ok"] is True
     assert "portable-doc-harness" in json.loads(custom_mcp_target.read_text(encoding="utf-8"))["mcpServers"]
@@ -943,7 +952,7 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     assert not f_gov.exists() and not f_hr.exists()
     assert (drop_dir / "_КАК_ЗАГРУЖАТЬ.txt").is_file()
 
-    docs = {d.get("original_filename") or d["filename"]: d for d in mcp_server.list_documents()}
+    docs = {d.get("original_filename") or d["filename"]: d for d in mcp_server.list_documents(detail="standard")}
     assert docs["jobcenter_bescheid.txt"]["topic"] == "Госорганы_и_Справки"
     assert docs["jobcenter_bescheid.txt"]["quality_tier"] == "raw:no_llm"
     assert "Госорганы_и_Справки_jobcenter_bescheid.txt" in docs["jobcenter_bescheid.txt"]["filename"]
@@ -963,14 +972,18 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     rel_types = {r["relation_type"] for r in rels if r["doc_id"] == hr_id}
     assert "shared_iban" in rel_types and "shared_case_number" in rel_types
 
-    # 3. Export clean Obsidian vault via MCP (and ensure local_only doc is excluded)
-    assert env.db.set_privacy_level(hr_id, "local_only") is True
-    obs_res = mcp_server.export_obsidian_vault()
-    assert obs_res["ok"] is True and obs_res["documents_exported"] == 1
-    vault_dir = Path(obs_res["vault_dir"])
+    # 3. Export Obsidian vault (encrypted vault_bundle.enc by default; plain .md only when export_plain=True)
+    obs_enc = mcp_server.export_obsidian_vault()
+    assert obs_enc["ok"] is True and obs_enc["encrypted"] is True and obs_enc["documents_exported"] == 2
+    vault_dir = Path(obs_enc["vault_dir"])
+    assert (vault_dir / "vault_bundle.enc").is_file()
+    assert not (vault_dir / "00_Index_Knowledge_Graph.md").exists()
+
+    obs_res = mcp_server.export_obsidian_vault(export_plain=True)
+    assert obs_res["ok"] is True and obs_res["documents_exported"] == 2
     assert (vault_dir / "00_Index_Knowledge_Graph.md").is_file()
     doc_notes = list((vault_dir / "Documents").glob("*.md"))
-    assert len(doc_notes) == 1 and "jobcenter_bescheid" in doc_notes[0].name
+    assert len(doc_notes) == 2
 
     # 4. Web UI upload with explicit topic + /api/inbox/scan + /api/export/obsidian
     client = TestClient(web_ui.app)
@@ -981,15 +994,13 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     )
     assert r_up.status_code == 200 and r_up.json()["topic"] == "Финансы"
     assert client.post("/api/inbox/scan").status_code == 200
-    r_obs_ui = client.post("/api/export/obsidian")
-    assert r_obs_ui.status_code == 200 and r_obs_ui.json()["documents_exported"] == 2
-    r_obs_ui_all = client.post("/api/export/obsidian", params={"include_local_only": "true"})
-    assert r_obs_ui_all.status_code == 200 and r_obs_ui_all.json()["documents_exported"] == 3
+    r_obs_ui = client.post("/api/export/obsidian?export_plain=true")
+    assert r_obs_ui.status_code == 200 and r_obs_ui.json()["documents_exported"] == 3
     st_ui = client.get("/api/status").json()
     assert st_ui["stats"]["tag_types"] >= 21
     assert st_ui["pending_inbox_files"] == 0
 
-    # Verify original file serving (?inline=1), extended update_document_analysis, semantic_similar, /api/relations/rebuild, and /api/doctor
+    # Verify original file serving (?inline=1), nested subfolder + leaf filename mode
     r_orig = client.get(f"/api/documents/{gov_id}/original", params={"inline": 1})
     assert r_orig.status_code == 200 and b"Jobcenter Bescheid" in r_orig.content
 
@@ -1003,23 +1014,25 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     )
     assert up_ext["ok"] is True
     assert up_ext["topic"] == "Новые_дела/Налоги"
-    assert up_ext["filename"] == "2026-09-01_Новые_дела_Налоги_Уведомление_Jobcenter.txt"
+    assert up_ext["filename"] == "2026-09-01_Налоги_Уведомление_Jobcenter.txt"
     assert up_ext["tags_saved"] >= 1
     assert (env.cfg.root_dir / up_ext["archive_path"]).is_file()
     assert (env.cfg.archive_dir / "Новые_дела" / "Налоги").is_dir()
-    assert "Новые_дела/Налоги" in env.cfg.topic_categories
+    assert "Новые_дела" in env.cfg.topic_categories
+    assert any(f["path"] == "Новые_дела/Налоги" for f in env.db.list_folders_tree())
 
-    # Real-time memory_save during dialog must immediately update Obsidian Memory/ and Entities/
+    # Real-time memory_save updates Obsidian encrypted bundle; explicit export_plain renders Memory/ and Entities/
     mem_res = mcp_server.memory_save(
         topic="Новые_дела/Налоги",
         fact="Пользователь подтвердил дедлайн подачи возражения до 2026-10-01.",
         doc_id=gov_id,
     )
     assert mem_res["ok"] is True
+    assert mcp_server.export_obsidian_vault(export_plain=True)["ok"] is True
     assert list((vault_dir / "Memory").glob("*.md"))
     assert list((vault_dir / "Entities").glob("*.md"))
 
-    # Two semantically close files without shared IDs -> semantic_similar relation
+    # Two semantically close files -> semantic_similar created as 'proposed' (hidden in default graph, shown with include_proposed=True)
     sem_a = env.tmp_path / "sem_a.txt"
     sem_b = env.tmp_path / "sem_b.txt"
     sem_text = "Технический регламент обслуживания промышленного сервера резервного копирования PostgreSQL и мониторинга дисков NVMe."
@@ -1027,7 +1040,10 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     sem_b.write_text(sem_text + " Редакция Б.", encoding="utf-8")
     res_sa = mcp_server.ingest_file_now(str(sem_a))
     res_sb = mcp_server.ingest_file_now(str(sem_b))
-    assert any(r["relation_type"] == "semantic_similar" and r["doc_id"] == res_sa["doc_id"] for r in env.db.get_related_documents(res_sb["doc_id"]))
+    assert any(
+        r["relation_type"] == "semantic_similar" and r["doc_id"] == res_sa["doc_id"] and r["status"] == "proposed"
+        for r in env.db.get_related_documents(res_sb["doc_id"], include_proposed=True)
+    )
 
     r_reb = client.post("/api/relations/rebuild")
     assert r_reb.status_code == 200 and r_reb.json()["ok"] is True
@@ -1047,13 +1063,18 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     integ = r_int.json()
     assert integ["ok"] is True and integ["missing_files"] == [] and integ["documents"] == 5
 
-    # Verify interactive Web UI Graph endpoint and tab HTML
+    # Default graph shows verified+auto only; include_proposed=true exposes semantic_similar drafts
     r_graph = client.get("/api/graph")
     assert r_graph.status_code == 200
     g = r_graph.json()
-    assert g["node_count"] == 5 and g["edge_count"] >= 3
+    assert g["node_count"] == 5 and g["edge_count"] >= 2
     g_types = {e["relation_type"] for e in g["edges"]}
-    assert "shared_iban" in g_types and "shared_case_number" in g_types and "semantic_similar" in g_types
+    assert "shared_iban" in g_types and "shared_case_number" in g_types
+    assert "semantic_similar" not in g_types
+
+    r_graph_prop = client.get("/api/graph?include_proposed=true")
+    assert r_graph_prop.status_code == 200
+    assert "semantic_similar" in {e["relation_type"] for e in r_graph_prop.json()["edges"]}
     home_html = client.get("/").text
     assert "DocVault" in home_html and "/assets/" in home_html
 
@@ -1134,11 +1155,11 @@ def test_events_quick_notes_daily_brief_medical_tags_and_dhash_dedup(env):
     res2 = ingest_file(p2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res1["doc_id"] != res2["doc_id"]
     assert any(nd["doc_id"] == res1["doc_id"] for nd in res2["near_duplicates"])
-    assert any(r["relation_type"] == "near_duplicate_scan" and r["doc_id"] == res1["doc_id"] for r in env.db.get_related_documents(res2["doc_id"]))
+    assert any(r["relation_type"] == "near_duplicate_scan" and r["doc_id"] == res1["doc_id"] for r in env.db.get_related_documents(res2["doc_id"], include_proposed=True))
 
 
 def test_aes256_vault_encryption_and_free_originals(env, monkeypatch: pytest.MonkeyPatch):
-    from src.crypto_vault import VaultKeyError, VaultSession, close_vault_sessions, is_encrypted_blob, seal_workspace
+    from src.crypto_vault import VaultKeyError, VaultSession, close_vault_sessions, is_encrypted_blob, resolve_runtime_db_path, seal_workspace
 
     client = TestClient(web_ui.app)
 
@@ -1146,9 +1167,13 @@ def test_aes256_vault_encryption_and_free_originals(env, monkeypatch: pytest.Mon
         assert (REPO_ROOT / gh_file).is_file(), f"Missing GitHub readiness file: {gh_file}"
 
     secret = "TestMasterPassphrase_2026!"
+    close_vault_sessions(seal=False)
+    env.cfg.db_path.with_name(env.cfg.db_path.name + ".enc").unlink(missing_ok=True)
     monkeypatch.setenv("HARNESS_MASTER_KEY", secret)
     env.cfg.raw.setdefault("security", {})["encrypt_vault"] = True
     env.cfg.save()
+    env.db = HarnessDB(resolve_runtime_db_path(env.cfg), embedding_dim=env.cfg.embedding_dimensions)
+    monkeypatch.setattr(mcp_server, "_DB", env.db)
 
     # Ingest a document while encrypt_vault=True
     src = env.tmp_path / "secret_contract.txt"
@@ -1211,8 +1236,8 @@ def test_aes256_vault_encryption_and_free_originals(env, monkeypatch: pytest.Mon
     monkeypatch.setattr(mcp_server, "_CFG", None)
     try:
         monkeypatch.setenv("HARNESS_MASTER_KEY", "WrongPassphrase!")
-        with pytest.raises(VaultKeyError):
-            mcp_server.get_harness_status()
+        st_bad = mcp_server.get_harness_status()
+        assert st_bad.get("ok") is False and st_bad.get("vault_locked") is True
 
         monkeypatch.setenv("HARNESS_MASTER_KEY", secret)
         st_enc = mcp_server.get_harness_status()
@@ -1302,7 +1327,7 @@ def test_parent_child_chunks_reranker_multilingual_dates_and_ttl(env, monkeypatc
 
     monkeypatch.setattr(fake_reranker, "_score_fastembed", _fake_score)
     monkeypatch.setattr(mcp_server, "_RERANKER", fake_reranker)
-    hits = mcp_server.search_documents("давление турбины ТГ-900", limit=5, use_reranker=True)
+    hits = mcp_server.search_documents("давление турбины ТГ-900", limit=5, use_reranker=True, detail="full")
     assert hits and hits[0]["doc_id"] == res_long["doc_id"]
     assert hits[0].get("reranked") is True
     assert "parent_text" in hits[0] and "Критическая спецификация турбины" in hits[0]["parent_text"]
@@ -1372,112 +1397,69 @@ def test_find_by_date_graph_context_wikilinks_and_on_demand_page_image(env):
     assert img_res["ok"] is True and Path(img_res["image_path"]).is_file()
 
 
-def test_local_only_zero_leak_and_offline_mcp_override(env, monkeypatch: pytest.MonkeyPatch):
+def test_two_zone_encrypted_core_and_open_originals(env):
     from datetime import date, timedelta
+    from src.crypto_vault import is_encrypted_blob, seal_active_vault_session
 
     client = TestClient(web_ui.app)
     drop_dir = env.cfg.extra_inbox_dirs[0]
-    priv_dir = drop_dir / "_PRIVATE"
-    assert priv_dir.is_dir()
-    assert (priv_dir / "_README.txt").is_file()
+    assert drop_dir.is_dir()
+    assert (drop_dir / "_КАК_ЗАГРУЖАТЬ.txt").is_file()
+    assert not (drop_dir / "_PRIVATE").exists()
     assert mcp_server.get_harness_status()["pending_inbox_files"] == 0
 
-    # 1. Drop private file inside INBOX_DROP_HERE/_PRIVATE/Медицина/ + upload private file via Web UI + public file
-    med_sub = priv_dir / "Медицина"
-    med_sub.mkdir(parents=True, exist_ok=True)
-    secret_med = med_sub / "secret_med.txt"
-    secret_med.write_text(
-        "Конфиденциальная выписка: Диагноз Kardio-X999, Код SEC-9999, PIN 482910.\n"
-        "Дата осмотра: 2026-07-15. Врач: Dr. Geheime.\n"
-        "Контакт: +7 (901) 777-88-99.\n",
-        encoding="utf-8",
-    )
-    pub_file = drop_dir / "public_doc.txt"
-    pub_file.write_text("Публичная инструкция по эксплуатации оборудования от 2026-07-16.", encoding="utf-8")
+    # 1. Nested subfolder drop in INBOX_DROP_HERE/Письма/Jobcenter/ -> archived to data/archive/Письма/Jobcenter/
+    nested_inbox = drop_dir / "Письма" / "Jobcenter"
+    nested_inbox.mkdir(parents=True, exist_ok=True)
+    doc_f = nested_inbox / "bescheid_2026.txt"
+    doc_f.write_text("Уведомление Jobcenter BG-Nr: 555666BG777 от 2026-07-15. Контакт +7 (901) 777-88-99.", encoding="utf-8")
 
     scan_res = mcp_server.scan_inboxes_now()
-    assert scan_res["processed"] == 2
-    by_orig = {d["original_filename"]: d for d in env.db.list_documents(allow_local_only=True)}
-    priv_doc_id = by_orig["secret_med.txt"]["doc_id"]
-    pub_doc_id = by_orig["public_doc.txt"]["doc_id"]
-    assert by_orig["secret_med.txt"]["privacy_level"] == "local_only"
-    assert by_orig["secret_med.txt"]["topic"] == "Медицина"
+    assert scan_res["processed"] == 1
+    assert not doc_f.exists()
+    # Temporary nested folder inside INBOX_DROP_HERE must be cleaned automatically after ingestion
+    assert not nested_inbox.exists()
 
-    r_up_priv = client.post(
-        "/api/upload",
-        files={"file": ("private_pin.txt", "Код доступа SEC-8888 для банковского сейфа.".encode("utf-8"), "text/plain")},
-        data={"privacy_level": "local_only"},
-    )
-    assert r_up_priv.status_code == 200 and r_up_priv.json()["privacy_level"] == "local_only"
-    priv2_id = r_up_priv.json()["doc_id"]
+    docs = env.db.list_documents(topic="Письма", include_subfolders=True)
+    assert len(docs) == 1
+    did = docs[0]["doc_id"]
+    assert docs[0]["topic"] == "Письма/Jobcenter"
 
-    # Private memories & private upcoming event
-    env.db.memory_save(
-        topic="Медицина",
-        fact="Секретный факт Kardio-X999 дозировка 50мг.",
-        doc_id=priv_doc_id,
-        author_agent="web_ui_user",
-        privacy_level="local_only",
-    )
-    env.db.memory_save(
-        topic="Личное",
-        fact="StandaloneSecretPin 9911 код домофона.",
-        doc_id="",
-        author_agent="web_ui_user",
-        privacy_level="local_only",
-    )
+    # 2. Verify TWO storage zones: open data/archive/ & data/originals/, encrypted core in data/db/, data/parsed/, data/obsidian_vault/
+    arch_file = env.cfg.root_dir / docs[0]["archive_path"]
+    orig_file = env.cfg.root_dir / docs[0]["original_path"]
+    assert arch_file.is_file() and orig_file.is_file()
+    assert not is_encrypted_blob(arch_file.read_bytes())
+    assert not is_encrypted_blob(orig_file.read_bytes())
+
+    seal_active_vault_session(env.cfg)
+    assert (env.cfg.db_path.with_name(env.cfg.db_path.name + ".enc")).is_file()
+    assert not env.cfg.db_path.exists()
+    assert (env.cfg.parsed_dir / f"{did}.md.enc").is_file()
+    assert not (env.cfg.parsed_dir / f"{did}.md").exists()
+    assert (env.cfg.parsed_dir / f"{did}.json.enc").is_file()
+    assert not (env.cfg.parsed_dir / f"{did}.json").exists()
+
+    # Spotlight / Windows Search exclusion markers
+    for core_dir in (env.cfg.db_path.parent, env.cfg.parsed_dir, env.cfg.obsidian_export_dir, env.cfg.backups_dir, env.cfg.logs_dir):
+        assert (core_dir / ".metadata_never_index").is_file()
+
+    # MCP exposes unlocked archive & memory cleanly alongside cloud notice
+    st_mcp = mcp_server.get_harness_status()
+    assert st_mcp["encrypt_vault"] is True and st_mcp["vault_locked"] is False
+    assert "облачной модели" in st_mcp["mcp_data_notice"].lower()
+    assert mcp_server.find_exact("555666BG777")["entity_matches"]
+
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
-    env.db.add_event(
-        title="Тайный визит Kardio-X999",
-        event_date=tomorrow,
-        category="doctor",
-        notes="Взять выписку Kardio-X999",
-        doc_id=priv_doc_id,
-        privacy_level="local_only",
-        created_by="web_ui_user",
-    )
+    assert mcp_server.memory_save(topic="Письма/Jobcenter", fact="Проверить BG-Nr 555666BG777", doc_id=did)["ok"] is True
+    assert mcp_server.add_event(title="Срок ответа", event_date=tomorrow, doc_id=did)["ok"] is True
 
-    # 2. Verify cloud-safe MCP exposes ZERO information about local_only docs, memories, tags, events, history, or Obsidian
-    st_cloud = mcp_server.get_harness_status()
-    assert st_cloud["mcp_access_mode"] == "cloud_safe_local_only_blocked"
-    assert "cloud-safe" in st_cloud["privacy_notice"].lower()
-
-    assert mcp_server.find_exact("Kardio-X999")["text_matches"] == []
-    assert mcp_server.find_exact("79017778899")["entity_matches"] == []
-    assert not any(h["doc_id"] in {priv_doc_id, priv2_id} for h in mcp_server.search_documents("Kardio-X999 дозировка"))
-    assert not any(h["doc_id"] in {priv_doc_id, priv2_id} for h in mcp_server.search_documents("SEC-8888 сейф", use_reranker=False))
-
-    by_d = mcp_server.find_by_date(date_from="2026-01-01", date_to="2028-12-31")
-    assert all(d["doc_id"] not in {priv_doc_id, priv2_id} for d in by_d["documents"])
-    assert all(m["doc_id"] not in {priv_doc_id, priv2_id} for m in by_d["date_mentions"])
-    assert all("Kardio-X999" not in e["title"] for e in by_d["events"])
-
-    assert mcp_server.get_graph_context(priv_doc_id)["blocked"] is True
-
-    assert all("Kardio-X999" not in m["fact"] and "StandaloneSecretPin" not in m["fact"] for m in mcp_server.memory_search("Kardio-X999"))
-    assert all("StandaloneSecretPin" not in m["fact"] for m in mcp_server.memory_search("StandaloneSecretPin"))
-    hist_dump = str(env.db.get_history(limit=100, allow_local_only=False))
-    assert "secret_med" not in hist_dump and "Kardio-X999" not in hist_dump and priv_doc_id not in hist_dump
-    brief = mcp_server.get_daily_brief(days_ahead=30)
-    assert all("Kardio-X999" not in e["title"] for e in brief["upcoming_events"])
-    assert all("StandaloneSecretPin" not in m["fact"] for m in brief["recent_memories"])
-
-    assert mcp_server.memory_save(topic="Медицина", fact="Нельзя привязать", doc_id=priv_doc_id)["blocked"] is True
-    assert mcp_server.add_event(title="Блок", event_date=tomorrow, doc_id=priv_doc_id)["blocked"] is True
-
+    # Default obsidian export is encrypted vault_bundle.enc; plain .md exported only when export_plain=True
     obs = mcp_server.export_obsidian_vault()
-    assert obs["documents_exported"] == 1
-    vault_dump = "\n".join(p.read_text(encoding="utf-8") for p in Path(obs["vault_dir"]).rglob("*.md"))
-    assert "public_doc" in vault_dump
-    assert "Kardio-X999" not in vault_dump and "secret_med" not in vault_dump and "StandaloneSecretPin" not in vault_dump
-
-    # 3. Trusted offline MCP override (--allow-local-only) allows reading private docs
-    monkeypatch.setattr(mcp_server, "_TRUSTED_OFFLINE_MCP", True)
-    assert mcp_server.get_harness_status()["mcp_access_mode"] == "trusted_offline_local_only_enabled"
-    assert any(m["doc_id"] == priv_doc_id for m in mcp_server.find_exact("Kardio-X999")["text_matches"])
-    assert mcp_server.get_document_passport(priv_doc_id).get("blocked") is None
-    assert any("Kardio-X999" in m["fact"] for m in mcp_server.memory_search("Kardio-X999"))
-    assert any("Kardio-X999" in e["title"] for e in mcp_server.get_daily_brief(days_ahead=30)["upcoming_events"])
+    assert obs["encrypted"] is True and obs["documents_exported"] == 1
+    assert (Path(obs["vault_dir"]) / "vault_bundle.enc").is_file()
+    assert not list(Path(obs["vault_dir"]).rglob("*.md"))
+    assert client.get("/api/integrity").json()["ok"] is True
 
 
 def test_mcp_evidence_links_and_webui_deeplink(env):
@@ -1510,67 +1492,75 @@ def test_mcp_evidence_links_and_webui_deeplink(env):
         if visual is True:
             assert "get_page_image(" in ev["verify_tool"]
         elif visual is False:
-            assert "read_document_pages(" in ev["verify_tool"]
+            assert "get_document_markdown(" in ev["verify_tool"]
 
-    passport_pdf = mcp_server.get_document_passport(pdf_id)
+    # Check both compact default (ev) and full evidence modes
+    passport_cmp = mcp_server.get_document_passport(pdf_id)
+    assert passport_cmp["ev"]["d"] == pdf_id and passport_cmp["ev"]["u"] == f"/?doc={pdf_id}&page=1"
+
+    passport_pdf = mcp_server.get_document_passport(pdf_id, detail="full")
     _assert_ev(passport_pdf["evidence"], pdf_id, visual=True)
 
-    ex_hits = mcp_server.find_exact("7707083893")
+    ex_hits = mcp_server.find_exact("7707083893", detail="full")
     assert ex_hits["entity_matches"]
     _assert_ev(ex_hits["entity_matches"][0]["evidence"], ex_hits["entity_matches"][0]["doc_id"])
 
-    s_docs = mcp_server.search_documents("оборудование Сервер договор", limit=5)
+    s_docs = mcp_server.search_documents("оборудование Сервер договор", limit=5, detail="full")
     assert s_docs and "evidence" in s_docs[0]
     _assert_ev(s_docs[0]["evidence"], s_docs[0]["doc_id"])
 
-    s_hyb = mcp_server.search_documents("Contract 500-EV", limit=5, use_reranker=False)
+    s_hyb = mcp_server.search_documents("Contract 500-EV", limit=5, use_reranker=False, detail="full")
     assert s_hyb and "evidence" in s_hyb[0]
 
-    by_d = mcp_server.find_by_date(exact_date="2026-08-01")
+    by_d = mcp_server.find_by_date(exact_date="2026-08-01", detail="full")
     assert by_d["documents"] and "evidence" in by_d["documents"][0]
     assert by_d["date_mentions"] and "evidence" in by_d["date_mentions"][0]
 
-    gctx = mcp_server.get_graph_context(docx_id, depth=1)
+    gctx = mcp_server.get_graph_context(docx_id, depth=1, detail="full")
     _assert_ev(gctx["center"]["evidence"], docx_id, visual=False)
     assert all("evidence" in n for n in gctx["nodes"])
     assert gctx["events"] and "evidence" in gctx["events"][0]
 
-    tbls = mcp_server.get_document_tables(docx_id)
+    tbls = mcp_server.get_document_tables(docx_id, detail="full")
     assert tbls and tbls[0]["evidence"]["table_idx"] >= 1
     _assert_ev(tbls[0]["evidence"], docx_id, visual=False)
 
-    md_pages = mcp_server.get_document_markdown(docx_id, start_page=1, end_page=2)
+    md_pages = mcp_server.get_document_markdown(docx_id, start_page=1, end_page=2, detail="full")
     assert md_pages["pages"] and "evidence" in md_pages["pages"][0]
-    mems = mcp_server.memory_search("500-EV")
+    mems = mcp_server.memory_search("500-EV", detail="full")
     assert mems and mems[0]["evidence"]["doc_id"] == pdf_id
-    evs = mcp_server.get_daily_brief(days_ahead=14)["upcoming_events"]
+    evs = mcp_server.get_daily_brief(days_ahead=14, detail="full")["upcoming_events"]
     assert any(e.get("evidence", {}).get("doc_id") == docx_id for e in evs)
 
-    # Built React Web UI check + on-demand PNG render & non-VLM screenshot pruning
+    # Built React Web UI check + encrypted PNG render & non-VLM screenshot pruning
     home_html = client.get("/").text
     assert "DocVault" in home_html and "/assets/" in home_html
 
     r_ren = client.get(f"/api/documents/{pdf_id}/pages/1/render")
     assert r_ren.status_code == 200 and r_ren.headers["content-type"] == "image/png"
-    p1_png = env.cfg.parsed_dir / f"{pdf_id}_p1.png"
-    p2_png = env.cfg.parsed_dir / f"{pdf_id}_p2.png"
-    assert p1_png.is_file() and p2_png.is_file()
+    p1_enc = env.cfg.parsed_dir / f"{pdf_id}_p1.png.enc"
+    p2_enc = env.cfg.parsed_dir / f"{pdf_id}_p2.png.enc"
+    assert p1_enc.is_file() and p2_enc.is_file()
+    assert not (env.cfg.parsed_dir / f"{pdf_id}_p1.png").exists()
 
     r_prune = client.post("/api/maintenance/prune-screenshots")
     assert r_prune.status_code == 200
     pr = r_prune.json()
     assert pr["ok"] is True and pr["deleted_files"] >= 1 and pr["kept_vlm_screenshots"] >= 1
-    assert not p1_png.exists() and p2_png.is_file()
+    assert not p1_enc.exists() and p2_enc.is_file()
     assert client.get("/api/integrity").json()["ok"] is True
 
 
 def test_vault_session_concurrent_refresh_and_lock(env, monkeypatch: pytest.MonkeyPatch):
-    from src.crypto_vault import VaultSession, seal_workspace
+    from src.crypto_vault import VaultSession, close_vault_sessions, resolve_runtime_db_path, seal_workspace
 
     secret = "MultiProcVaultKey_2026!"
+    close_vault_sessions(seal=False)
+    env.cfg.db_path.with_name(env.cfg.db_path.name + ".enc").unlink(missing_ok=True)
     monkeypatch.setenv("HARNESS_MASTER_KEY", secret)
     env.cfg.raw.setdefault("security", {})["encrypt_vault"] = True
     env.cfg.save()
+    _ = HarnessDB(resolve_runtime_db_path(env.cfg), embedding_dim=env.cfg.embedding_dimensions)
 
     assert seal_workspace(env.cfg, secret)["ok"] is True
     assert not env.cfg.db_path.exists()
@@ -1607,21 +1597,28 @@ def test_vault_session_concurrent_refresh_and_lock(env, monkeypatch: pytest.Monk
         sess_ro.cleanup()
 
 
-def test_ingest_sensitive_path_guard_and_mcp_unregister(env):
+def test_ingest_sensitive_path_guard_and_mcp_unregister(env, monkeypatch: pytest.MonkeyPatch):
     import json
     import setup as harness_setup
 
-    for dangerous in ("~/.ssh/id_rsa", "/etc/passwd", str(env.tmp_path / ".env"), str(env.tmp_path / "mcp_config.json")):
+    for dangerous in (
+        "~/.ssh/id_rsa",
+        "/etc/passwd",
+        str(env.tmp_path / ".env"),
+        str(env.tmp_path / "mcp_config.json"),
+        str(env.cfg.archive_dir / "internal.txt"),
+    ):
         res = mcp_server.ingest_file_now(dangerous)
         assert res["ok"] is False and res["status"] == "blocked"
 
     out_dir = harness_setup.generate_mcp_configs(env.cfg)
-    off_cfg = json.loads((out_dir / "offline_local_mcp.json").read_text(encoding="utf-8"))
-    assert off_cfg["mcpServers"]["portable-doc-harness"]["args"] == ["-m", "src.mcp_server", "--allow-local-only"]
+    assert not (out_dir / "offline_local_mcp.json").exists()
+    cursor_cfg = json.loads((out_dir / "cursor_mcp.json").read_text(encoding="utf-8"))
+    assert cursor_cfg["mcpServers"]["portable-doc-harness"]["args"] == ["-m", "src.mcp_server"]
 
     target = env.tmp_path / "global_client_mcp.json"
     target.write_text(json.dumps({"mcpServers": {"keep-me": {"command": "echo"}}}, indent=2), encoding="utf-8")
-    entry = off_cfg["mcpServers"]["portable-doc-harness"]
+    entry = cursor_cfg["mcpServers"]["portable-doc-harness"]
     harness_setup.register_mcp_in_file(target, entry)
     assert "portable-doc-harness" in json.loads(target.read_text(encoding="utf-8"))["mcpServers"]
 
@@ -1631,13 +1628,11 @@ def test_ingest_sensitive_path_guard_and_mcp_unregister(env):
     assert harness_setup.unregister_mcp_in_file(target) is False
 
     client = TestClient(web_ui.app)
-    r_priv_cfg = client.post(
-        "/api/security/mcp-privacy",
-        json={"enforce_local_only_in_mcp": True, "allow_offline_mcp_override": False},
-    )
-    assert r_priv_cfg.status_code == 200 and r_priv_cfg.json()["allow_offline_mcp_override"] is False
-
+    monkeypatch.setattr(harness_setup, "client_mcp_paths", lambda: {"antigravity": target})
     harness_setup.register_mcp_in_file(target, entry)
+    # Arbitrary path outside allowlist must be blocked with 403
+    r_bad_reg = client.post("/api/connect-register", json={"client": "antigravity", "target_file": str(env.tmp_path / "evil.json")})
+    assert r_bad_reg.status_code == 403
     r_unreg = client.post("/api/connect-unregister", json={"client": "antigravity", "target_file": str(target)})
     assert r_unreg.status_code == 200 and r_unreg.json()["removed"] is True
 
@@ -1646,7 +1641,7 @@ def test_ingest_sensitive_path_guard_and_mcp_unregister(env):
     assert "global_mcp_registered" in doc_rep and "latest_backup" in doc_rep
 
 
-def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
+def test_docvault_ui_memory_crud_and_date_search(env):
     import re
     from fastapi.testclient import TestClient
     from src import web_ui
@@ -1654,9 +1649,10 @@ def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
 
     client = TestClient(web_ui.app)
 
-    # 1. Built React app HTML + static /assets/* bundle
+    # 1. Built React app HTML + static /assets/* bundle + /favicon.ico
     r_html = client.get("/")
     assert r_html.status_code == 200
+    assert client.get("/favicon.ico").status_code == 200
     html = r_html.text
     assert "DocVault" in html
     assets = re.findall(r'(/assets/[^"\']+)', html)
@@ -1665,67 +1661,61 @@ def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
         r_asset = client.get(asset_url)
         assert r_asset.status_code == 200, f"failed to serve {asset_url}"
 
-    # 2. Seed one standard doc and one local_only doc
+    # 2. Seed two docs in different folders
     std_file = env.tmp_path / "contract_std.txt"
     std_file.write_text("Договор № DV-100 от 2026-05-10 на сумму 1200 EUR.", encoding="utf-8")
-    res_std = ingest_file(std_file, env.cfg, env.db, env.parser, env.embedder, forced_topic="Договоры", privacy_level="standard")
+    res_std = ingest_file(std_file, env.cfg, env.db, env.parser, env.embedder, forced_topic="Договоры")
     std_id = res_std["doc_id"]
 
-    priv_file = env.tmp_path / "blood_priv.txt"
-    priv_file.write_text("Результаты анализа крови от 2026-06-15. Врач: Dr. Weber.", encoding="utf-8")
-    res_priv = ingest_file(priv_file, env.cfg, env.db, env.parser, env.embedder, forced_topic="Медицина", privacy_level="local_only")
-    priv_id = res_priv["doc_id"]
+    med_file = env.tmp_path / "blood_med.txt"
+    med_file.write_text("Результаты анализа крови от 2026-06-15. Врач: Dr. Weber.", encoding="utf-8")
+    res_med = ingest_file(med_file, env.cfg, env.db, env.parser, env.embedder, forced_topic="Медицина")
+    med_id = res_med["doc_id"]
 
-    # 3. Document privacy filter
-    r_docs_priv = client.get("/api/documents?privacy=local_only")
-    assert r_docs_priv.status_code == 200
-    priv_ids = [d["doc_id"] for d in r_docs_priv.json()]
-    assert priv_id in priv_ids and std_id not in priv_ids
+    # 3. Folder filter via API
+    r_docs_med = client.get("/api/documents?topic=Медицина")
+    assert r_docs_med.status_code == 200
+    med_ids = [d["doc_id"] for d in r_docs_med.json()]
+    assert med_id in med_ids and std_id not in med_ids
 
-    # 4. Memory CRUD with privacy_level & doc_id link
+    # 4. Memory CRUD with doc_id link
     r_mem_create = client.post(
         "/api/memory",
-        json={"topic": "Медицина", "fact": "Витамин D ниже нормы", "doc_id": priv_id, "privacy_level": "local_only"},
+        json={"topic": "Медицина", "fact": "Витамин D ниже нормы", "doc_id": med_id},
     )
     assert r_mem_create.status_code == 200
     mem_id = r_mem_create.json()["memory_id"]
 
-    r_mem_list = client.get("/api/memory?privacy=local_only")
+    r_mem_list = client.get("/api/memory")
     assert r_mem_list.status_code == 200
-    items = r_mem_list.json()
-    assert any(m["id"] == mem_id and m["doc_id"] == priv_id and m["privacy_level"] == "local_only" for m in items)
+    assert any(m["id"] == mem_id and m["doc_id"] == med_id for m in r_mem_list.json())
 
     r_mem_upd = client.post(
         f"/api/memory/{mem_id}",
-        json={"topic": "Медицина", "fact": "Витамин D нормализован", "privacy_level": "local_only"},
+        json={"topic": "Медицина", "fact": "Витамин D нормализован"},
     )
     assert r_mem_upd.status_code == 200 and r_mem_upd.json()["ok"] is True
-    assert any(
-        m["id"] == mem_id and "нормализован" in m["fact"]
-        for m in client.get("/api/memory?privacy=local_only").json()
-    )
+    assert any(m["id"] == mem_id and "нормализован" in m["fact"] for m in client.get("/api/memory").json())
 
-    # 5. Events + Quick note privacy + MCP find_by_date
+    # 5. Events + Quick note + MCP find_by_date
     r_evt = client.post(
         "/api/events",
-        json={"title": "Контроль анализов", "event_date": "2026-07-01", "doc_id": priv_id, "privacy_level": "local_only"},
+        json={"title": "Контроль анализов", "event_date": "2026-07-01", "doc_id": med_id},
     )
     assert r_evt.status_code == 200
 
     r_note = client.post(
         "/api/notes/quick",
-        json={"title": "Личная заметка", "content": "Запись на приём 2026-07-02", "topic": "Медицина", "privacy_level": "local_only"},
+        json={"title": "Заметка врача", "content": "Запись на приём 2026-07-02", "topic": "Медицина"},
     )
-    assert r_note.status_code == 200
-    assert r_note.json()["ok"] is True
-    assert env.db.get_document_passport(r_note.json()["doc_id"], allow_local_only=True)["privacy_level"] == "local_only"
+    assert r_note.status_code == 200 and r_note.json()["ok"] is True
 
-    r_evts_priv = client.get("/api/events?privacy=local_only&include_past=true")
-    assert r_evts_priv.status_code == 200
-    assert any(e["title"] == "Контроль анализов" and e["doc_id"] == priv_id for e in r_evts_priv.json())
+    r_evts = client.get("/api/events?include_past=true")
+    assert r_evts.status_code == 200
+    assert any(e["title"] == "Контроль анализов" and e["doc_id"] == med_id for e in r_evts.json())
 
     # 6. Document detail cross-links (relations, memories, events) & Graph counts
-    r_detail = client.get(f"/api/documents/{priv_id}")
+    r_detail = client.get(f"/api/documents/{med_id}")
     assert r_detail.status_code == 200
     detail = r_detail.json()
     assert "relations" in detail and "memories" in detail and "events" in detail
@@ -1734,8 +1724,8 @@ def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
 
     r_graph = client.get("/api/graph")
     assert r_graph.status_code == 200
-    priv_node = next(n for n in r_graph.json()["nodes"] if n["id"] == priv_id)
-    assert priv_node["memory_count"] >= 1 and priv_node["event_count"] >= 1
+    med_node = next(n for n in r_graph.json()["nodes"] if n["id"] == med_id)
+    assert med_node["memory_count"] >= 1 and med_node["event_count"] >= 1
 
     # 7. Memory delete
     r_del = client.delete(f"/api/memory/{mem_id}")
@@ -1747,13 +1737,13 @@ def test_migrations_multilayer_graph_todos_notebooks_downloads_and_legacy_docs(e
     import io
     import zipfile as _zf
 
-    # 1. Verify PRAGMA user_version == 2 & non-destructive migration
+    # 1. Verify PRAGMA user_version == 3 & folders/todos/notebooks tables exist
     with env.db._connect() as conn:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 3
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert "todo_items" in tables and "notebooks" in tables
+        assert {"todo_items", "notebooks", "folders"} <= tables
 
-    # 2. Parse synthetic .odt (with heading + table + INN/phone) and legacy .doc (RTF-wrapped or OLE2)
+    # 2. Parse synthetic .odt + legacy .doc
     odt_path = env.tmp_path / "contract_partner.odt"
     content_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -1788,51 +1778,34 @@ def test_migrations_multilayer_graph_todos_notebooks_downloads_and_legacy_docs(e
     assert r_odt["status"] == "ingested" and r_doc["status"] == "ingested"
     odt_id, doc_legacy_id = r_odt["doc_id"], r_doc["doc_id"]
 
-    # Private doc should stay isolated from MCP even with multi-layer graph & todos/notebooks
-    priv_txt = env.tmp_path / "secret_doc.txt"
-    priv_txt.write_text("Закрытый ИНН 7707083893 и секретный протокол.", encoding="utf-8")
-    r_priv = ingest_file(priv_txt, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False, privacy_level="local_only")
-    priv_id = r_priv["doc_id"]
-
     # 3. Verify unique_relations == get_graph_data edge_count (no double-counting) and multi-layer graph
     stats = env.db.get_stats()
-    g_base = env.db.get_graph_data(allow_local_only=True)
+    g_base = env.db.get_graph_data()
     assert stats["unique_relations"] == g_base["edge_count"]
     assert stats["relations"] >= stats["unique_relations"]
 
-    g_layers = env.db.get_graph_data(include_entities=True, include_topics=True, hide_semantic=True, allow_local_only=True)
+    g_layers = env.db.get_graph_data(include_entities=True, include_topics=True, hide_semantic=True)
     assert g_layers["entity_node_count"] >= 1
     assert g_layers["topic_node_count"] >= 1
     assert all(e["relation_type"] != "semantic_similar" for e in g_layers["edges"])
 
-    g_mcp_safe = env.db.get_graph_data(include_entities=True, include_topics=True, allow_local_only=False)
-    assert all(n["id"] != priv_id and n["privacy_level"] != "local_only" for n in g_mcp_safe["nodes"])
-
-    # 4. Todos & Notebooks CRUD via REST API and MCP (with local_only enforcement)
+    # 4. Todos & Notebooks CRUD via REST API and MCP
     client = TestClient(web_ui.app)
     r_td = client.post("/api/todos", json={"title": "Проверить счёт SKU-ODT-7", "priority": "high", "doc_id": odt_id})
     assert r_td.status_code == 200 and r_td.json()["ok"] is True
     todo_id = r_td.json()["todo"]["id"]
 
-    r_td_priv = client.post("/api/todos", json={"title": "Секретная задача", "doc_id": priv_id, "privacy_level": "local_only"})
-    assert r_td_priv.status_code == 200
-    priv_todo_id = r_td_priv.json()["todo"]["id"]
-
     r_nb = client.post("/api/notebooks", json={"title": "Сводка Омега", "content": "# Итоги\nПервый пункт", "doc_id": odt_id})
     assert r_nb.status_code == 200 and r_nb.json()["ok"] is True
     nb_id = r_nb.json()["notebook"]["id"]
 
-    # MCP manage_todos / manage_notebooks append & cloud-safe isolation
     mcp_todos = mcp_server.manage_todos(action="list")
     assert any(t["id"] == todo_id for t in mcp_todos["todos"])
-    assert all(t["id"] != priv_todo_id for t in mcp_todos["todos"])
     assert mcp_server.manage_todos(action="toggle", todo_id=todo_id)["todo"]["done"] == 1
-    assert mcp_server.manage_todos(action="toggle", todo_id=priv_todo_id)["ok"] is False
 
     mcp_nb_upd = mcp_server.manage_notebooks(action="save", notebook_id=nb_id, content="Дополнение от агента", append=True)
     assert mcp_nb_upd["ok"] is True and "Первый пункт" in mcp_nb_upd["notebook"]["content"] and "Дополнение от агента" in mcp_nb_upd["notebook"]["content"]
 
-    # Passport includes analysis_stages & todos
     r_pass = client.get(f"/api/documents/{odt_id}")
     assert r_pass.status_code == 200
     pdata = r_pass.json()
@@ -1853,3 +1826,303 @@ def test_migrations_multilayer_graph_todos_notebooks_downloads_and_legacy_docs(e
     assert r_upd_chk.status_code == 200 and "schema_version" in r_upd_chk.json()
     r_reanalyze = client.post("/api/system/reanalyze")
     assert r_reanalyze.status_code == 200 and r_reanalyze.json()["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 New Audit Regression Suite (Concurrency, Folders, Graph, Parsing, Security, Batch MCP)
+# ---------------------------------------------------------------------------
+
+
+def test_vault_two_process_concurrency_40_of_40(tmp_path: Path):
+    import subprocess
+    import sys
+
+    cfg_path = tmp_path / "config.toml"
+    shutil.copy2(REPO_ROOT / "config.default.toml", cfg_path)
+    cfg = HarnessConfig.load(cfg_path)
+    cfg.ensure_directories()
+
+    worker_code = """
+import os, sys
+from pathlib import Path
+os.environ['HARNESS_DISABLE_KEYRING'] = '1'
+os.environ['HARNESS_MASTER_KEY'] = 'conc-key-2026'
+from src.config import HarnessConfig
+from src.crypto_vault import resolve_runtime_db_path, seal_active_vault_session, close_vault_sessions
+from src.db import HarnessDB
+
+cfg = HarnessConfig.load(Path(sys.argv[1]))
+wid = sys.argv[2]
+for i in range(20):
+    db = HarnessDB(resolve_runtime_db_path(cfg), embedding_dim=cfg.embedding_dimensions)
+    db.memory_save(topic='Concurrency', fact=f'worker-{wid}-item-{i}', author_agent=f'w{wid}')
+seal_active_vault_session(cfg)
+close_vault_sessions(seal=False)
+"""
+    env_vars = {**os.environ, "HARNESS_DISABLE_KEYRING": "1", "HARNESS_MASTER_KEY": "conc-key-2026", "PYTHONPATH": str(REPO_ROOT)}
+    p1 = subprocess.Popen([sys.executable, "-c", worker_code, str(cfg_path), "A"], cwd=str(REPO_ROOT), env=env_vars)
+    p2 = subprocess.Popen([sys.executable, "-c", worker_code, str(cfg_path), "B"], cwd=str(REPO_ROOT), env=env_vars)
+    assert p1.wait(timeout=60) == 0
+    assert p2.wait(timeout=60) == 0
+
+    from src.crypto_vault import close_vault_sessions, resolve_runtime_db_path
+
+    os.environ["HARNESS_DISABLE_KEYRING"] = "1"
+    os.environ["HARNESS_MASTER_KEY"] = "conc-key-2026"
+    try:
+        db = HarnessDB(resolve_runtime_db_path(cfg), embedding_dim=cfg.embedding_dimensions)
+        mems = db.memory_search("", limit=100)
+        facts = {m["fact"] for m in mems}
+        assert len(facts) == 40, f"Lost update detected: expected 40, got {len(facts)}"
+    finally:
+        close_vault_sessions(seal=False)
+
+
+def test_nested_folders_case_rename_leaf_paths_and_locked_fields(env):
+    env.db.ensure_folder("Письма/Jobcenter/2026")
+    # Case-insensitive fold_key deduplication keeps canonical capitalization
+    dedup = env.db.ensure_folder("письма/jobcenter/2026")
+    assert dedup["path"] == "Письма/Jobcenter/2026"
+
+    long_name = "очень_длинное_имя_документа_" * 8 + ".txt"
+    f = env.tmp_path / long_name
+    f.write_text("Уведомление Jobcenter от 2026-08-01 ИНН 7707083893", encoding="utf-8")
+    res = ingest_file(f, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False, forced_topic="Письма/Jobcenter/2026")
+    did = res["doc_id"]
+    rel_arch = res["archive_path"]
+    assert len(rel_arch) <= 185
+    assert "Письма/Jobcenter/2026/" in rel_arch
+
+    # 2-step case-only rename + nested rename updates documents & archive disk files cleanly
+    rn = env.db.rename_folder("Письма/Jobcenter", "Письма/ДЦ", cfg=env.cfg)
+    assert rn["ok"] is True and rn["updated_docs"] == 1
+    pass_after = env.db.get_document_passport(did)
+    assert pass_after["topic"] == "Письма/ДЦ/2026"
+    assert (env.cfg.root_dir / pass_after["archive_path"]).is_file()
+
+    # Web UI metadata move preserves raw status and locks edited fields against agent overwrite
+    client = TestClient(web_ui.app)
+    r_mv = client.patch(f"/api/documents/{did}/metadata", json={"topic": "Финансы/Налоги", "summary": "Закреплено пользователем"})
+    assert r_mv.status_code == 200
+    p_ui = env.db.get_document_passport(did)
+    assert p_ui["analysis_status"] == "raw"
+    assert {"topic", "summary"} <= set(p_ui["locked_fields"])
+
+    # Agent update without force_overwrite_locked cannot overwrite locked topic or summary
+    env.db.update_document_analysis(doc_id=did, topic="Другое", summary="Попытка перезаписи", actor="external_agent")
+    p_after_ag = env.db.get_document_passport(did)
+    assert p_after_ag["topic"] == "Финансы/Налоги"
+    assert p_after_ag["summary"] == "Закреплено пользователем"
+    assert p_after_ag["analysis_status"] == "verified_agent"
+
+    # Recheck flags document back into get_review_queue
+    rq = mcp_server.request_recheck(doc_id=did, reason="Проверить приложение")
+    assert rq["ok"] is True and rq["flagged_count"] == 1
+    q = mcp_server.get_review_queue(limit=10)
+    assert any(it["doc_id"] == did and it["analysis_status"] == "needs_recheck" for it in q["items"])
+
+
+def test_clean_ai_graph_iban_isolation_tombstones_and_email_threads(env):
+    # 1. IBAN numbers must NOT generate false shared_phone hits; mtime_fallback must NOT create shared_event_date
+    f1 = env.tmp_path / "iban_a.txt"
+    f2 = env.tmp_path / "iban_b.txt"
+    f1.write_text("Перевод на счёт IBAN: DE89 3704 0044 0532 0130 00.", encoding="utf-8")
+    f2.write_text("Медицинская карта пациента: результаты анализа крови на витамин D за февраль.", encoding="utf-8")
+    r1 = ingest_file(f1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    r2 = ingest_file(f2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    p1 = env.db.get_document_passport(r1["doc_id"])
+    assert not any(t["tag_type"] == "phone" for t in p1["tags"])
+    assert not any(r["relation_type"] == "shared_event_date" for r in p1["related_documents"])
+
+    # 2. Rejected relation tombstone blocks auto-recreation on rebuild
+    with env.db._connect() as _c:
+        _c.execute(
+            "DELETE FROM relations WHERE relation_type = 'semantic_similar' AND ((source_doc_id = ? AND target_doc_id = ?) OR (source_doc_id = ? AND target_doc_id = ?))",
+            (r1["doc_id"], r2["doc_id"], r2["doc_id"], r1["doc_id"]),
+        )
+        _c.commit()
+    rid = env.db.add_relation(
+        source_doc_id=r1["doc_id"],
+        target_doc_id=r2["doc_id"],
+        relation_type="semantic_similar",
+        shared_value="cosine:0.90",
+        confidence=0.90,
+        status="proposed",
+        bidirectional=True,
+    )
+    assert rid >= 1
+    props = env.db.get_related_documents(r1["doc_id"], include_proposed=True)
+    rel_row = next(x for x in props if x["doc_id"] == r2["doc_id"])
+    rev_res = mcp_server.review_graph_relations([{"relation_id": rel_row["relation_id"], "action": "reject"}])
+    assert rev_res["ok"] is True
+    # Attempting to re-add as proposed must be ignored due to rejected tombstone
+    assert env.db.add_relation(source_doc_id=r1["doc_id"], target_doc_id=r2["doc_id"], relation_type="semantic_similar", shared_value="cosine:0.91", status="proposed") == 0
+
+    # 3. Email threading (Message-ID <-> In-Reply-To)
+    e1 = EmailMessage()
+    e1["Subject"] = "Запрос счёта"
+    e1["From"] = "alice@example.com"
+    e1["To"] = "bob@example.com"
+    e1["Message-ID"] = "<msg-100@example.com>"
+    e1.set_content("Прошу прислать счёт № 100.")
+    ep1 = env.tmp_path / "mail1.eml"
+    ep1.write_bytes(e1.as_bytes())
+
+    e2 = EmailMessage()
+    e2["Subject"] = "Re: Запрос счёта"
+    e2["From"] = "bob@example.com"
+    e2["To"] = "alice@example.com"
+    e2["Message-ID"] = "<msg-101@example.com>"
+    e2["In-Reply-To"] = "<msg-100@example.com>"
+    e2.set_content("Высылаем счёт в ответ.")
+    ep2 = env.tmp_path / "mail2.eml"
+    ep2.write_bytes(e2.as_bytes())
+
+    re1 = ingest_file(ep1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    re2 = ingest_file(ep2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    assert any(r["relation_type"] == "email_thread" and r["doc_id"] == re1["doc_id"] for r in env.db.get_related_documents(re2["doc_id"]))
+
+
+def test_encodings_zero_byte_zipbomb_cp866_and_rfc822(env):
+    import zipfile as _zf
+    from src.parser import decode_text_bytes
+
+    assert "Привет мир" in decode_text_bytes("Привет мир!".encode("cp1251"))
+    assert "Тест UTF16" in decode_text_bytes("Тест UTF16".encode("utf-16"))
+    assert "€" in decode_text_bytes("Preis 100 €".encode("iso-8859-15"))
+
+    # 0-byte file -> quarantined immediately before SHA-256 duplicate collision
+    zfile = env.cfg.inbox_dir / "empty_zero.txt"
+    zfile.write_bytes(b"")
+    r_zero = ingest_file(zfile, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=True)
+    assert r_zero["status"] == "quarantined"
+
+    # Zip-bomb file count limit blocked safely
+    bomb = env.tmp_path / "many_files.zip"
+    with _zf.ZipFile(bomb, "w") as zf:
+        for i in range(520):
+            zf.writestr(f"f_{i}.txt", b"ok")
+    with pytest.raises(ValueError):
+        _extract_zip_safely(bomb, env.tmp_path / "out_bomb", max_files=500)
+
+    # CP866 non-UTF8 Cyrillic filenames inside ZIP (write ASCII placeholder, then patch raw CP866 bytes without 0x800 flag)
+    cp_zip = env.tmp_path / "cyr_cp866.zip"
+    placeholder = "aaaaaaaaaaaa"
+    raw_cp866 = "документ.txt".encode("cp866")
+    assert len(raw_cp866) == len(placeholder)
+    with _zf.ZipFile(cp_zip, "w") as zf:
+        zf.writestr(placeholder, "Содержимое архива".encode("utf-8"))
+    cp_zip.write_bytes(cp_zip.read_bytes().replace(placeholder.encode("ascii"), raw_cp866))
+    extracted = _extract_zip_safely(cp_zip, env.tmp_path / "out_cp866")
+    assert len(extracted) == 1 and extracted[0].name == "документ.txt"
+
+    # Nested message/rfc822 attachment inside EML
+    inner = EmailMessage()
+    inner["Subject"] = "Вложенное письмо"
+    inner.set_content("Текст вложенного письма: код RFC-822.")
+    outer = EmailMessage()
+    outer["Subject"] = "Пересылка письма"
+    outer["From"] = "fwd@example.com"
+    outer.set_content("См. пересланное сообщение.")
+    outer.add_attachment(inner)
+    outer_eml = env.tmp_path / "nested_rfc822.eml"
+    outer_eml.write_bytes(outer.as_bytes())
+    parsed_eml = env.parser.parse(outer_eml)
+    assert "Вложенное письмо" in parsed_eml.pages[0]["text"] and "RFC-822" in parsed_eml.pages[0]["text"]
+
+
+def test_webui_security_csrf_native_open_and_vault_423_unlock(env, monkeypatch: pytest.MonkeyPatch):
+    from src.crypto_vault import clear_session_master_key, close_vault_sessions
+
+    f = env.tmp_path / "native_doc.txt"
+    f.write_text("Документ для открытия на ПК.", encoding="utf-8")
+    res = ingest_file(f, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    did = res["doc_id"]
+
+    opened: list[str] = []
+    revealed: list[str] = []
+    monkeypatch.setattr("src.web_ui.open_file_natively", lambda p: opened.append(str(p)))
+    monkeypatch.setattr("src.web_ui.reveal_file_in_os", lambda p: revealed.append(str(p)))
+
+    client = TestClient(web_ui.app)
+    # CSRF Origin check
+    r_csrf = client.post("/api/backup", headers={"origin": "https://evil.example"})
+    assert r_csrf.status_code == 403
+
+    r_open = client.post(f"/api/documents/{did}/open-native")
+    assert r_open.status_code == 200 and r_open.json()["ok"] is True and len(opened) == 1
+    r_rev = client.post(f"/api/documents/{did}/reveal")
+    assert r_rev.status_code == 200 and r_rev.json()["ok"] is True and len(revealed) == 1
+
+    # Vault lock -> 423 Locked -> unlock -> 200 OK
+    r_lock = client.post("/api/vault/lock")
+    assert r_lock.status_code == 200 and r_lock.json()["vault_locked"] is True
+    monkeypatch.delenv("HARNESS_MASTER_KEY", raising=False)
+    assert client.get("/api/documents").status_code == 423
+
+    # Wrong passphrase rejected
+    assert client.post("/api/vault/unlock", json={"passphrase": "wrong-password"}).status_code == 403
+    # Correct passphrase unlocks
+    r_un = client.post("/api/vault/unlock", json={"passphrase": "pytest-docvault-key-2026"})
+    assert r_un.status_code == 200 and r_un.json()["vault_locked"] is False
+    assert client.get("/api/documents").status_code == 200
+    clear_session_master_key(env.cfg)
+    close_vault_sessions(seal=False)
+
+
+def test_batch_mcp_recovery_downgrade_guard_updater_and_model_manager(env, monkeypatch: pytest.MonkeyPatch):
+    from src.model_lifecycle import _REGISTRY
+    from src.runtime import get_model_manager
+    from src.updater import check_github_updates
+
+    # 1. Batch MCP tools: batch_get_passports + batch_update_document_analysis + manage_folders + get_daily_brief compact
+    f1 = env.tmp_path / "batch1.txt"
+    f2 = env.tmp_path / "batch2.txt"
+    f1.write_text("Документ пакет 1: договор № Б-1", encoding="utf-8")
+    f2.write_text("Документ пакет 2: договор № Б-2", encoding="utf-8")
+    d1 = ingest_file(f1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)["doc_id"]
+    d2 = ingest_file(f2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)["doc_id"]
+
+    q_before = mcp_server.get_review_queue(limit=20)
+    assert q_before["total_pending"] >= 2
+    bp = mcp_server.batch_get_passports([d1, d2], detail="compact")
+    assert bp["ok"] is True and bp["count"] == 2
+
+    bu = mcp_server.batch_update_document_analysis(
+        [
+            {"doc_id": d1, "topic": "Договоры/Аренда", "summary": "Пакетно проверен 1"},
+            {"doc_id": d2, "topic": "Договоры/Поставка", "summary": "Пакетно проверен 2"},
+        ]
+    )
+    assert bu["ok"] is True and bu["updated_count"] == 2
+    assert mcp_server.manage_folders(action="list")["count"] >= 2
+
+    # 2. Backup & Restore + Reconcile
+    bkp = env.db.checkpoint_and_backup(env.cfg.backups_dir, keep_count=2)
+    env.db.memory_save(topic="Temp", fact="After backup only", author_agent="test")
+    rest = env.db.restore_backup(bkp, cfg=env.cfg, passphrase="pytest-docvault-key-2026")
+    assert rest["ok"] is True
+    assert not any(m["fact"] == "After backup only" for m in env.db.memory_search("After backup only"))
+    rec = env.db.reconcile_archive(env.cfg)
+    assert rec["ok"] is True and rec["missing_archive"] == []
+
+    # 3. Downgrade Guard refuses opening DB with higher user_version
+    future_db = env.tmp_path / "future.db"
+    with sqlite3.connect(str(future_db)) as fconn:
+        fconn.execute("PRAGMA user_version = 99;")
+    with pytest.raises(RuntimeError, match="newer than DocVault"):
+        HarnessDB(future_db, embedding_dim=384)
+
+    # 4. Updater non-git check returns structured dict safely
+    upd = check_github_updates(env.cfg, fetch=False)
+    assert upd["ok"] is True and upd["mode"] == "none"
+
+    # 5. ModelManager singletons do not accumulate duplicate registry entries
+    mm = get_model_manager()
+    before_len = len(_REGISTRY)
+    _ = mm.get_embedder(env.cfg)
+    _ = mm.get_embedder(env.cfg)
+    _ = mm.get_parser(env.cfg)
+    _ = mm.get_parser(env.cfg)
+    assert len(_REGISTRY) - before_len <= 2
+

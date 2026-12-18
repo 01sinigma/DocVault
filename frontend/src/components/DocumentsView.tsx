@@ -2,1050 +2,986 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  AlertTriangle,
-  Archive,
-  Calendar,
+  AlertCircle,
   Check,
-  CheckCircle2,
   Download,
-  Edit2,
   ExternalLink,
-  FileText,
-  FolderSync,
-  Image as ImageIcon,
+  Eye,
+  FileArchive,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
   Lock,
-  Network,
-  Plus,
+  Pencil,
   RefreshCw,
-  ShieldCheck,
-  Square,
-  Table as TableIcon,
+  Search,
+  Sparkles,
+  Tag,
   Upload,
   X,
 } from 'lucide-react';
-import { apiDownloadZip, apiGet, apiPost, apiUpload } from '../api';
-import type { DocumentDetail, DocumentSummary, QuarantineItem, StatusResponse, TodoItem } from '../types';
+import { apiDownloadZip, apiGet, apiOpenNative, apiPatch, apiPost, apiRevealInOs } from '../api';
+import type {
+  DocDetail,
+  DocItem,
+  FolderNode,
+  QuarantineItem,
+  StatusInfo,
+  TagDefinition,
+} from '../types';
+import { FolderTreePicker } from './FolderTreePicker';
+import { ReviewStatusBadge } from './ReviewStatusBadge';
 
 interface Props {
-  status: StatusResponse | null;
-  documents: DocumentSummary[];
-  selectedDocId: string | null;
-  focusPage: number | null;
-  onSelectDoc: (docId: string | null) => void;
-  onFocusInGraph: (docId: string) => void;
-  onRefreshAll: () => Promise<void>;
-  notify: (msg: string, isErr?: boolean) => void;
+  docs: DocItem[];
+  folders: FolderNode[];
+  tagDefs: TagDefinition[];
+  quarantine: QuarantineItem[];
+  status: StatusInfo | null;
+  selectedDocId: string;
+  focusPageNum: number;
+  activeFolderPath: string;
+  onSelectFolder: (path: string) => void;
+  onSelectDoc: (docId: string, page?: number) => void;
+  onOpenUpload: (initial?: Array<{ file: File; relativePath: string }>) => void;
+  onRefresh: () => Promise<void>;
+  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
 
-type DetailTab = 'markdown' | 'pages' | 'tables' | 'entities' | 'links';
-
 export function DocumentsView({
+  docs,
+  folders,
+  tagDefs,
+  quarantine,
   status,
-  documents,
   selectedDocId,
-  focusPage,
+  focusPageNum,
+  activeFolderPath,
+  onSelectFolder,
   onSelectDoc,
-  onFocusInGraph,
-  onRefreshAll,
+  onOpenUpload,
+  onRefresh,
   notify,
 }: Props) {
-  const [topicFilter, setTopicFilter] = useState<string>('');
-  const [nameFilter, setNameFilter] = useState<string>('');
-  const [privacyFilter, setPrivacyFilter] = useState<string>('');
-  const [detail, setDetail] = useState<DocumentDetail | null>(null);
-  const [detailTab, setDetailTab] = useState<DetailTab>(focusPage ? 'pages' : 'markdown');
+  const [searchQ, setSearchQ] = useState('');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'pending' | 'verified' | 'recheck'>('all');
+  const [detail, setDetail] = useState<DocDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
-  const [uploadTopic, setUploadTopic] = useState('');
-  const [showQuarantine, setShowQuarantine] = useState(false);
-  const [quarantine, setQuarantine] = useState<QuarantineItem[]>([]);
-  const [qPassMap, setQPassMap] = useState<Record<string, string>>({});
-  const [renderedPages, setRenderedPages] = useState<Record<number, boolean>>({});
-  const [editingPage, setEditingPage] = useState<Record<number, string>>({});
-  const [editingMeta, setEditingMeta] = useState(false);
-  const [metaTopic, setMetaTopic] = useState('');
-  const [metaSummary, setMetaSummary] = useState('');
-  const [newTagType, setNewTagType] = useState('');
+  const [innerTab, setInnerTab] = useState<'markdown' | 'tables' | 'tags' | 'links'>('markdown');
+  const [brokenImgPages, setBrokenImgPages] = useState<Record<number, boolean>>({});
+
+  // Folder create / rename modal
+  const [folderModal, setFolderModal] = useState<{ mode: 'create' | 'rename'; path: string; input: string } | null>(null);
+
+  // Move / Metadata modal
+  const [moveModal, setMoveModal] = useState<{
+    docId: string;
+    filename: string;
+    topic: string;
+    summary: string;
+    docDate: string;
+  } | null>(null);
+
+  // Tag add form
+  const [newTagType, setNewTagType] = useState('doc_number');
   const [newTagVal, setNewTagVal] = useState('');
-  const [newDocTodo, setNewDocTodo] = useState('');
-  const [zipLoading, setZipLoading] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [zipBusy, setZipBusy] = useState(false);
+
+  const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   const filteredDocs = useMemo(() => {
-    const q = nameFilter.trim().toLowerCase();
-    return documents.filter((d) => {
-      if (topicFilter && d.topic !== topicFilter) return false;
-      if (privacyFilter && d.privacy_level !== privacyFilter) return false;
-      if (q && !d.filename.toLowerCase().includes(q) && !(d.summary || '').toLowerCase().includes(q)) return false;
+    const q = searchQ.trim().toLowerCase();
+    const prefix = activeFolderPath ? `${activeFolderPath}/` : '';
+    return docs.filter((d) => {
+      if (activeFolderPath && d.topic !== activeFolderPath && !d.topic.startsWith(prefix)) {
+        return false;
+      }
+      const ast = d.analysis_status || (d.quality_tier?.startsWith('high:') && d.quality_tier.includes('agent') ? 'verified_agent' : 'raw');
+      if (reviewFilter === 'pending' && ast === 'verified_agent') return false;
+      if (reviewFilter === 'verified' && ast !== 'verified_agent') return false;
+      if (reviewFilter === 'recheck' && ast !== 'needs_recheck' && !d.recheck_requested) return false;
+      if (q) {
+        const hay = `${d.filename} ${d.original_filename || ''} ${d.topic} ${d.summary}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [documents, topicFilter, privacyFilter, nameFilter]);
+  }, [docs, activeFolderPath, reviewFilter, searchQ]);
 
-  const loadDetail = (docId: string) => {
-    setLoadingDetail(true);
-    apiGet<DocumentDetail>(`/api/documents/${encodeURIComponent(docId)}`)
-      .then((d) => {
-        setDetail(d);
-        setMetaTopic(d.topic || '');
-        setMetaSummary(d.summary || '');
-        const autoOpen: Record<number, boolean> = {};
-        const edits: Record<number, string> = {};
-        for (const p of d.pages || []) {
-          if (p.screenshot_url) autoOpen[p.page_num] = true;
-          edits[p.page_num] = p.text || '';
-        }
-        setRenderedPages(autoOpen);
-        setEditingPage(edits);
-        if (focusPage) setDetailTab('pages');
-      })
-      .catch((e) => notify(String(e), true))
-      .finally(() => setLoadingDetail(false));
-  };
+  const effectiveDocId = useMemo(() => {
+    if (selectedDocId && docs.some((d) => d.doc_id === selectedDocId)) return selectedDocId;
+    return filteredDocs[0]?.doc_id || docs[0]?.doc_id || '';
+  }, [selectedDocId, docs, filteredDocs]);
 
-  useEffect(() => {
-    if (!selectedDocId) {
+  async function loadDetail(docId: string) {
+    if (!docId) {
       setDetail(null);
       return;
     }
-    setEditingMeta(false);
-    loadDetail(selectedDocId);
-  }, [selectedDocId, focusPage]);
+    setLoadingDetail(true);
+    setBrokenImgPages({});
+    try {
+      const res = await apiGet<DocDetail>(`/api/documents/${encodeURIComponent(docId)}`);
+      setDetail(res);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setLoadingDetail(false);
+    }
+  }
 
   useEffect(() => {
-    if (!selectedDocId) return;
-    const onSync = () => loadDetail(selectedDocId);
-    window.addEventListener('docvault:sync', onSync);
-    return () => window.removeEventListener('docvault:sync', onSync);
-  }, [selectedDocId]);
+    void loadDetail(effectiveDocId);
+  }, [effectiveDocId]);
 
-  async function handleFiles(files: FileList | null) {
-    if (!files || !files.length) return;
-    setUploading(true);
+  useEffect(() => {
+    if (!detail || focusPageNum <= 1) return;
+    const el = pageRefs.current[focusPageNum];
+    if (el) {
+      window.setTimeout(() => el.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
+    }
+  }, [detail?.doc_id, focusPageNum]);
+
+  async function handleOpenNative(docId: string) {
     try {
-      let ok = 0;
-      for (const f of Array.from(files)) {
-        const res = await apiUpload(f, uploadTopic, 'standard');
-        if (res.doc_id) onSelectDoc(res.doc_id);
-        ok += 1;
+      const res = await apiOpenNative(docId, 'archive');
+      notify(`Открыт файл: ${res.filename}`, 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }
+
+  async function handleReveal(docId: string) {
+    try {
+      const res = await apiRevealInOs(docId, 'archive');
+      notify(`Показан в папке: ${res.filename}`, 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }
+
+  async function handleSaveFolderModal(e: React.FormEvent) {
+    e.preventDefault();
+    if (!folderModal || !folderModal.input.trim()) return;
+    try {
+      if (folderModal.mode === 'create') {
+        const fullPath = folderModal.path ? `${folderModal.path}/${folderModal.input.trim()}` : folderModal.input.trim();
+        await apiPost('/api/folders', { path: fullPath });
+        onSelectFolder(fullPath);
+        notify(`Папка «${fullPath}» создана`, 'ok');
+      } else {
+        await apiPatch('/api/folders', { old_path: folderModal.path, new_path: folderModal.input.trim() });
+        onSelectFolder(folderModal.input.trim());
+        notify('Папка переименована', 'ok');
       }
-      notify(`Загружено файлов: ${ok}`);
-      await onRefreshAll();
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setUploading(false);
+      setFolderModal(null);
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
     }
   }
 
-  async function handleScanInbox() {
-    try {
-      const res = await apiPost<{ processed: number }>('/api/inbox/scan');
-      notify(`Обработано из INBOX: ${res.processed}`);
-      await onRefreshAll();
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function openQuarantine() {
-    setShowQuarantine((v) => !v);
-    try {
-      const items = await apiGet<QuarantineItem[]>('/api/quarantine');
-      setQuarantine(items);
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function retryQuarantine(filename: string) {
-    try {
-      await apiPost('/api/quarantine/retry', { filename, password: qPassMap[filename] || '' });
-      notify(`Повторная обработка: ${filename}`);
-      setQuarantine(await apiGet<QuarantineItem[]>('/api/quarantine'));
-      await onRefreshAll();
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function togglePrivacy(doc: DocumentDetail) {
-    const next = doc.privacy_level === 'local_only' ? 'standard' : 'local_only';
-    try {
-      await apiPost(`/api/documents/${encodeURIComponent(doc.doc_id)}/privacy`, { privacy_level: next });
-      notify(`Приватность изменена на ${next}`);
-      await onRefreshAll();
-      const refreshed = await apiGet<DocumentDetail>(`/api/documents/${encodeURIComponent(doc.doc_id)}`);
-      setDetail(refreshed);
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function savePageText(docId: string, pageNum: number) {
-    try {
-      await apiPost(`/api/documents/${encodeURIComponent(docId)}/pages/${pageNum}/markdown`, {
-        markdown_text: editingPage[pageNum] ?? '',
-        clear_vlm_flag: true,
-      });
-      notify(`Страница ${pageNum} сохранена и переиндексирована`);
-      const refreshed = await apiGet<DocumentDetail>(`/api/documents/${encodeURIComponent(docId)}`);
-      setDetail(refreshed);
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function saveMetadata(docId: string) {
-    try {
-      await apiPost(`/api/documents/${encodeURIComponent(docId)}/metadata`, {
-        topic: metaTopic.trim() || undefined,
-        summary: metaSummary.trim(),
-      });
-      setEditingMeta(false);
-      notify('Метаданные документа обновлены');
-      await onRefreshAll();
-      loadDetail(docId);
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function reviewTag(tagId: number, statusVal: 'verified' | 'rejected') {
-    if (!detail) return;
-    try {
-      await apiPost(`/api/tags/${tagId}/review`, { status: statusVal });
-      notify(statusVal === 'verified' ? 'Тег подтверждён' : 'Тег отклонён');
-      loadDetail(detail.doc_id);
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function verifyAllTags(docId: string) {
-    try {
-      await apiPost(`/api/documents/${encodeURIComponent(docId)}/tags/verify-all`);
-      notify('Все теги документа подтверждены');
-      loadDetail(docId);
-    } catch (e) {
-      notify(String(e), true);
-    }
-  }
-
-  async function addManualTag(e: React.FormEvent) {
+  async function handleSaveMoveModal(e: React.FormEvent) {
     e.preventDefault();
-    if (!detail || !newTagType.trim() || !newTagVal.trim()) return;
+    if (!moveModal) return;
     try {
-      await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/tags`, {
-        tag_type: newTagType.trim(),
-        value: newTagVal.trim(),
-        status: 'verified',
+      await apiPatch(`/api/documents/${encodeURIComponent(moveModal.docId)}/metadata`, {
+        topic: moveModal.topic.trim() || undefined,
+        summary: moveModal.summary,
+        doc_date: moveModal.docDate.trim(),
+        lock_edited_fields: true,
       });
-      setNewTagVal('');
-      notify('Тег добавлен');
-      loadDetail(detail.doc_id);
+      notify('Метаданные и папка сохранены (защищено от перезаписи AI)', 'ok');
+      const curId = moveModal.docId;
+      setMoveModal(null);
+      await onRefresh();
+      await loadDetail(curId);
     } catch (err) {
-      notify(String(err), true);
-    }
-  }
-
-  async function addDocTodo(e: React.FormEvent) {
-    e.preventDefault();
-    if (!detail || !newDocTodo.trim()) return;
-    try {
-      await apiPost('/api/todos', {
-        title: newDocTodo.trim(),
-        doc_id: detail.doc_id,
-        topic: detail.topic || 'Задачи',
-        privacy_level: detail.privacy_level,
-      });
-      setNewDocTodo('');
-      notify('Задача добавлена к документу');
-      await onRefreshAll();
-      loadDetail(detail.doc_id);
-    } catch (err) {
-      notify(String(err), true);
-    }
-  }
-
-  async function toggleDocTodo(t: TodoItem) {
-    if (!detail) return;
-    try {
-      await apiPost(`/api/todos/${t.id}`, { done: !t.done });
-      await onRefreshAll();
-      loadDetail(detail.doc_id);
-    } catch (err) {
-      notify(String(err), true);
+      notify(err instanceof Error ? err.message : String(err), 'err');
     }
   }
 
   async function handleDownloadZip() {
-    if (!filteredDocs.length) return;
-    setZipLoading(true);
+    if (zipBusy || filteredDocs.length === 0) return;
+    setZipBusy(true);
     try {
-      await apiDownloadZip(filteredDocs.map((d) => d.doc_id), topicFilter, true);
-      notify(`Архив .zip сформирован (${filteredDocs.length} док.)`);
+      await apiDownloadZip(
+        filteredDocs.map((d) => d.doc_id),
+        activeFolderPath,
+        true,
+      );
+      notify('ZIP-архив скачан', 'ok');
     } catch (err) {
-      notify(String(err), true);
+      notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
-      setZipLoading(false);
+      setZipBusy(false);
     }
   }
 
   return (
-    <div className="flex flex-col h-full gap-4">
-      {/* Compact Inbox Bar */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragOver(false);
-          handleFiles(e.dataTransfer.files);
-        }}
-        className={`rounded-xl border p-3.5 transition-colors flex flex-wrap items-center justify-between gap-3 ${
-          dragOver ? 'border-dashed' : ''
-        }`}
-        style={{
-          background: dragOver ? 'var(--accent-soft)' : 'var(--surface)',
-          borderColor: dragOver ? 'var(--accent)' : 'var(--border)',
-        }}
-      >
-        <div className="flex flex-wrap items-center gap-2.5">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => handleFiles(e.target.files)}
-          />
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploading}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium text-white cursor-pointer disabled:opacity-60"
-            style={{ background: 'var(--accent)' }}
-          >
-            <Upload className="w-4 h-4" />
-            {uploading ? 'Загрузка...' : 'Загрузить файлы'}
-          </button>
-
-          <select
-            value={uploadTopic}
-            onChange={(e) => setUploadTopic(e.target.value)}
-            className="rounded-lg border px-2.5 py-2 text-sm"
-            style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-          >
-            <option value="">Автосортировка</option>
-            {(status?.topics || []).map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-
-          <button
-            onClick={handleScanInbox}
-            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-sm font-medium cursor-pointer"
-            style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-          >
-            <FolderSync className="w-4 h-4" />
-            Сканировать INBOX
-            {status && status.pending_inbox_files > 0 && (
-              <span className="px-1.5 py-0.5 text-xs rounded-full" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-                {status.pending_inbox_files}
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="text-xs hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
-            Перетащите PDF, Office, EML или ZIP
-          </span>
-          {(status?.quarantine_count || 0) > 0 && (
-            <button
-              onClick={openQuarantine}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-              style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
-            >
-              <AlertTriangle className="w-3.5 h-3.5" />
-              Карантин ({status?.quarantine_count})
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Quarantine Drawer */}
-      {showQuarantine && (
+    <div className="space-y-4">
+      {/* Top Quarantine alert */}
+      {quarantine.length > 0 && (
         <div
-          className="rounded-xl border p-4 space-y-2.5"
-          style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs"
+          style={{ background: 'var(--danger-bg)', borderColor: 'var(--border)', color: 'var(--danger)' }}
         >
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">Файлы в карантине</h3>
-            <button onClick={() => setShowQuarantine(false)} className="text-xs underline cursor-pointer" style={{ color: 'var(--text-muted)' }}>
-              Скрыть
-            </button>
-          </div>
-          {quarantine.length === 0 ? (
-            <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Карантин пуст.</p>
-          ) : (
-            quarantine.map((q) => (
-              <div key={q.filename} className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border" style={{ borderColor: 'var(--border)' }}>
-                <div className="min-w-0">
-                  <div className="text-sm font-medium truncate">{q.filename}</div>
-                  {q.error && <div className="text-xs" style={{ color: 'var(--danger)' }}>{q.error}</div>}
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="password"
-                    placeholder="Пароль PDF (если нужен)"
-                    value={qPassMap[q.filename] || ''}
-                    onChange={(e) => setQPassMap((prev) => ({ ...prev, [q.filename]: e.target.value }))}
-                    className="rounded-lg border px-2.5 py-1 text-xs"
-                    style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-                  />
-                  <button
-                    onClick={() => retryQuarantine(q.filename)}
-                    className="px-3 py-1 rounded-lg text-xs font-medium text-white cursor-pointer"
-                    style={{ background: 'var(--accent)' }}
-                  >
-                    Повторить
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
+          <span className="flex items-center gap-2 font-medium">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            В карантине {quarantine.length} файл(ов): {quarantine.map((q) => q.filename).join(', ')}
+          </span>
+          <button
+            type="button"
+            onClick={async () => {
+              for (const q of quarantine) {
+                await apiPost('/api/quarantine/retry', { filename: q.filename, password: '' });
+              }
+              await onRefresh();
+            }}
+            className="rounded-md border px-2.5 py-1 font-medium"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+          >
+            Повторить разбор
+          </button>
         </div>
       )}
 
-      {/* Split Pane: List + Inspector */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-0">
-        {/* Document List */}
-        <div
-          className="lg:col-span-5 rounded-xl border flex flex-col min-h-[420px] max-h-[calc(100vh-220px)]"
+      {/* 3-pane responsive layout */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[240px_330px_1fr]">
+        {/* Pane 1: Nested Folder Tree */}
+        <aside
+          className="rounded-xl border p-3"
           style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
         >
-          <div className="p-3 border-b space-y-2" style={{ borderColor: 'var(--border)' }}>
-            <div className="flex items-center gap-2">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold">Папки архива</span>
+            <button
+              type="button"
+              onClick={() => setFolderModal({ mode: 'create', path: activeFolderPath, input: '' })}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium hover:bg-black/5"
+              style={{ color: 'var(--accent)' }}
+              title="Создать папку или подпапку"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              Новая
+            </button>
+          </div>
+          <div className="max-h-[420px] overflow-auto">
+            <FolderTreePicker
+              folders={folders}
+              selectedPath={activeFolderPath}
+              onSelect={onSelectFolder}
+              totalDocumentsCount={status?.stats?.documents ?? docs.length}
+              onCreateFolder={(parent) => setFolderModal({ mode: 'create', path: parent, input: '' })}
+              onRenameFolder={(p) => setFolderModal({ mode: 'rename', path: p, input: p })}
+            />
+          </div>
+        </aside>
+
+        {/* Pane 2: Document List */}
+        <section
+          className="flex flex-col rounded-xl border"
+          style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+        >
+          <div className="space-y-2 border-b p-3" style={{ borderColor: 'var(--border)' }}>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
               <input
                 type="text"
-                placeholder="Фильтр по имени или описанию..."
-                value={nameFilter}
-                onChange={(e) => setNameFilter(e.target.value)}
-                className="flex-1 rounded-lg border px-3 py-1.5 text-sm outline-none"
-                style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+                placeholder="Фильтр по названию, описанию..."
+                className="w-full rounded-lg border py-1.5 pr-7 pl-8 text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
               />
-              <button
-                onClick={onRefreshAll}
-                title="Обновить список"
-                className="p-2 rounded-lg border cursor-pointer"
-                style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-              >
-                <RefreshCw className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={topicFilter}
-                onChange={(e) => setTopicFilter(e.target.value)}
-                className="flex-1 rounded-lg border px-2.5 py-1.5 text-xs"
-                style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-              >
-                <option value="">Все темы ({documents.length})</option>
-                {(status?.topics || []).map((t) => (
-                  <option key={t} value={t}>{t}</option>
-                ))}
-              </select>
-              <select
-                value={privacyFilter}
-                onChange={(e) => setPrivacyFilter(e.target.value)}
-                className="rounded-lg border px-2.5 py-1.5 text-xs"
-                style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-              >
-                <option value="">Любой доступ</option>
-                <option value="standard">standard</option>
-                <option value="local_only">local_only</option>
-              </select>
-              {filteredDocs.length > 0 && (
+              {searchQ && (
                 <button
-                  onClick={handleDownloadZip}
-                  disabled={zipLoading}
-                  title="Скачать отфильтрованные документы и Markdown одним ZIP"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-                  style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                  type="button"
+                  onClick={() => setSearchQ('')}
+                  className="absolute top-1.5 right-2 rounded p-0.5 hover:bg-black/10"
                 >
-                  <Archive className="w-3.5 h-3.5" />
-                  {zipLoading ? '...' : 'ZIP'}
+                  <X className="h-3 w-3" />
                 </button>
               )}
             </div>
-          </div>
 
-          <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: 'var(--border)' }}>
-            {filteredDocs.length === 0 ? (
-              <div className="p-6 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
-                Документы не найдены. Загрузите файлы выше или проверьте фильтр.
-              </div>
-            ) : (
-              filteredDocs.map((d) => {
-                const active = d.doc_id === selectedDocId;
-                return (
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap gap-1 text-[11px]">
+                {([
+                  ['all', 'Все'],
+                  ['pending', 'Ожидают AI'],
+                  ['verified', 'Проверено'],
+                  ['recheck', 'Перепроверить'],
+                ] as const).map(([val, lbl]) => (
                   <button
-                    key={d.doc_id}
-                    onClick={() => onSelectDoc(d.doc_id)}
-                    className="w-full text-left p-3.5 transition-colors cursor-pointer block"
+                    key={val}
+                    type="button"
+                    onClick={() => setReviewFilter(val)}
+                    className="rounded px-2 py-1 font-medium"
                     style={{
-                      background: active ? 'var(--accent-soft)' : 'transparent',
-                      borderColor: 'var(--border)',
+                      background: reviewFilter === val ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                      color: reviewFilter === val ? 'var(--accent)' : 'var(--text-muted)',
                     }}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="text-sm font-medium break-words leading-snug">{d.filename}</span>
-                      {d.privacy_level === 'local_only' && (
-                        <span
-                          className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium"
-                          style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
-                        >
-                          <Lock className="w-3 h-3" />
-                          local_only
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-                      <span>{d.topic}</span>
-                      <span>·</span>
-                      <span>{d.page_count} стр.</span>
-                      <span>·</span>
-                      <span>{d.quality_tier}</span>
-                    </div>
-                    {d.summary && (
-                      <p className="mt-1.5 text-xs line-clamp-2" style={{ color: 'var(--text-muted)' }}>
-                        {d.summary}
-                      </p>
-                    )}
+                    {lbl}
                   </button>
-                );
-              })
-            )}
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={zipBusy || filteredDocs.length === 0}
+                onClick={() => void handleDownloadZip()}
+                className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                title="Скачать текущую выборку одним ZIP-архивом"
+              >
+                <FileArchive className="h-3 w-3" />
+                ZIP ({filteredDocs.length})
+              </button>
+            </div>
           </div>
-        </div>
 
-        {/* Document Detail Inspector */}
-        <div
-          className="lg:col-span-7 rounded-xl border flex flex-col min-h-[420px] max-h-[calc(100vh-220px)] overflow-hidden"
-          style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
-        >
-          {!selectedDocId ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center" style={{ color: 'var(--text-muted)' }}>
-              <FileText className="w-10 h-10 mb-3 opacity-50" />
-              <p className="text-sm font-medium">Выберите документ слева</p>
-              <p className="text-xs mt-1">Здесь откроются Markdown, страницы со сканами, таблицы, память и связи.</p>
-            </div>
-          ) : loadingDetail || !detail ? (
-            <div className="flex-1 flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
-              Загрузка карточки документа...
-            </div>
-          ) : (
-            <>
-              {/* Inspector Header */}
-              <div className="p-4 border-b space-y-3" style={{ borderColor: 'var(--border)' }}>
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h2 className="text-base font-semibold break-words">{detail.filename}</h2>
-                    <div className="text-xs mt-0.5 flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
-                      <span>Тема: {detail.topic}</span>
-                      <span>·</span>
-                      <span>ID: <code>{detail.doc_id.slice(0, 12)}</code></span>
-                      <span>·</span>
-                      <span>{detail.quality_tier}</span>
+          <div className="max-h-[640px] flex-1 divide-y overflow-auto" style={{ borderColor: 'var(--border)' }}>
+            {filteredDocs.map((d) => {
+              const active = d.doc_id === effectiveDocId;
+              return (
+                <div
+                  key={d.doc_id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectDoc(d.doc_id, 1)}
+                  onDoubleClick={() => void handleOpenNative(d.doc_id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') onSelectDoc(d.doc_id, 1);
+                  }}
+                  title="Клик — предпросмотр · Двойной клик — открыть в программе на ПК"
+                  className="group cursor-pointer p-3 transition-colors outline-none"
+                  style={{
+                    background: active ? 'var(--accent-soft)' : 'transparent',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-semibold">{d.filename}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        <span className="truncate">{d.topic}</span>
+                        {d.doc_date && <span>· {d.doc_date}</span>}
+                        <span>· {d.page_count} стр.</span>
+                      </div>
                     </div>
-                    {detail.summary && (
-                      <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                        {detail.summary}
-                      </p>
+
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleOpenNative(d.doc_id);
+                        }}
+                        className="rounded p-1 hover:bg-black/10"
+                        title="Открыть на ПК"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleReveal(d.doc_id);
+                        }}
+                        className="rounded p-1 hover:bg-black/10"
+                        title="Показать в папке"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setMoveModal({
+                            docId: d.doc_id,
+                            filename: d.filename,
+                            topic: d.topic,
+                            summary: d.summary || '',
+                            docDate: d.doc_date || '',
+                          });
+                        }}
+                        className="rounded p-1 hover:bg-black/10"
+                        title="Перенести в другую папку"
+                      >
+                        <FolderInput className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                    <ReviewStatusBadge
+                      analysisStatus={d.analysis_status}
+                      qualityTier={d.quality_tier}
+                      compact
+                    />
+                    {!d.is_active && (
+                      <span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
+                        Устаревшая версия
+                      </span>
                     )}
                   </div>
+                </div>
+              );
+            })}
+
+            {filteredDocs.length === 0 && (
+              <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                <p className="mb-2">Документов по текущему фильтру не найдено.</p>
+                <button
+                  type="button"
+                  onClick={() => onOpenUpload([])}
+                  className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-medium text-white"
+                  style={{ background: 'var(--accent)' }}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Загрузить файлы
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Pane 3: Document Detail Card */}
+        <section
+          className="min-w-0 rounded-xl border p-4"
+          style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+        >
+          {loadingDetail && !detail && (
+            <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              Загрузка документа...
+            </div>
+          )}
+
+          {!loadingDetail && !detail && (
+            <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              Выберите документ слева или перетащите файлы/папки в окно браузера
+            </div>
+          )}
+
+          {detail && (
+            <div className="space-y-4">
+              {/* Header + Primary OS Actions (Arch Change #2) */}
+              <div className="space-y-3 border-b pb-4" style={{ borderColor: 'var(--border)' }}>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h1 className="break-words text-base font-semibold">{detail.filename}</h1>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+                      <span className="font-medium" style={{ color: 'var(--text)' }}>{detail.topic}</span>
+                      {detail.doc_date && <span>· Дата: {detail.doc_date}</span>}
+                      <span>· {detail.page_count} стр.</span>
+                      <span>· {detail.table_count} табл.</span>
+                    </div>
+                  </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <ReviewStatusBadge
+                      analysisStatus={detail.analysis_status}
+                      qualityTier={detail.quality_tier}
+                    />
+                    {detail.locked_fields && detail.locked_fields.length > 0 && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+                        style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                        title={`Поля защищены от перезаписи AI: ${detail.locked_fields.join(', ')}`}
+                      >
+                        <Lock className="h-3 w-3" />
+                        Защищено ({detail.locked_fields.length})
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* 5 Explicit User Action Buttons */}
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenNative(detail.doc_id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium text-white"
+                    style={{ background: 'var(--accent)' }}
+                    title="Открыть файл на компьютере в программе по умолчанию"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Открыть на ПК
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleReveal(detail.doc_id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Показать в папке
+                  </button>
+
+                  {detail.can_preview_in_browser && (
                     <a
                       href={`/api/documents/${encodeURIComponent(detail.doc_id)}/original?inline=1`}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium"
-                      style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
+                      style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                     >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Открыть
+                      <Eye className="h-3.5 w-3.5" />
+                      В браузере
                     </a>
-                    <a
-                      href={`/api/documents/${encodeURIComponent(detail.doc_id)}/download?kind=original`}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium"
-                      style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Файл
-                    </a>
-                    <a
-                      href={`/api/documents/${encodeURIComponent(detail.doc_id)}/download?kind=markdown`}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium"
-                      style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      .md
-                    </a>
-                    <button
-                      onClick={() => setEditingMeta((v) => !v)}
-                      title="Редактировать тему и описание"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-                      style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => onFocusInGraph(detail.doc_id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-                      style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                    >
-                      <Network className="w-3.5 h-3.5" />
-                      В графе
-                    </button>
-                    <button
-                      onClick={() => togglePrivacy(detail)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-                      style={{
-                        background: detail.privacy_level === 'local_only' ? 'var(--danger-bg)' : 'var(--ok-bg)',
-                        color: detail.privacy_level === 'local_only' ? 'var(--danger)' : 'var(--ok)',
-                      }}
-                    >
-                      {detail.privacy_level === 'local_only' ? <Lock className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
-                      {detail.privacy_level}
-                    </button>
-                  </div>
+                  )}
+
+                  <a
+                    href={`/api/documents/${encodeURIComponent(detail.doc_id)}/download?kind=original`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Скачать файл
+                  </a>
+
+                  <a
+                    href={`/api/documents/${encodeURIComponent(detail.doc_id)}/download?kind=markdown`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Скачать .md
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMoveModal({
+                        docId: detail.doc_id,
+                        filename: detail.filename,
+                        topic: detail.topic,
+                        summary: detail.summary || '',
+                        docDate: detail.doc_date || '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    Папка / Описание
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/recheck`, {
+                        reason: 'Запрошено пользователем в Web UI',
+                      });
+                      notify('Документ добавлен в очередь перепроверки AI', 'ok');
+                      await onRefresh();
+                      await loadDetail(detail.doc_id);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Перепроверить AI
+                  </button>
                 </div>
 
-                {/* Visual Analysis Passport */}
-                {detail.analysis_stages && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: detail.analysis_stages.parsed ? 'var(--ok-bg)' : 'var(--surface-alt)', color: detail.analysis_stages.parsed ? 'var(--ok)' : 'var(--text-muted)' }}>
-                      Текст: {detail.page_count} стр.
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
-                      Чанков: {detail.analysis_stages.indexed_chunks}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: detail.analysis_stages.tables_extracted > 0 ? 'var(--ok-bg)' : 'var(--surface-alt)', color: detail.analysis_stages.tables_extracted > 0 ? 'var(--ok)' : 'var(--text-muted)' }}>
-                      Таблицы: {detail.analysis_stages.tables_extracted}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: detail.analysis_stages.entities_extracted > 0 ? 'var(--ok-bg)' : 'var(--surface-alt)', color: detail.analysis_stages.entities_extracted > 0 ? 'var(--ok)' : 'var(--text-muted)' }}>
-                      Сущности: {detail.analysis_stages.entities_extracted}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: detail.analysis_stages.tags_extracted > 0 ? 'var(--ok-bg)' : 'var(--surface-alt)', color: detail.analysis_stages.tags_extracted > 0 ? 'var(--ok)' : 'var(--text-muted)' }}>
-                      Теги: {detail.analysis_stages.tags_extracted} (подтв. {detail.analysis_stages.tags_verified})
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: detail.analysis_stages.relations_linked > 0 ? 'var(--ok-bg)' : 'var(--surface-alt)', color: detail.analysis_stages.relations_linked > 0 ? 'var(--ok)' : 'var(--text-muted)' }}>
-                      Связи: {detail.analysis_stages.relations_linked}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md font-medium" style={{ background: detail.analysis_stages.agent_reviewed ? 'var(--ok-bg)' : 'var(--warn-bg)', color: detail.analysis_stages.agent_reviewed ? 'var(--ok)' : 'var(--warn)' }}>
-                      {detail.analysis_stages.agent_reviewed ? 'Проверено агентом' : 'Ожидает агента MCP'}
-                    </span>
-                  </div>
+                {detail.summary && (
+                  <p className="rounded-lg border p-2.5 text-xs leading-relaxed" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                    {detail.summary}
+                  </p>
                 )}
-
-                {editingMeta && (
-                  <div className="p-3 rounded-lg border space-y-2" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                    <div className="flex flex-wrap gap-2">
-                      <input
-                        type="text"
-                        value={metaTopic}
-                        onChange={(e) => setMetaTopic(e.target.value)}
-                        placeholder="Тема"
-                        className="rounded-lg border px-2.5 py-1 text-xs flex-1"
-                        style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                      />
-                      <button
-                        onClick={() => saveMetadata(detail.doc_id)}
-                        className="px-3 py-1 rounded-lg text-xs font-medium text-white cursor-pointer"
-                        style={{ background: 'var(--accent)' }}
-                      >
-                        Сохранить
-                      </button>
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={metaSummary}
-                      onChange={(e) => setMetaSummary(e.target.value)}
-                      placeholder="Краткое описание документа..."
-                      className="w-full rounded-lg border p-2 text-xs"
-                      style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                    />
-                  </div>
-                )}
-
-                {/* Sub-tabs */}
-                <div className="flex flex-wrap gap-1.5">
-                  {([
-                    ['markdown', 'Markdown'],
-                    ['pages', `Страницы (${detail.pages?.length || 0})`],
-                    ['tables', `Таблицы (${detail.tables?.length || 0})`],
-                    ['entities', `Сущности и теги (${(detail.entities?.length || 0) + (detail.tags?.length || 0)})`],
-                    ['links', `Память и связи (${(detail.memories?.length || 0) + (detail.events?.length || 0) + (detail.relations?.length || 0)})`],
-                  ] as const).map(([key, label]) => (
-                    <button
-                      key={key}
-                      onClick={() => setDetailTab(key)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors"
-                      style={{
-                        background: detailTab === key ? 'var(--accent)' : 'var(--surface-alt)',
-                        color: detailTab === key ? '#fff' : 'var(--text)',
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
               </div>
 
-              {/* Inspector Body */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                {detailTab === 'markdown' && (
-                  <div className="doc-prose">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {detail.full_markdown || '_Текст документа отсутствует._'}
-                    </ReactMarkdown>
-                  </div>
-                )}
+              {/* Inner Subtabs */}
+              <div className="flex flex-wrap gap-1 border-b pb-2 text-xs" style={{ borderColor: 'var(--border)' }}>
+                {([
+                  ['markdown', `Текст и страницы (${detail.pages.length})`],
+                  ['tables', `Таблицы (${detail.tables.length})`],
+                  ['tags', `Теги и реквизиты (${detail.tags.length})`],
+                  ['links', `Связи, заметки и задачи (${detail.relations.length})`],
+                ] as const).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setInnerTab(id)}
+                    className="rounded-md px-3 py-1.5 font-medium"
+                    style={{
+                      background: innerTab === id ? 'var(--accent-soft)' : 'transparent',
+                      color: innerTab === id ? 'var(--accent)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-                {detailTab === 'pages' && (
-                  <div className="space-y-4">
-                    {(detail.pages || []).map((p) => (
-                      <div
-                        key={p.page_num}
-                        className="rounded-xl border p-3.5 space-y-2.5"
-                        style={{
-                          background: 'var(--surface-alt)',
-                          borderColor: focusPage === p.page_num ? 'var(--accent)' : 'var(--border)',
-                        }}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm font-semibold">Страница {p.page_num}</span>
-                            {p.needs_vlm_ocr === 1 && (
-                              <span className="px-2 py-0.5 rounded text-xs font-medium" style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}>
-                                Требует VLM-проверки
-                              </span>
-                            )}
-                          </div>
-                          <button
-                            onClick={() => setRenderedPages((prev) => ({ ...prev, [p.page_num]: !prev[p.page_num] }))}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer"
-                            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                          >
-                            <ImageIcon className="w-3.5 h-3.5" />
-                            {renderedPages[p.page_num] ? 'Скрыть скан PNG' : 'Показать скан PNG'}
-                          </button>
-                        </div>
-
-                        {renderedPages[p.page_num] && (
-                          <div className="rounded-lg border overflow-hidden" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
-                            <img
-                              src={p.screenshot_url || `/api/documents/${encodeURIComponent(detail.doc_id)}/pages/${p.page_num}/render`}
-                              alt={`Страница ${p.page_num}`}
-                              className="max-w-full h-auto block"
-                            />
-                          </div>
+              {/* Markdown & Pages View */}
+              {innerTab === 'markdown' && (
+                <div className="space-y-4">
+                  {detail.pages.map((p) => (
+                    <div
+                      key={p.page_num}
+                      ref={(el) => {
+                        pageRefs.current[p.page_num] = el;
+                      }}
+                      className="rounded-xl border p-4"
+                      style={{
+                        borderColor: focusPageNum === p.page_num ? 'var(--accent)' : 'var(--border)',
+                        background: 'var(--bg)',
+                      }}
+                    >
+                      <div className="mb-2 flex items-center justify-between border-b pb-2 text-xs" style={{ borderColor: 'var(--border)' }}>
+                        <span className="font-semibold">Страница {p.page_num}</span>
+                        {p.needs_vlm_ocr && (
+                          <span className="rounded px-2 py-0.5 text-[11px] font-medium" style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}>
+                            Требуется VLM-просмотр скана
+                          </span>
                         )}
+                      </div>
 
-                        <div className="doc-prose">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{p.text || '_Пусто_'}</ReactMarkdown>
+                      {p.screenshot_url && !brokenImgPages[p.page_num] && (
+                        <div className="mb-3 overflow-hidden rounded-lg border" style={{ borderColor: 'var(--border)' }}>
+                          <img
+                            src={p.screenshot_url}
+                            alt={`Страница ${p.page_num}`}
+                            loading="lazy"
+                            onError={() => setBrokenImgPages((prev) => ({ ...prev, [p.page_num]: true }))}
+                            className="max-h-72 w-full bg-white object-contain"
+                          />
                         </div>
+                      )}
 
-                        <details className="text-xs">
-                          <summary className="cursor-pointer font-medium" style={{ color: 'var(--text-muted)' }}>
-                            Редактировать текст страницы
-                          </summary>
-                          <div className="mt-2 space-y-2">
-                            <textarea
-                              rows={5}
-                              value={editingPage[p.page_num] ?? ''}
-                              onChange={(e) => setEditingPage((prev) => ({ ...prev, [p.page_num]: e.target.value }))}
-                              className="w-full rounded-lg border p-2.5 text-xs font-mono"
-                              style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                            />
+                      <div className="doc-prose">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{p.text || '_Текст не обнаружен_'}</ReactMarkdown>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Tables View */}
+              {innerTab === 'tables' && (
+                <div className="space-y-3">
+                  {detail.tables.map((t) => (
+                    <div key={t.id} className="rounded-xl border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                      <div className="mb-2 flex items-center justify-between">
+                        <span className="font-semibold">
+                          Таблица #{t.table_idx} · Стр. {t.page_num} ({t.row_count}×{t.col_count})
+                        </span>
+                        <a
+                          href={`/api/documents/${encodeURIComponent(detail.doc_id)}/tables/${t.table_idx}/csv?page_num=${t.page_num}`}
+                          className="inline-flex items-center gap-1 rounded border px-2 py-1 font-medium"
+                          style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                        >
+                          <Download className="h-3 w-3" />
+                          CSV
+                        </a>
+                      </div>
+                      <div className="doc-prose overflow-x-auto">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{t.markdown}</ReactMarkdown>
+                      </div>
+                    </div>
+                  ))}
+                  {detail.tables.length === 0 && (
+                    <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>Таблицы не найдены</div>
+                  )}
+                </div>
+              )}
+
+              {/* Tags Inspector */}
+              {innerTab === 'tags' && (
+                <div className="space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!newTagVal.trim()) return;
+                        await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/tags`, {
+                          tag_type: newTagType,
+                          value: newTagVal.trim(),
+                          status: 'verified',
+                        });
+                        setNewTagVal('');
+                        await loadDetail(detail.doc_id);
+                      }}
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      <Tag className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                      <select
+                        value={newTagType}
+                        onChange={(e) => setNewTagType(e.target.value)}
+                        className="rounded border px-2 py-1"
+                        style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+                      >
+                        {tagDefs.map((td) => (
+                          <option key={td.tag_type} value={td.tag_type}>{td.label}</option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={newTagVal}
+                        onChange={(e) => setNewTagVal(e.target.value)}
+                        placeholder="Значение..."
+                        className="rounded border px-2 py-1 outline-none"
+                        style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={!newTagVal.trim()}
+                        className="rounded px-2.5 py-1 font-medium text-white disabled:opacity-40"
+                        style={{ background: 'var(--accent)' }}
+                      >
+                        Добавить
+                      </button>
+                    </form>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/tags/verify-all`);
+                        await loadDetail(detail.doc_id);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border px-2.5 py-1 font-medium"
+                      style={{ borderColor: 'var(--border)', background: 'var(--ok-bg)', color: 'var(--ok)' }}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      Подтвердить все
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {detail.tags.map((tg) => (
+                      <div
+                        key={tg.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+                        style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                      >
+                        <div>
+                          <span className="font-semibold">{tg.label || tg.tag_type}:</span>{' '}
+                          <span>{tg.value}</span>{' '}
+                          <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            ({tg.status}, стр. {tg.page_num})
+                          </span>
+                        </div>
+                        <div className="flex gap-1">
+                          {tg.status !== 'verified' && (
                             <button
-                              onClick={() => savePageText(detail.doc_id, p.page_num)}
-                              className="px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer"
-                              style={{ background: 'var(--accent)' }}
+                              type="button"
+                              onClick={async () => {
+                                await apiPost(`/api/tags/${tg.id}/review`, { status: 'verified' });
+                                await loadDetail(detail.doc_id);
+                              }}
+                              className="rounded border px-2 py-0.5 text-[11px]"
+                              style={{ borderColor: 'var(--border)', color: 'var(--ok)' }}
                             >
-                              Сохранить и переиндексировать
+                              ✓
                             </button>
-                          </div>
-                        </details>
+                          )}
+                          {tg.status !== 'rejected' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiPost(`/api/tags/${tg.id}/review`, { status: 'rejected' });
+                                await loadDetail(detail.doc_id);
+                              }}
+                              className="rounded border px-2 py-0.5 text-[11px]"
+                              style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
-                )}
+                </div>
+              )}
 
-                {detailTab === 'tables' && (
-                  <div className="space-y-4">
-                    {(detail.tables || []).length === 0 ? (
-                      <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Таблицы не найдены.</p>
-                    ) : (
-                      detail.tables.map((t, idx) => (
-                        <div key={`${t.page_num}-${t.table_idx}-${idx}`} className="rounded-xl border p-3.5 space-y-2" style={{ borderColor: 'var(--border)' }}>
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                              <TableIcon className="w-3.5 h-3.5" />
-                              Таблица #{idx + 1} (стр. {t.page_num})
-                            </span>
-                            <a
-                              href={`/api/documents/${encodeURIComponent(detail.doc_id)}/tables/${t.table_idx}/csv?page_num=${t.page_num}`}
-                              className="inline-flex items-center gap-1 text-xs font-medium"
+              {/* Relations, Memories, Notebooks & Todos */}
+              {innerTab === 'links' && (
+                <div className="space-y-4 text-xs">
+                  <div>
+                    <h3 className="mb-2 font-semibold">Связи документа ({detail.relations.length})</h3>
+                    <div className="space-y-1.5">
+                      {detail.relations.map((rel, idx) => (
+                        <div
+                          key={`${rel.doc_id}_${rel.relation_type}_${idx}`}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2"
+                          style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                        >
+                          <div className="min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => onSelectDoc(rel.doc_id, 1)}
+                              className="font-semibold underline"
                               style={{ color: 'var(--accent)' }}
                             >
-                              <Download className="w-3.5 h-3.5" />
-                              CSV
-                            </a>
+                              {rel.filename}
+                            </button>
+                            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              {rel.relation_type} · <code>{rel.shared_value}</code> · статус: <strong>{rel.status || 'auto'}</strong>
+                            </div>
                           </div>
-                          <div className="doc-prose overflow-x-auto">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{t.markdown}</ReactMarkdown>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )}
-
-                {detailTab === 'entities' && (
-                  <div className="space-y-5">
-                    <section className="space-y-2">
-                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-                        Извлечённые сущности ({detail.entities?.length || 0})
-                      </h3>
-                      {(detail.entities || []).length === 0 ? (
-                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Сущности не найдены.</p>
-                      ) : (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {(detail.entities || []).map((ent, idx) => (
-                            <div
-                              key={`${ent.entity_type}-${ent.value}-${idx}`}
-                              className="p-2.5 rounded-lg border text-xs flex items-center justify-between gap-2"
-                              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-                            >
-                              <div className="min-w-0">
-                                <span className="font-semibold">{ent.entity_type}</span>
-                                <div className="truncate font-mono mt-0.5">{ent.value}</div>
-                              </div>
-                              {ent.page_num && (
-                                <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>стр. {ent.page_num}</span>
+                          {rel.relation_id && (
+                            <div className="flex gap-1">
+                              {rel.status !== 'verified' && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await apiPost(`/api/relations/${rel.relation_id}/review`, { action: 'verify' });
+                                    await loadDetail(detail.doc_id);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5"
+                                  style={{ borderColor: 'var(--border)', color: 'var(--ok)' }}
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  Подтвердить
+                                </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiPost(`/api/relations/${rel.relation_id}/review`, { action: 'reject' });
+                                  await loadDetail(detail.doc_id);
+                                }}
+                                className="rounded border px-2 py-0.5"
+                                style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
+                              >
+                                Отклонить
+                              </button>
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </section>
-
-                    <section className="space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-                          Теги документа ({detail.tags?.length || 0})
-                        </h3>
-                        {(detail.tags || []).length > 0 && (
-                          <button
-                            onClick={() => verifyAllTags(detail.doc_id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
-                            style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Подтвердить все
-                          </button>
-                        )}
-                      </div>
-
-                      <form onSubmit={addManualTag} className="flex flex-wrap gap-2">
-                        <input
-                          type="text"
-                          value={newTagType}
-                          onChange={(e) => setNewTagType(e.target.value)}
-                          placeholder="Тип тега (например: project_code)"
-                          className="rounded-lg border px-2.5 py-1 text-xs flex-1 min-w-[130px]"
-                          style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                        />
-                        <input
-                          type="text"
-                          value={newTagVal}
-                          onChange={(e) => setNewTagVal(e.target.value)}
-                          placeholder="Значение..."
-                          className="rounded-lg border px-2.5 py-1 text-xs flex-1 min-w-[130px]"
-                          style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                        />
-                        <button
-                          type="submit"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-white cursor-pointer"
-                          style={{ background: 'var(--accent)' }}
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Тег
-                        </button>
-                      </form>
-
-                      {(detail.tags || []).length === 0 ? (
-                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Теги не найдены.</p>
-                      ) : (
-                        <div className="space-y-1.5">
-                          {(detail.tags || []).map((t) => (
-                            <div
-                              key={t.id}
-                              className="p-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2"
-                              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-                            >
-                              <div className="min-w-0">
-                                <span className="font-semibold">{t.label || t.tag_type}</span>
-                                <span className="mx-1.5" style={{ color: 'var(--text-muted)' }}>·</span>
-                                <span className="font-mono">{t.value}</span>
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0" style={{ color: 'var(--text-muted)' }}>
-                                <span>{t.status}</span>
-                                {t.page_num && <span>стр. {t.page_num}</span>}
-                                {t.status !== 'verified' && (
-                                  <button
-                                    onClick={() => reviewTag(t.id, 'verified')}
-                                    title="Подтвердить тег"
-                                    className="p-1 rounded cursor-pointer"
-                                    style={{ color: 'var(--ok)' }}
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-                                {t.status !== 'rejected' && (
-                                  <button
-                                    onClick={() => reviewTag(t.id, 'rejected')}
-                                    title="Отклонить тег"
-                                    className="p-1 rounded cursor-pointer"
-                                    style={{ color: 'var(--danger)' }}
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </section>
-
-                    <section className="space-y-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
-                      <h3 className="font-semibold">Файлы на диске</h3>
-                      {detail.archive_path && <div>Архив: <code>{detail.archive_path}</code></div>}
-                      {detail.original_path && <div>Оригинал: <code>{detail.original_path}</code></div>}
-                      {detail.md_path && <div>Markdown: <code>{detail.md_path}</code></div>}
-                    </section>
-                  </div>
-                )}
-
-                {detailTab === 'links' && (
-                  <div className="space-y-5">
-                    <section className="space-y-2">
-                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Факты памяти</h3>
-                      {(detail.memories || []).length === 0 ? (
-                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Связанных фактов пока нет.</p>
-                      ) : (
-                        detail.memories.map((m) => (
-                          <div key={m.id} className="p-3 rounded-lg border text-sm" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                            <div className="flex items-center justify-between text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                              <span>{m.topic}</span>
-                              <span>{m.privacy_level}</span>
-                            </div>
-                            <p>{m.fact}</p>
-                          </div>
-                        ))
-                      )}
-                    </section>
-
-                    <section className="space-y-2">
-                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>События и дедлайны</h3>
-                      {(detail.events || []).length === 0 ? (
-                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Событий нет.</p>
-                      ) : (
-                        detail.events.map((ev) => (
-                          <div key={ev.id} className="p-3 rounded-lg border flex items-center justify-between text-sm" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                            <div>
-                              <div className="font-medium">{ev.title}</div>
-                              {ev.notes && <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>{ev.notes}</div>}
-                            </div>
-                            <span className="inline-flex items-center gap-1 text-xs font-medium" style={{ color: 'var(--accent)' }}>
-                              <Calendar className="w-3.5 h-3.5" />
-                              {ev.event_date}
-                            </span>
-                          </div>
-                        ))
-                      )}
-                    </section>
-
-                    <section className="space-y-2">
-                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Задачи по документу ({detail.todos?.length || 0})</h3>
-                      <form onSubmit={addDocTodo} className="flex gap-2">
-                        <input
-                          type="text"
-                          value={newDocTodo}
-                          onChange={(e) => setNewDocTodo(e.target.value)}
-                          placeholder="Добавить пункт в чек-лист документа..."
-                          className="flex-1 rounded-lg border px-2.5 py-1.5 text-xs"
-                          style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                        />
-                        <button
-                          type="submit"
-                          className="px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer"
-                          style={{ background: 'var(--accent)' }}
-                        >
-                          Добавить
-                        </button>
-                      </form>
-                      {(detail.todos || []).map((t) => (
-                        <div key={t.id} className="p-2.5 rounded-lg border flex items-center gap-2.5 text-xs" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                          <button
-                            onClick={() => toggleDocTodo(t)}
-                            className="cursor-pointer shrink-0"
-                            style={{ color: t.done ? 'var(--ok)' : 'var(--text-muted)' }}
-                          >
-                            {t.done ? <Check className="w-4 h-4" /> : <Square className="w-4 h-4" />}
-                          </button>
-                          <span className={t.done ? 'line-through opacity-60' : ''}>{t.title}</span>
+                          )}
                         </div>
                       ))}
-                    </section>
-
-                    <section className="space-y-2">
-                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Связанные документы</h3>
-                      {(detail.relations || []).length === 0 ? (
-                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Связей не найдено.</p>
-                      ) : (
-                        detail.relations.map((rel, idx) => {
-                          const targetId = rel.doc_id || rel.related_doc_id || '';
-                          return (
-                            <button
-                              key={`${targetId}-${idx}`}
-                              onClick={() => targetId && onSelectDoc(targetId)}
-                              className="w-full text-left p-3 rounded-lg border flex items-center justify-between text-sm cursor-pointer"
-                              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-                            >
-                              <span className="font-medium truncate">{rel.filename}</span>
-                              <span className="text-xs shrink-0 ml-2" style={{ color: 'var(--text-muted)' }}>
-                                {rel.relation_type}{rel.shared_value ? `: ${rel.shared_value}` : ''}
-                              </span>
-                            </button>
-                          );
-                        })
+                      {detail.relations.length === 0 && (
+                        <div style={{ color: 'var(--text-muted)' }}>Связей пока нет</div>
                       )}
-                    </section>
+                    </div>
                   </div>
-                )}
-              </div>
-            </>
+
+                  {detail.notebooks && detail.notebooks.length > 0 && (
+                    <div>
+                      <h3 className="mb-1.5 font-semibold">Связанные блокноты ({detail.notebooks.length})</h3>
+                      <div className="space-y-1">
+                        {detail.notebooks.map((nb) => (
+                          <div key={nb.id} className="rounded-lg border p-2.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                            <div className="font-medium">{nb.title}</div>
+                            {nb.content && <p className="mt-1 line-clamp-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>{nb.content}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {detail.todos && detail.todos.length > 0 && (
+                    <div>
+                      <h3 className="mb-1.5 font-semibold">Задачи по документу ({detail.todos.length})</h3>
+                      <div className="space-y-1">
+                        {detail.todos.map((td) => (
+                          <div key={td.id} className="rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                            {td.done ? '☑' : '☐'} {td.title} {td.due_date && `(до ${td.due_date})`}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
-        </div>
+        </section>
       </div>
+
+      {/* Folder Create / Rename Modal */}
+      {folderModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+          <form
+            onSubmit={handleSaveFolderModal}
+            className="w-full max-w-md rounded-xl border p-5 shadow-xl"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <h3 className="mb-2 text-sm font-semibold">
+              {folderModal.mode === 'create'
+                ? folderModal.path
+                  ? `Новая подпапка внутри «${folderModal.path}»`
+                  : 'Новая корневая папка'
+                : `Переименовать папку «${folderModal.path}»`}
+            </h3>
+            <input
+              type="text"
+              autoFocus
+              value={folderModal.input}
+              onChange={(e) => setFolderModal({ ...folderModal, input: e.target.value })}
+              placeholder={folderModal.mode === 'create' ? 'Например: Jobcenter или Налоги/2026' : 'Новый путь папки'}
+              className="mb-4 w-full rounded-lg border px-3 py-2 text-xs outline-none"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+            />
+            <div className="flex justify-end gap-2 text-xs">
+              <button type="button" onClick={() => setFolderModal(null)} className="rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)' }}>
+                Отмена
+              </button>
+              <button type="submit" className="rounded-lg px-4 py-1.5 font-medium text-white" style={{ background: 'var(--accent)' }}>
+                Сохранить
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Safe Document Move & Metadata Modal */}
+      {moveModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+          <form
+            onSubmit={handleSaveMoveModal}
+            className="w-full max-w-lg space-y-3 rounded-xl border p-5 shadow-xl"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <h3 className="text-sm font-semibold">Перенести и отредактировать: {moveModal.filename}</h3>
+            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Ручной перенос сохраняет статус очереди AI (<code>raw</code>) и защищает изменённые поля от перезаписи агентом.
+            </p>
+            <div>
+              <label className="mb-1 block text-xs font-medium">Папка / подпапка (через /)</label>
+              <input
+                type="text"
+                value={moveModal.topic}
+                onChange={(e) => setMoveModal({ ...moveModal, topic: e.target.value })}
+                className="w-full rounded-lg border px-3 py-1.5 text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium">Дата документа (YYYY-MM-DD)</label>
+              <input
+                type="date"
+                value={moveModal.docDate}
+                onChange={(e) => setMoveModal({ ...moveModal, docDate: e.target.value })}
+                className="w-full rounded-lg border px-3 py-1.5 text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium">Краткое описание</label>
+              <textarea
+                rows={3}
+                value={moveModal.summary}
+                onChange={(e) => setMoveModal({ ...moveModal, summary: e.target.value })}
+                className="w-full rounded-lg border px-3 py-1.5 text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+              />
+            </div>
+            <div className="flex justify-end gap-2 text-xs">
+              <button type="button" onClick={() => setMoveModal(null)} className="rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)' }}>
+                Отмена
+              </button>
+              <button type="submit" className="rounded-lg px-4 py-1.5 font-medium text-white" style={{ background: 'var(--accent)' }}>
+                Применить
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

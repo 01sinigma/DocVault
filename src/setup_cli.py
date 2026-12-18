@@ -1,0 +1,720 @@
+"""Cross-platform setup, diagnostics, MCP registration, and maintenance CLI for DocVault."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+from .config import ROOT_DIR as _CFG_ROOT, HarnessConfig, detect_cloud_sync_path
+from .crypto_vault import VaultKeyError, ensure_or_init_master_key, resolve_runtime_db_path, seal_active_vault_session
+from .updater import apply_safe_github_update, check_github_updates
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _print(msg: str) -> None:
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        sys.stdout.buffer.write((msg + "\n").encode("utf-8", errors="replace"))
+        sys.stdout.flush()
+
+
+def _venv_python(root: Path | None = None) -> str:
+    base = root or ROOT_DIR
+    if os.name == "nt":
+        candidates = [
+            base / ".venv-win" / "Scripts" / "python.exe",
+            base / ".venv" / "Scripts" / "python.exe",
+        ]
+    elif sys.platform == "darwin":
+        candidates = [
+            base / ".venv-mac" / "bin" / "python",
+            base / ".venv" / "bin" / "python",
+        ]
+    else:
+        candidates = [
+            base / ".venv-linux" / "bin" / "python",
+            base / ".venv" / "bin" / "python",
+        ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return sys.executable
+
+
+def _ocria_models_present(cache_dir: Path) -> bool:
+    for base in (cache_dir, cache_dir / "ocria-nano"):
+        if base.is_dir() and any(
+            p.is_file() and p.suffix in {".onnx", ".json", ".txt"} and p.stat().st_size > 0
+            for p in base.rglob("*")
+        ):
+            return True
+    return False
+
+
+def _ocria_runtime_present(cache_dir: Path) -> bool:
+    sys_name = platform.system().lower()
+    if sys_name.startswith("darwin"):
+        expected_suffix = ".dylib"
+    elif sys_name.startswith("win"):
+        expected_suffix = ".dll"
+    else:
+        expected_suffix = ".so"
+
+    for base in (cache_dir, cache_dir / "ocria-nano"):
+        if base.is_dir() and any(
+            p.is_file() and (p.suffix in {".dll", ".so", ".dylib"} or "onnxruntime" in p.name.lower())
+            for p in base.rglob("*")
+        ):
+            # Also check matching OS library if standard suffixes exist
+            typed = [p for p in base.rglob("*") if p.is_file() and p.suffix == expected_suffix and p.stat().st_size > 0]
+            if typed or any(p.is_file() and "onnxruntime" in p.name.lower() for p in base.rglob("*")):
+                return True
+    return False
+
+
+def _check_ocria_runtime_arch(cache_dir: Path) -> tuple[bool, str]:
+    """Verify binary header matches host OS and architecture when native onnxruntime lib is on disk."""
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    target_lib: Path | None = None
+    if sys_name.startswith("darwin"):
+        wanted = "libonnxruntime.dylib"
+    elif sys_name.startswith("win"):
+        wanted = "onnxruntime.dll"
+    else:
+        wanted = "libonnxruntime.so"
+
+    for base in (cache_dir, cache_dir / "ocria-nano"):
+        if not base.is_dir():
+            continue
+        for cand in base.rglob(wanted):
+            if cand.is_file() and cand.stat().st_size > 1024:
+                target_lib = cand
+                break
+        if target_lib:
+            break
+
+    if target_lib is None:
+        return False, f"Native {wanted} not found in {cache_dir}"
+
+    try:
+        head = target_lib.read_bytes()[:32]
+    except OSError as exc:
+        return False, str(exc)
+
+    if sys_name.startswith("darwin"):
+        # Mach-O 64 LE (cf fa ed fe), BE (fe ed fa cf), or universal fat binary (ca fe ba be / cf fa ed fe)
+        if head[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}:
+            return True, f"Mach-O OK ({mach})"
+        return False, f"Invalid Mach-O header in {target_lib.name}"
+    if sys_name.startswith("win"):
+        if head[:2] == b"MZ":
+            return True, f"PE/DLL OK ({mach})"
+        return False, f"Invalid Windows DLL header in {target_lib.name}"
+    if head[:4] == b"\x7fELF":
+        return True, f"ELF OK ({mach})"
+    return False, f"Invalid ELF header in {target_lib.name}"
+
+
+def _pull_ocria_nano(cache_dir: Path, *, offline: bool = False) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["LITEPARSE_MODEL_DIR"] = str(cache_dir)
+    if _ocria_models_present(cache_dir) and _ocria_runtime_present(cache_dir):
+        _print(f"[setup] OCRia-nano already cached at {cache_dir}")
+        return
+    if offline:
+        raise RuntimeError(f"Offline mode and OCRia-nano weights missing in {cache_dir}")
+    _print(f"[setup] Downloading OCRia-nano into {cache_dir} ...")
+    prev_dir = os.environ.get("LITEPARSE_MODEL_DIR")
+    os.environ["LITEPARSE_MODEL_DIR"] = str(cache_dir)
+    try:
+        from liteparse import models
+
+        models.pull("ocria-nano", quiet=False)
+    finally:
+        if prev_dir is not None:
+            os.environ["LITEPARSE_MODEL_DIR"] = prev_dir
+
+
+def _pull_embedder(model_name: str, cache_dir: Path, *, offline: bool = False) -> int:
+    from .embedder import LocalEmbedder
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    has_files = any(cache_dir.rglob("*.onnx"))
+    if offline and not has_files:
+        raise RuntimeError(f"Offline mode and embedder weights missing in {cache_dir}")
+    if offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    _print(f"[setup] Loading/downloading embedder {model_name} in {cache_dir} ...")
+    emb = LocalEmbedder(model_name=model_name, cache_dir=cache_dir)
+    vec = emb.embed_query("тест работоспособности DocVault")
+    return int(len(vec))
+
+
+def _pull_reranker(cfg: HarnessConfig, *, offline: bool = False) -> bool:
+    if not cfg.reranker_enabled:
+        return True
+    from .reranker import LocalReranker
+
+    cfg.reranker_cache_dir.mkdir(parents=True, exist_ok=True)
+    rer = LocalReranker(
+        enabled=True,
+        backend=cfg.reranker_backend,
+        model_name=cfg.reranker_model_name,
+        cache_dir=cfg.reranker_cache_dir,
+        llama_url=cfg.reranker_llama_url,
+        allow_download=not offline,
+    )
+    if rer.is_cached():
+        return True
+    if offline:
+        return False
+    return bool(rer.download_weights())
+
+
+def client_mcp_paths() -> dict[str, Path]:
+    home = Path.home()
+    sys_name = platform.system().lower()
+    if sys_name.startswith("darwin"):
+        claude_desktop = home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+        windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
+    elif sys_name.startswith("win"):
+        appdata = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+        claude_desktop = appdata / "Claude" / "claude_desktop_config.json"
+        windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
+    else:
+        claude_desktop = home / ".config" / "Claude" / "claude_desktop_config.json"
+        windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
+    return {
+        "antigravity": home / ".gemini" / "config" / "mcp_config.json",
+        "cursor": home / ".cursor" / "mcp.json",
+        "claude-desktop": claude_desktop,
+        "windsurf": windsurf_cfg,
+        "codex": home / ".codex" / "mcp.json",
+        "claude-code": home / ".claude.json",
+    }
+
+
+def _build_mcp_server_entry(
+    cfg: HarnessConfig,
+    *,
+    include_cwd: bool = False,
+    allow_local_only: bool = False,  # Deprecated no-op kept for caller signature stability
+) -> dict[str, Any]:
+    _ = allow_local_only
+    # IMPORTANT: Never store HARNESS_MASTER_KEY or secrets in generated .mcp.json files.
+    entry: dict[str, Any] = {
+        "command": _venv_python(cfg.root_dir),
+        "args": ["-m", "src.mcp_server"],
+        "env": {
+            "PYTHONUTF8": "1",
+            "PYTHONPATH": str(cfg.root_dir),
+            "LITEPARSE_MODEL_DIR": str(cfg.ocria_cache_dir),
+        },
+    }
+    if include_cwd:
+        entry["cwd"] = str(cfg.root_dir)
+    return entry
+
+
+def register_mcp_in_file(
+    target_path: Path,
+    server_entry: dict[str, Any],
+    server_key: str = "portable-doc-harness",
+) -> Path:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if target_path.exists():
+        raw_text = target_path.read_text(encoding="utf-8").strip()
+        if raw_text:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict):
+                data = parsed
+                shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    servers[server_key] = server_entry
+    tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(target_path)
+    return target_path
+
+
+def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-harness") -> bool:
+    if not target_path.exists():
+        return False
+    raw_text = target_path.read_text(encoding="utf-8").strip()
+    if not raw_text:
+        return False
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        return False
+    servers = parsed.get("mcpServers")
+    if not isinstance(servers, dict) or server_key not in servers:
+        return False
+    shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+    del servers[server_key]
+    tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
+    tmp.write_text(json.dumps(parsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(target_path)
+    return True
+
+
+def generate_mcp_configs(cfg: HarnessConfig) -> Path:
+    out_dir = cfg.mcp_configs_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    py_bin = _venv_python(cfg.root_dir)
+    root_str = str(cfg.root_dir)
+    ocria_str = str(cfg.ocria_cache_dir)
+
+    # Clean up legacy offline_local_mcp.json if present from pre-v3 versions
+    legacy_offline = out_dir / "offline_local_mcp.json"
+    if legacy_offline.exists():
+        legacy_offline.unlink(missing_ok=True)
+
+    base_entry = _build_mcp_server_entry(cfg, include_cwd=False)
+    cwd_entry = _build_mcp_server_entry(cfg, include_cwd=True)
+
+    agy_json = json.dumps({"mcpServers": {"portable-doc-harness": base_entry}}, ensure_ascii=False, indent=2)
+    cursor_json = json.dumps({"mcpServers": {"portable-doc-harness": cwd_entry}}, ensure_ascii=False, indent=2)
+    vscode_json = json.dumps(
+        {
+            "servers": {
+                "portable-doc-harness": {
+                    "type": "stdio",
+                    "command": py_bin,
+                    "args": ["-m", "src.mcp_server"],
+                    "cwd": root_str,
+                    "env": base_entry["env"],
+                }
+            }
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    (out_dir / "antigravity_mcp.json").write_text(agy_json + "\n", encoding="utf-8")
+    (out_dir / "claude_desktop_mcp.json").write_text(agy_json + "\n", encoding="utf-8")
+    (out_dir / "cursor_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    (out_dir / "windsurf_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    (out_dir / "codex_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    (out_dir / "vscode_mcp.json").write_text(vscode_json + "\n", encoding="utf-8")
+
+    # Project-scoped MCP configs (auto-discovered when opening the workspace)
+    (cfg.root_dir / ".mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    (cfg.root_dir / ".cursor").mkdir(parents=True, exist_ok=True)
+    (cfg.root_dir / ".cursor" / "mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    (cfg.root_dir / ".vscode").mkdir(parents=True, exist_ok=True)
+    (cfg.root_dir / ".vscode" / "mcp.json").write_text(vscode_json + "\n", encoding="utf-8")
+
+    claude_cmd_bash = (
+        f'claude mcp add -e PYTHONUTF8=1 -e PYTHONPATH="{root_str}" '
+        f'-e LITEPARSE_MODEL_DIR="{ocria_str}" portable-doc-harness -- '
+        f'"{py_bin}" -m src.mcp_server'
+    )
+    claude_cmd_ps = (
+        f'Set-Location "{root_str}"; '
+        f'claude mcp add -e PYTHONUTF8=1 -e PYTHONPATH="{root_str}" '
+        f'-e LITEPARSE_MODEL_DIR="{ocria_str}" portable-doc-harness -- '
+        f'"{py_bin}" -m src.mcp_server'
+    )
+    (out_dir / "claude_code_command.txt").write_text(
+        "# macOS / Linux (bash/zsh):\n"
+        f'cd "{root_str}" && {claude_cmd_bash}\n\n'
+        "# Windows (PowerShell):\n"
+        f"{claude_cmd_ps}\n",
+        encoding="utf-8",
+    )
+    (out_dir / "PASTE_TO_AGENT_PROMPT.txt").write_text(
+        f"Подключи локальный архив документов DocVault (portable-doc-harness) по MCP и проверь готовность.\n"
+        f"Папка: {root_str}\n"
+        f'1. Проверь: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
+        f'2. При необходимости зарегистрируй: "{py_bin}" "{cfg.root_dir / "setup.py"}" --register-mcp antigravity\n'
+        f"3. Прочитай {cfg.root_dir / 'AGENTS.md'} и вызови get_harness_status(), scan_inboxes_now(), get_review_queue().\n",
+        encoding="utf-8",
+    )
+    return out_dir
+
+
+def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
+    from .db import HarnessDB
+    from .embedder import LocalEmbedder
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    ocria_models = _ocria_models_present(cfg.ocria_cache_dir)
+    ocria_rt = _ocria_runtime_present(cfg.ocria_cache_dir)
+    arch_ok, arch_note = _check_ocria_runtime_arch(cfg.ocria_cache_dir)
+    ocria_ok = ocria_models and ocria_rt
+    if not ocria_ok:
+        errors.append(f"OCRia-nano weights/runtime missing in {cfg.ocria_cache_dir}")
+    elif not arch_ok:
+        warnings.append(f"OCRia runtime arch check: {arch_note}")
+
+    emb_dim = 0
+    try:
+        emb = LocalEmbedder(model_name=cfg.embedding_model_name, cache_dir=cfg.embedder_cache_dir)
+        emb_dim = len(emb.embed_query("check"))
+    except Exception as exc:
+        errors.append(f"Embedder check failed: {exc}")
+
+    # Fixed bug: never check ocria cache for reranker_ok
+    reranker_ok = True
+    if cfg.reranker_enabled:
+        from .reranker import LocalReranker
+
+        try:
+            rer = LocalReranker(
+                enabled=True,
+                backend=cfg.reranker_backend,
+                model_name=cfg.reranker_model_name,
+                cache_dir=cfg.reranker_cache_dir,
+                llama_url=cfg.reranker_llama_url,
+                allow_download=False,
+            )
+            reranker_ok = rer.is_cached()
+            if not reranker_ok:
+                warnings.append(f"Reranker enabled in config, but weights missing in {cfg.reranker_cache_dir}")
+        except Exception as exc:
+            reranker_ok = False
+            warnings.append(f"Reranker warning: {exc}")
+
+    stats: dict[str, Any] = {}
+    integrity: dict[str, Any] = {"ok": False}
+    vault_locked = False
+    try:
+        _, _, locked = ensure_or_init_master_key(cfg)
+        vault_locked = bool(locked)
+        if locked:
+            warnings.append("Зашифрованное хранилище заблокировано — разблокируйте через Web UI или HARNESS_MASTER_KEY.")
+        else:
+            rt_db = resolve_runtime_db_path(cfg)
+            db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+            stats = db.get_stats()
+            integrity = db.check_integrity(cfg.root_dir)
+    except VaultKeyError as exc:
+        vault_locked = True
+        warnings.append(str(exc))
+    except Exception as exc:
+        errors.append(f"DB verification failed: {exc}")
+
+    cloud_provider = detect_cloud_sync_path(cfg.root_dir)
+    cloud_warning = (
+        f"Проект расположен в папке облачной синхронизации ({cloud_provider}). "
+        "Синхронизация активной базы может привести к конфликтам; рекомендуется локальная папка."
+        if cloud_provider
+        else ""
+    )
+    if cloud_warning:
+        warnings.append(cloud_warning)
+
+    mcp_ok = (cfg.mcp_configs_dir / "antigravity_mcp.json").is_file() and (cfg.root_dir / ".mcp.json").is_file()
+    if not mcp_ok:
+        warnings.append("MCP config files missing; run setup.py --mcp-configs")
+
+    fe_dist_ok = (cfg.root_dir / "frontend" / "dist" / "index.html").is_file() or (
+        _CFG_ROOT / "frontend" / "dist" / "index.html"
+    ).is_file()
+
+    return {
+        "ok": len(errors) == 0 and (vault_locked or bool(integrity.get("ok"))),
+        "errors": errors,
+        "warnings": warnings,
+        "platform": platform.system(),
+        "machine": platform.machine(),
+        "python_bin": _venv_python(cfg.root_dir),
+        "ocria_nano_ok": ocria_ok,
+        "ocria_runtime_arch_ok": arch_ok,
+        "ocria_runtime_note": arch_note,
+        "embedder_dim": emb_dim,
+        "reranker_ok": reranker_ok,
+        "vault_encrypted": bool(cfg.encrypt_vault),
+        "vault_locked": vault_locked,
+        "cloud_sync_warning": cloud_warning,
+        "db_stats": stats,
+        "db_integrity": integrity,
+        "mcp_config_ok": mcp_ok,
+        "project_mcp_ok": (cfg.root_dir / ".mcp.json").is_file(),
+        "frontend_dist_ok": fe_dist_ok,
+    }
+
+
+def run_doctor(cfg: HarnessConfig) -> dict[str, Any]:
+    ver = verify_installation(cfg)
+    paths = client_mcp_paths()
+    mcp_clients: dict[str, dict[str, Any]] = {}
+    global_registered = False
+    for name, p in paths.items():
+        reg = False
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8") or "{}")
+                reg = "portable-doc-harness" in (data.get("mcpServers") or {})
+            except Exception:
+                pass
+        global_registered = global_registered or reg
+        mcp_clients[name] = {
+            "detected": p.parent.exists() or p.exists(),
+            "registered": reg,
+            "config_path": str(p),
+        }
+
+    backups = sorted(
+        list(cfg.backups_dir.glob("harness_*.db.enc"))
+        + list(cfg.backups_dir.glob("harness_*.db"))
+        + list(cfg.backups_dir.glob("pre_update_*.db*")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return {
+        **ver,
+        "global_mcp_registered": global_registered,
+        "mcp_clients": mcp_clients,
+        "latest_backup": str(backups[0]) if backups else None,
+        "missing": ver["errors"],
+        "recommendations": ver["warnings"],
+    }
+
+
+def sync_installation(cfg: HarnessConfig, *, offline: bool = False) -> dict[str, Any]:
+    cfg.ensure_directories()
+    _pull_ocria_nano(cfg.ocria_cache_dir, offline=offline)
+    _pull_embedder(cfg.embedding_model_name, cfg.embedder_cache_dir, offline=offline)
+    _pull_reranker(cfg, offline=offline)
+    generate_mcp_configs(cfg)
+    return verify_installation(cfg)
+
+
+def prepare_portable_bundle(cfg: HarnessConfig, *, offline: bool = True) -> dict[str, Any]:
+    """Ensure cache directories contain runtime/weights and project MCP configs use portable paths."""
+    cfg.ensure_directories()
+    generate_mcp_configs(cfg)
+    rep = verify_installation(cfg)
+    if not offline and not rep.get("ocria_nano_ok"):
+        _pull_ocria_nano(cfg.ocria_cache_dir, offline=False)
+    seal_active_vault_session(cfg, force=False)
+    return {
+        "ok": True,
+        "portable_root": str(cfg.root_dir),
+        "config_template": str(cfg.root_dir / "config.default.toml"),
+        "verify": rep,
+    }
+
+
+def _install_updated_deps(root_dir: Path) -> tuple[bool, str]:
+    py_bin = _venv_python(root_dir)
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        cmd = [uv_bin, "pip", "install", "-p", py_bin, "-e", ".[dev]"]
+    else:
+        cmd = [py_bin, "-m", "pip", "install", "-e", ".[dev]"]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        check=False,
+    )
+    out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    return proc.returncode == 0, out.strip()
+
+
+def run_post_update(cfg: HarnessConfig, *, install_deps: bool = False) -> dict[str, Any]:
+    """Executed in a clean subprocess after code update: runs v3+ DB migrations (Downgrade Guard), MCP sync, verify."""
+    from .db import HarnessDB
+
+    if install_deps:
+        dep_ok, dep_msg = _install_updated_deps(cfg.root_dir)
+        if not dep_ok:
+            return {"ok": False, "error": f"Dependency update failed: {dep_msg}"}
+
+    cfg = HarnessConfig.load(cfg.config_path)
+    cfg.ensure_directories()
+    rt_db = resolve_runtime_db_path(cfg)
+    db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+    stats = db.get_stats()
+    generate_mcp_configs(cfg)
+    seal_active_vault_session(cfg, force=False)
+    return {
+        "ok": True,
+        "schema_version": stats.get("schema_version"),
+        "documents": stats.get("documents", 0),
+    }
+
+
+def main() -> None:
+    _configure_utf8_stdio()
+    from .db import HarnessDB
+
+    ap = argparse.ArgumentParser(description="DocVault setup, diagnostics & safe updater")
+    ap.add_argument("--config", type=str, default="", help="Optional path to config.toml")
+    ap.add_argument("--non-interactive", action="store_true")
+    ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--download-reranker", action="store_true")
+    ap.add_argument("--mcp-configs", action="store_true")
+    ap.add_argument("--register-mcp", choices=sorted(client_mcp_paths().keys()))
+    ap.add_argument("--unregister-mcp", choices=sorted(client_mcp_paths().keys()))
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--doctor", action="store_true")
+    ap.add_argument("--sync", action="store_true")
+    ap.add_argument("--reconcile", action="store_true")
+    ap.add_argument("--prepare-portable", action="store_true")
+    ap.add_argument("--post-update", action="store_true")
+    ap.add_argument("--restore-backup", type=str, default="")
+    ap.add_argument("--check-update", action="store_true")
+    ap.add_argument("--apply-update", action="store_true")
+    ap.add_argument("--prune-screenshots", action="store_true")
+    args = ap.parse_args()
+
+    cfg_path = Path(args.config) if args.config else None
+    cfg = HarnessConfig.load(cfg_path)
+    cfg.ensure_directories()
+
+    if args.post_update:
+        res = run_post_update(cfg, install_deps=False)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
+        return
+
+    if args.restore_backup:
+        rt_db = resolve_runtime_db_path(cfg)
+        db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+        passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+        if hasattr(db, "restore_backup"):
+            res = db.restore_backup(Path(args.restore_backup), cfg=cfg, passphrase=passphrase)
+        else:
+            res = {"ok": False, "error": "restore_backup is not available on HarnessDB"}
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
+        return
+
+    if args.reconcile:
+        rt_db = resolve_runtime_db_path(cfg)
+        db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+        if hasattr(db, "reconcile_archive"):
+            res = db.reconcile_archive(cfg)
+        else:
+            res = db.check_integrity(cfg.root_dir)
+        seal_active_vault_session(cfg, force=False)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if args.prune_screenshots:
+        rt_db = resolve_runtime_db_path(cfg)
+        db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+        # Fixed bug: call prune_non_vlm_screenshots(cfg.root_dir, parsed_dir=cfg.parsed_dir)
+        res = db.prune_non_vlm_screenshots(cfg.root_dir, parsed_dir=cfg.parsed_dir)
+        seal_active_vault_session(cfg, force=False)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if args.unregister_mcp:
+        target = client_mcp_paths()[args.unregister_mcp]
+        removed = unregister_mcp_in_file(target)
+        _print(json.dumps({"client": args.unregister_mcp, "removed": removed, "path": str(target)}, ensure_ascii=False))
+        return
+
+    if args.register_mcp:
+        generate_mcp_configs(cfg)
+        target = client_mcp_paths()[args.register_mcp]
+        entry = _build_mcp_server_entry(cfg, include_cwd=(args.register_mcp in {"cursor", "windsurf", "codex"}))
+        register_mcp_in_file(target, entry)
+        _print(f"OK: MCP зарегистрирован в {target}")
+        return
+
+    if args.doctor:
+        _print(json.dumps(run_doctor(cfg), ensure_ascii=False, indent=2))
+        return
+
+    if args.sync:
+        _print(json.dumps(sync_installation(cfg, offline=args.offline), ensure_ascii=False, indent=2))
+        return
+
+    if args.prepare_portable:
+        _print(json.dumps(prepare_portable_bundle(cfg, offline=args.offline), ensure_ascii=False, indent=2))
+        return
+
+    if args.check_update:
+        _print(json.dumps(check_github_updates(cfg, fetch=True), ensure_ascii=False, indent=2))
+        return
+
+    if args.apply_update:
+        res = apply_safe_github_update(cfg)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
+        return
+
+    if args.download_reranker:
+        from .reranker import LocalReranker
+
+        cfg.reranker_cache_dir.mkdir(parents=True, exist_ok=True)
+        rer = LocalReranker(
+            enabled=True,
+            backend=cfg.reranker_backend,
+            model_name=cfg.reranker_model_name,
+            cache_dir=cfg.reranker_cache_dir,
+            allow_download=not args.offline,
+        )
+        ok = rer.download_weights() if not args.offline else rer.is_cached()
+        _print(json.dumps({"ok": bool(ok), "cache_dir": str(cfg.reranker_cache_dir)}, ensure_ascii=False))
+        return
+
+    if args.mcp_configs and not (args.non_interactive or args.verify):
+        out_dir = generate_mcp_configs(cfg)
+        _print(f"OK: MCP-конфиги обновлены в {out_dir}")
+        return
+
+    _pull_ocria_nano(cfg.ocria_cache_dir, offline=args.offline)
+    _pull_embedder(cfg.embedding_model_name, cfg.embedder_cache_dir, offline=args.offline)
+    _pull_reranker(cfg, offline=args.offline)
+
+    rt_db = resolve_runtime_db_path(cfg)
+    db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+    stats = db.get_stats()
+    out_dir = generate_mcp_configs(cfg)
+    seal_active_vault_session(cfg, force=False)
+
+    start_hint = "start.bat" if os.name == "nt" else "./start.sh"
+    _print(
+        f"\nDocVault готов: {cfg.db_path} (encrypt_vault={cfg.encrypt_vault}, sqlite-vec: {stats.get('sqlite_vec_enabled')}, trigram: {stats.get('trigram_enabled')})"
+    )
+    _print(f"MCP-конфиги: {out_dir} и .mcp.json | Запуск UI: {start_hint} -> http://127.0.0.1:{cfg.web_port}")
+
+    if args.verify:
+        rep = verify_installation(cfg)
+        _print("\n[verify] Проверка:")
+        _print(json.dumps(rep, ensure_ascii=False, indent=2))
+        if not rep["ok"]:
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

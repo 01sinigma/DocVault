@@ -22,7 +22,9 @@ models/
 # Frontend dependencies (dist/ is tracked so Node is not needed at runtime)
 frontend/node_modules/
 
-# Personal user documents, DB, parsed files, logs, and generated local configs
+# Personal user documents, DB, local config, parsed files, logs, and generated local configs
+config.toml
+config.toml.user_bak
 data/
 !data/.gitkeep
 !data/**/.gitkeep

@@ -1,0 +1,67 @@
+name: DocVault Cross-Platform CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      HARNESS_DISABLE_KEYRING: "1"
+      HARNESS_MASTER_KEY: "ci-test-master-key-docvault"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify frontend dist exists
+        run: |
+          python -c "from pathlib import Path; assert Path('frontend/dist/index.html').is_file()"
+
+      - name: Run pytest suite
+        run: |
+          pytest -v tests/test_harness.py
+
+      - name: Unicode + spaces root path smoke check
+        shell: python
+        run: |
+          import os, shutil, tempfile
+          from pathlib import Path
+          from src.config import HarnessConfig
+          from src.crypto_vault import resolve_runtime_db_path, seal_active_vault_session
+          from src.db import HarnessDB
+          from src.ingest import build_pipeline, ingest_file
+
+          with tempfile.TemporaryDirectory() as tmp:
+              work = Path(tmp) / "Тест Папка" / "DocVault Портабл"
+              work.mkdir(parents=True, exist_ok=True)
+              shutil.copy2("config.default.toml", work / "config.toml")
+              cfg = HarnessConfig.load(work / "config.toml")
+              cfg.raw["paths"]["ocria_cache_dir"] = str(Path("models/ocria-nano").resolve())
+              cfg.raw["paths"]["embedder_cache_dir"] = str(Path("models/embedder").resolve())
+              cfg.save()
+              cfg.ensure_directories()
+
+              db = HarnessDB(resolve_runtime_db_path(cfg), embedding_dim=cfg.embedding_dimensions)
+              parser, embedder = build_pipeline(cfg)
+              sample = work / "письмо от 15.05.2026.txt"
+              sample.write_text("Счёт №42 от ООО Тест ИНН 7707083893", encoding="utf-8")
+              res = ingest_file(sample, cfg, db, parser, embedder, move_from_inbox=False)
+              assert res["status"] == "ingested", res
+              seal_active_vault_session(cfg)
+              print("Unicode+spaces smoke OK:", res["archive_path"])

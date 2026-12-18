@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import email
 import html
@@ -17,6 +18,66 @@ from typing import Any
 import yaml
 
 from .model_lifecycle import TTLLazyModel
+
+
+def decode_text_bytes(raw: bytes) -> str:
+    """Decode arbitrary text bytes cleanly supporting BOM, UTF-8, UTF-16, CP1251, and ISO-8859-15/CP1252."""
+    if not raw:
+        return ""
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return raw.decode("utf-32", errors="replace")
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    sample = raw[:1024]
+    null_ratio = sample.count(0) / max(1, len(sample))
+    if null_ratio > 0.20:
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                txt = raw.decode(enc)
+                if txt and sum(ch.isprintable() or ch in "\r\n\t" for ch in txt[:500]) / max(1, len(txt[:500])) >= 0.85:
+                    return txt
+            except UnicodeDecodeError:
+                continue
+
+    try:
+        from charset_normalizer import from_bytes
+
+        best = from_bytes(raw, cp_isolation=["cp1251", "cp1252", "iso-8859-15", "koi8_r"]).best()
+        if best is not None:
+            enc = (best.encoding or "").lower()
+            txt = str(best)
+            # Disambiguate ISO-8859-15 (€ at 0xA4) vs CP1252/CP1251 (¤ at 0xA4) when no 0x80..0x9F bytes exist
+            has_cyr_bytes = any(b >= 0xC0 or b in {0xA8, 0xB8} for b in raw)
+            if 0xA4 in raw and not any(0x80 <= b <= 0x9F for b in raw):
+                if enc in {"cp1252", "windows-1252", "windows_1252", "latin_1", "iso8859_1", "iso-8859-1"} or (
+                    enc in {"cp1251", "windows-1251", "koi8_r"} and not has_cyr_bytes
+                ):
+                    try:
+                        return raw.decode("iso-8859-15")
+                    except UnicodeDecodeError:
+                        pass
+            return txt
+    except Exception:
+        pass
+
+    # Heuristic fallback between Cyrillic cp1251 and Western European iso-8859-15/cp1252
+    high_bytes = [b for b in raw if b >= 0x80]
+    if high_bytes:
+        cyr_ratio = sum(1 for b in high_bytes if b >= 0xC0 or b in {0xA8, 0xB8}) / len(high_bytes)
+        if cyr_ratio >= 0.85 and not any(b in {0x80, 0xA4, 0xDF} for b in high_bytes):
+            return raw.decode("cp1251", errors="replace")
+        if 0xA4 in raw and not any(0x80 <= b <= 0x9F for b in raw):
+            return raw.decode("iso-8859-15", errors="replace")
+        return raw.decode("cp1252", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 SUPPORTED_EXTENSIONS = {
     ".pdf",
@@ -46,7 +107,7 @@ VISUAL_OCR_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".web
 
 # Deterministic regex patterns for exact extraction (zero LLM hallucination)
 PHONE_RE = re.compile(
-    r"(?:(?:\+?7|8)[\s\-\(\)]*(?:\d[\s\-\(\)]*){10}|\+\d{1,3}[\s\-\(\)]*(?:\d[\s\-\(\)]*){7,12})"
+    r"(?<![A-Za-z0-9])(?:(?:\+?7|8)[\s\-\(\)]*(?:\d[\s\-\(\)]*){10}|\+\d{1,3}[\s\-\(\)]*(?:\d[\s\-\(\)]*){8,12})(?![A-Za-z0-9])"
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 INN_RE = re.compile(r"(?:ИНН|INN)\s*[:№#]?\s*(\d{10}|\d{12})\b", re.IGNORECASE)
@@ -169,6 +230,7 @@ class ParsedDocument:
     parsed_events: list[dict[str, Any]] = field(default_factory=list)
     wikilinks: list[str] = field(default_factory=list)
     yaml_meta: dict[str, Any] = field(default_factory=dict)
+    quality_warning: str = ""
 
 
 def _needs_vlm_ocr(text: str, is_visual_doc: bool, min_chars: int = 30) -> bool:
@@ -265,9 +327,14 @@ def extract_markdown_tables(text: str, page_num: int) -> list[dict[str, Any]]:
 
 
 def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
-    """Deterministic extraction of phones, emails, INN/KPP/OGRN, dates, contract numbers, and sums."""
+    """Deterministic extraction of phones, emails, INN/KPP/OGRN, IBAN, dates, contract numbers, and sums."""
     entities: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    mask_chars = list(text)
+
+    def _mask_span(start: int, end: int) -> None:
+        for idx in range(max(0, start), min(len(mask_chars), end)):
+            mask_chars[idx] = " "
 
     def _add(etype: str, val: str, norm: str) -> None:
         key = (etype, norm)
@@ -282,26 +349,57 @@ def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
                 }
             )
 
-    for m in PHONE_RE.finditer(text):
+    # 1. Extract long structured IDs first and mask them so PHONE_RE cannot slice substrings out of IBAN/INN/accounts
+    for m in IBAN_RE.finditer(text):
+        raw = " ".join(m.group(1).split())
+        compact = re.sub(r"[\s\-]+", "", raw)
+        if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 10:
+            _add("iban", raw, compact.lower())
+            _mask_span(m.start(), m.end())
+
+    for m in re.finditer(r"\b\d{20}\b", text):
+        _mask_span(m.start(), m.end())
+
+    for m in re.finditer(r"\b\d{2}:\d{2}:\d{6,7}:\d{1,6}\b", text):
+        _mask_span(m.start(), m.end())
+
+    for m in INN_RE.finditer(text):
+        _add("inn", m.group(1), m.group(1))
+        _mask_span(m.start(1), m.end(1))
+
+    for m in KPP_RE.finditer(text):
+        _add("kpp", m.group(1), m.group(1))
+        _mask_span(m.start(1), m.end(1))
+
+    for m in OGRN_RE.finditer(text):
+        _add("ogrn", m.group(1), m.group(1))
+        _mask_span(m.start(1), m.end(1))
+
+    for m in TAX_ID_EU_RE.finditer(text):
+        raw = " ".join(m.group(1).strip(".,;:").split())
+        compact = re.sub(r"[\s\-]+", "", raw)
+        if sum(ch.isdigit() for ch in compact) >= 8:
+            _add("tax_id_eu", raw, compact.lower())
+            _mask_span(m.start(1), m.end(1))
+
+    for m in CASE_NUM_RE.finditer(text):
+        raw = m.group(1).strip(".,;:")
+        if sum(ch.isdigit() for ch in raw) >= 2:
+            _add("case_number", raw, raw.lower())
+            _mask_span(m.start(1), m.end(1))
+
+    masked_text = "".join(mask_chars)
+    for m in PHONE_RE.finditer(masked_text):
         raw = m.group(0).strip()
         digits = "".join(ch for ch in raw if ch.isdigit())
         if len(digits) == 11 and digits.startswith("8"):
             digits = "7" + digits[1:]
-        if 7 <= len(digits) <= 15:
+        if 10 <= len(digits) <= 15:
             _add("phone", raw, digits)
 
     for m in EMAIL_RE.finditer(text):
         val = m.group(0)
         _add("email", val, val.lower())
-
-    for m in INN_RE.finditer(text):
-        _add("inn", m.group(1), m.group(1))
-
-    for m in KPP_RE.finditer(text):
-        _add("kpp", m.group(1), m.group(1))
-
-    for m in OGRN_RE.finditer(text):
-        _add("ogrn", m.group(1), m.group(1))
 
     for m in DATE_RE.finditer(text):
         val = m.group(0)
@@ -310,6 +408,8 @@ def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
 
     for m in DOC_NUM_RE.finditer(text):
         val = m.group(1).strip(".,;:")
+        if val.isdigit() and len(val) == 4 and 1900 <= int(val) <= 2100:
+            continue
         if any(ch.isdigit() for ch in val):
             _add("doc_number", val, val.lower())
 
@@ -323,23 +423,6 @@ def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
         else:
             norm = raw_num.replace(",", ".")
         _add("money", m.group(0).strip(), norm)
-
-    for m in IBAN_RE.finditer(text):
-        raw = " ".join(m.group(1).split())
-        compact = re.sub(r"[\s\-]+", "", raw)
-        if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 10:
-            _add("iban", raw, compact.lower())
-
-    for m in CASE_NUM_RE.finditer(text):
-        raw = m.group(1).strip(".,;:")
-        if sum(ch.isdigit() for ch in raw) >= 2:
-            _add("case_number", raw, raw.lower())
-
-    for m in TAX_ID_EU_RE.finditer(text):
-        raw = " ".join(m.group(1).strip(".,;:").split())
-        compact = re.sub(r"[\s\-]+", "", raw)
-        if sum(ch.isdigit() for ch in compact) >= 8:
-            _add("tax_id_eu", raw, compact.lower())
 
     return entities
 
@@ -449,6 +532,10 @@ def normalize_tag_value(tag_type: str, raw_val: str) -> str:
         return re.sub(r"[\s\-]+", "", val).lower()
     if tag_type == "case_number":
         return val.strip(".,;:").lower()
+    if tag_type in {"organization", "counterparty"}:
+        cleaned = re.sub(r'[«»"“”„\']+', " ", val)
+        cleaned = " ".join(cleaned.split()).lower()
+        return cleaned
     return val.lower()
 
 
@@ -466,6 +553,8 @@ def extract_dynamic_tags_from_page_and_tables(
     def _add(table_idx: int, row_idx: int, tag_type: str, value: str, norm: str, source: str) -> None:
         clean_val = " ".join(str(value or "").strip().split())
         if not clean_val or not norm or len(clean_val) > 200:
+            return
+        if tag_type == "doc_number" and norm.isdigit() and len(norm) == 4 and 1900 <= int(norm) <= 2100:
             return
         key = (page_num, table_idx, tag_type, norm)
         if key not in seen:
@@ -508,7 +597,12 @@ def extract_dynamic_tags_from_page_and_tables(
             _add(0, 0, ttype, raw, norm, src)
 
     # Extract entities, regex rules, and column-hint tags from each table on this page
-    skip_cell_vals = {"-", "—", "–", "нет", "н/д", "n/a", "null", "none", "итого", "всего"}
+    skip_cell_vals = {
+        "-", "—", "–", "нет", "да", "ок", "ok", "н/д", "n/a", "null", "none",
+        "итого", "всего", "0", "0.00", "ооо", "ип", "зао", "оао", "gmbh", "ag",
+        "ug", "kg", "москва", "санкт-петербург", "berlin", "münchen", "россия",
+        "deutschland", "germany",
+    }
     for tbl in page_tables:
         t_idx = int(tbl.get("table_idx", 1) or 1)
         t_md = str(tbl.get("markdown") or "")
@@ -641,11 +735,12 @@ class DocumentParser:
         sender = ""
         recipient = ""
         subject = ""
+        quality_warning = ""
         truncated = False
         is_visual = ext in VISUAL_OCR_EXTENSIONS
 
         if ext in {".txt", ".md", ".csv"}:
-            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+            raw_text = decode_text_bytes(file_path.read_bytes())
             if ext == ".csv":
                 raw_text = self._csv_to_markdown(raw_text)
             elif ext == ".md":
@@ -695,7 +790,7 @@ class DocumentParser:
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
 
         elif ext == ".doc":
-            md_text = self._parse_doc(file_path)
+            md_text, quality_warning = self._parse_doc_with_warning(file_path)
             chunks = self._split_text_pages(md_text, chars_per_page=3500)
             if len(chunks) > self.max_pages:
                 chunks = chunks[: self.max_pages]
@@ -738,24 +833,30 @@ class DocumentParser:
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
 
         else:
-            if password:
-                if self.cache_dir is not None:
-                    self.cache_dir.mkdir(parents=True, exist_ok=True)
-                    os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
-                from liteparse import LiteParse
+            temp_pw_parser = None
+            try:
+                if password:
+                    if self.cache_dir is not None:
+                        self.cache_dir.mkdir(parents=True, exist_ok=True)
+                        os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
+                    from liteparse import LiteParse
 
-                parser = LiteParse(
-                    ocr_backend=self.backend,
-                    ocr_enabled=True,
-                    max_pages=self.max_pages,
-                    output_format="markdown",
-                    extract_blocks=True,
-                    quiet=True,
-                    password=password,
-                )
-            else:
-                parser = self._get_liteparse()
-            res = parser.parse(file_path)
+                    temp_pw_parser = LiteParse(
+                        ocr_backend=self.backend,
+                        ocr_enabled=True,
+                        max_pages=self.max_pages,
+                        output_format="markdown",
+                        extract_blocks=True,
+                        quiet=True,
+                        password=password,
+                    )
+                    parser = temp_pw_parser
+                else:
+                    parser = self._get_liteparse()
+                res = parser.parse(file_path)
+            finally:
+                if temp_pw_parser is not None:
+                    del temp_pw_parser
             raw_pages = getattr(res, "pages", None)
             total_pages = int(getattr(res, "total_pages", 0) or 0)
             if total_pages > self.max_pages:
@@ -824,6 +925,7 @@ class DocumentParser:
             parsed_events=parsed_events,
             wikilinks=wikilinks,
             yaml_meta=yaml_meta,
+            quality_warning=quality_warning,
         )
 
     @staticmethod
@@ -917,7 +1019,12 @@ class DocumentParser:
 
     @classmethod
     def _parse_doc(cls, file_path: Path) -> str:
-        """Parse legacy .doc via RTF/ZIP signature check, macOS textutil, antiword/LibreOffice, or OLE2 text fallback."""
+        text, _ = cls._parse_doc_with_warning(file_path)
+        return text
+
+    @classmethod
+    def _parse_doc_with_warning(cls, file_path: Path) -> tuple[str, str]:
+        """Parse legacy .doc via RTF/ZIP signature check, macOS textutil, antiword/LibreOffice, or filtered OLE2 fallback."""
         import shutil
         import subprocess
         import tempfile
@@ -926,9 +1033,9 @@ class DocumentParser:
         if not head:
             raise ValueError(f"Empty .doc file: {file_path.name}")
         if head.lstrip().startswith(b"{\\rtf"):
-            return cls._parse_rtf(file_path)
+            return cls._parse_rtf(file_path), ""
         if head.startswith(b"PK\x03\x04"):
-            return cls._parse_docx(file_path)
+            return cls._parse_docx(file_path), ""
 
         is_ole2 = head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
 
@@ -943,7 +1050,7 @@ class DocumentParser:
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout.strip()
+                return proc.stdout.strip(), ""
 
         # 2. antiword / catdoc (Linux/macOS)
         for tool in ("antiword", "catdoc"):
@@ -957,10 +1064,18 @@ class DocumentParser:
                     check=False,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
-                    return proc.stdout.strip()
+                    return proc.stdout.strip(), ""
 
-        # 3. LibreOffice headless fallback
+        # 3. LibreOffice headless fallback (including standard Windows installation paths)
         lo_bin = shutil.which("libreoffice") or shutil.which("soffice")
+        if not lo_bin and os.name == "nt":
+            for cand in (
+                Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+                Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
+            ):
+                if cand.is_file():
+                    lo_bin = str(cand)
+                    break
         if lo_bin and is_ole2:
             with tempfile.TemporaryDirectory(prefix="docvault_doc_") as td:
                 proc = subprocess.run(
@@ -972,22 +1087,35 @@ class DocumentParser:
                 )
                 out_txt = Path(td) / f"{file_path.stem}.txt"
                 if proc.returncode == 0 and out_txt.is_file():
-                    content = out_txt.read_text(encoding="utf-8", errors="replace").strip()
+                    content = decode_text_bytes(out_txt.read_bytes()).strip()
                     if content:
-                        return content
+                        return content, ""
 
-        # 4. Pure-Python OLE2 readable segment extractor (UTF-16LE + UTF-8/CP1251)
+        # 4. Filtered pure-Python OLE2 readable segment extractor (UTF-16LE + CP1251/Latin-1)
         if not is_ole2:
             raise ValueError(f"Unsupported or corrupted .doc binary file: {file_path.name}")
-        u16_chunks = re.findall(rb"(?:[\x20-\x7e\r\n\t]\x00|[\x00-\xff]\x04){8,}", head)
-        parts = [c.decode("utf-16-le", errors="ignore").strip() for c in u16_chunks]
-        parts = [p for p in parts if len(p) >= 4]
+        u16_chunks = re.findall(rb"(?:[\x20-\x7e\r\n\t\xe4\xf6\xfc\xdf\xc4\xd6\xdc]\x00|[\x10-\x4f]\x04){8,}", head)
+        parts: list[str] = []
+        for c in u16_chunks:
+            decoded = c.decode("utf-16-le", errors="ignore").strip()
+            if len(decoded) < 4:
+                continue
+            valid = sum(
+                1
+                for ch in decoded
+                if ch.isalnum() or ch in " \r\n\t.,!?;:-()[]«»\"'№/€$₽%@"
+            )
+            if (valid / max(1, len(decoded))) >= 0.78:
+                parts.append(decoded)
         if not parts:
-            parts = [s.decode("cp1251", errors="ignore").strip() for s in re.findall(rb"[\x20-\x7e\xc0-\xff]{12,}", head)]
+            parts = [
+                s.decode("cp1251", errors="ignore").strip()
+                for s in re.findall(rb"[\x20-\x7e\xc0-\xff]{12,}", head)
+            ]
         text = "\n\n".join(p for p in parts if p)
         if not text.strip():
             raise ValueError(f"No readable text extracted from .doc: {file_path.name}")
-        return text
+        return text, "Извлечён черновой текст .doc (установите LibreOffice/antiword для точного разбора)."
 
     def _parse_xlsx(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
         import openpyxl
@@ -1055,7 +1183,7 @@ class DocumentParser:
         from striprtf.striprtf import rtf_to_text
 
         raw_bytes = file_path.read_bytes()
-        raw_str = raw_bytes.decode("utf-8", errors="replace")
+        raw_str = decode_text_bytes(raw_bytes)
         return rtf_to_text(raw_str).strip()
 
     @staticmethod
@@ -1064,6 +1192,11 @@ class DocumentParser:
         subject = str(msg.get("Subject", "") or "").strip()
         sender = str(msg.get("From", "") or "").strip()
         recipient = str(msg.get("To", "") or "").strip()
+        cc = str(msg.get("Cc", "") or "").strip()
+        message_id = str(msg.get("Message-ID", "") or "").strip("<> ")
+        in_reply_to = str(msg.get("In-Reply-To", "") or "").strip("<> ")
+        references_raw = str(msg.get("References", "") or "").strip()
+        refs = [r.strip("<> ") for r in references_raw.split() if r.strip("<> ")]
         raw_date = str(msg.get("Date", "") or "").strip()
         iso_date = ""
         if raw_date:
@@ -1077,31 +1210,65 @@ class DocumentParser:
             f"- **Кому:** {recipient}",
             f"- **Дата:** {raw_date}",
         ]
+        if cc:
+            headers.append(f"- **Копия:** {cc}")
         plain_parts: list[str] = []
         html_parts: list[str] = []
         attachments: list[tuple[str, bytes]] = []
 
+        def _safe_part_text(part_obj: Any) -> str:
+            try:
+                c = part_obj.get_content()
+                if isinstance(c, bytes):
+                    return decode_text_bytes(c)
+                if isinstance(c, str):
+                    return c
+            except Exception:
+                pass
+            raw_pl = part_obj.get_payload(decode=True)
+            if isinstance(raw_pl, (bytes, bytearray)):
+                return decode_text_bytes(bytes(raw_pl))
+            return str(part_obj.get_payload() or "")
+
         if msg.is_multipart():
+            nested_count = 0
             for part in msg.walk():
+                if part is msg:
+                    continue
                 disp = part.get_content_disposition()
                 ctype = part.get_content_type()
                 fname = part.get_filename()
+                if ctype == "message/rfc822":
+                    sub_payload = part.get_payload()
+                    sub_msgs = sub_payload if isinstance(sub_payload, list) else [sub_payload]
+                    for sub in sub_msgs:
+                        if hasattr(sub, "as_bytes"):
+                            nested_count += 1
+                            sub_name = Path(fname).name if fname else f"forwarded_{nested_count}.eml"
+                            if not sub_name.lower().endswith(".eml"):
+                                sub_name += ".eml"
+                            sub_subj = str(sub.get("Subject", "") or "").strip()
+                            sub_from = str(sub.get("From", "") or "").strip()
+                            if sub_subj or sub_from:
+                                meta_hdr = " | ".join(x for x in (sub_subj, sub_from) if x)
+                                plain_parts.append(f"--- Вложенное письмо ({sub_name}): {meta_hdr} ---")
+                            attachments.append((sub_name, sub.as_bytes()))
+                    continue
                 if disp == "attachment" or fname:
                     payload = part.get_payload(decode=True)
                     if payload and fname:
                         attachments.append((Path(fname).name, payload))
                 elif ctype == "text/plain":
-                    plain_parts.append(part.get_content())
+                    plain_parts.append(_safe_part_text(part))
                 elif ctype == "text/html":
-                    html_parts.append(part.get_content())
+                    html_parts.append(_safe_part_text(part))
         else:
             ctype = msg.get_content_type()
-            content = msg.get_content()
-            if isinstance(content, str):
-                if ctype == "text/html":
-                    html_parts.append(content)
-                else:
-                    plain_parts.append(content)
+            content = _safe_part_text(msg)
+            if ctype == "text/html":
+                html_parts.append(content)
+            else:
+                plain_parts.append(content)
 
         body = "\n\n".join(p.strip() for p in plain_parts if p and p.strip())
         if not body and html_parts:
@@ -1114,7 +1281,20 @@ class DocumentParser:
             headers.append(f"- **Вложения:** {att_list}")
 
         full_md = "\n".join(headers) + "\n\n" + (body or "_Пустое письмо_")
-        return full_md, attachments, {"sender": sender, "recipient": recipient, "subject": subject, "email_date": iso_date}
+        return (
+            full_md,
+            attachments,
+            {
+                "sender": sender,
+                "recipient": recipient,
+                "cc": cc,
+                "subject": subject,
+                "email_date": iso_date,
+                "message_id": message_id,
+                "in_reply_to": in_reply_to,
+                "references": refs,
+            },
+        )
 
     @staticmethod
     def _parse_msg(file_path: Path) -> tuple[str, list[tuple[str, bytes]], dict[str, Any]]:
@@ -1167,7 +1347,7 @@ class DocumentParser:
     @staticmethod
     def _parse_ics(file_path: Path) -> tuple[str, list[dict[str, Any]]]:
         """Parse iCalendar (.ics) VEVENT blocks into readable Markdown and structured events."""
-        raw = file_path.read_text(encoding="utf-8", errors="replace")
+        raw = decode_text_bytes(file_path.read_bytes())
         # Unfold RFC 5545 folded lines
         unfolded = re.sub(r"\r?\n[ \t]", "", raw)
         events: list[dict[str, Any]] = []
@@ -1259,7 +1439,13 @@ class DocumentParser:
 
     @staticmethod
     def _csv_to_markdown(raw_csv: str) -> str:
-        reader = csv.reader(io.StringIO(raw_csv))
+        sample = raw_csv[:4096]
+        dialect = None
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=";,\t|")
+        except csv.Error:
+            dialect = None
+        reader = csv.reader(io.StringIO(raw_csv), dialect=dialect) if dialect else csv.reader(io.StringIO(raw_csv))
         rows = list(reader)
         if not rows:
             return raw_csv

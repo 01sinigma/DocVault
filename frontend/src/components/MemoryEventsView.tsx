@@ -1,70 +1,48 @@
 import { useState } from 'react';
-import { Calendar, Check, Edit2, FileText, Lock, Plus, Trash2 } from 'lucide-react';
+import { Brain, Calendar, Download, Pencil, Plus, Trash2 } from 'lucide-react';
 import { apiDelete, apiPost } from '../api';
-import type { DocumentSummary, EventItem, MemoryItem } from '../types';
+import type { DocItem, EventItem, MemoryItem } from '../types';
+import { DocumentPicker } from './DocumentPicker';
 
 interface Props {
   memories: MemoryItem[];
   events: EventItem[];
-  documents: DocumentSummary[];
-  onOpenDoc: (docId: string) => void;
+  documents: DocItem[];
+  onOpenDoc: (docId: string, page?: number) => void;
   onRefresh: () => Promise<void>;
-  notify: (msg: string, isErr?: boolean) => void;
+  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
 
 export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRefresh, notify }: Props) {
   const [memTopic, setMemTopic] = useState('Заметки');
   const [memFact, setMemFact] = useState('');
   const [memDocId, setMemDocId] = useState('');
-  const [memPrivacy, setMemPrivacy] = useState<'standard' | 'local_only'>('standard');
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editFact, setEditFact] = useState('');
+  const [editMem, setEditMem] = useState<MemoryItem | null>(null);
 
   const [evTitle, setEvTitle] = useState('');
   const [evDate, setEvDate] = useState('');
+  const [evTime, setEvTime] = useState('');
   const [evCategory, setEvCategory] = useState('meeting');
   const [evDocId, setEvDocId] = useState('');
   const [evNotes, setEvNotes] = useState('');
-  const [evPrivacy, setEvPrivacy] = useState<'standard' | 'local_only'>('standard');
 
-  async function handleAddMemory(e: React.FormEvent) {
+  async function handleSaveMemory(e: React.FormEvent) {
     e.preventDefault();
     if (!memFact.trim()) return;
     try {
-      await apiPost('/api/memory', {
-        topic: memTopic.trim() || 'Заметки',
-        fact: memFact.trim(),
-        doc_id: memDocId,
-        privacy_level: memPrivacy,
-      });
+      if (editMem) {
+        await apiPost(`/api/memory/${editMem.id}`, { topic: memTopic.trim() || 'Заметки', fact: memFact.trim() });
+        notify('Факт памяти обновлён', 'ok');
+      } else {
+        await apiPost('/api/memory', { topic: memTopic.trim() || 'Заметки', fact: memFact.trim(), doc_id: memDocId });
+        notify('Факт сохранён в память', 'ok');
+      }
+      setEditMem(null);
       setMemFact('');
       setMemDocId('');
-      notify('Факт сохранён в память');
       await onRefresh();
     } catch (err) {
-      notify(String(err), true);
-    }
-  }
-
-  async function handleSaveEdit(m: MemoryItem) {
-    if (!editFact.trim()) return;
-    try {
-      await apiPost(`/api/memory/${m.id}`, { topic: m.topic, fact: editFact.trim(), privacy_level: m.privacy_level });
-      setEditingId(null);
-      notify('Факт обновлён');
-      await onRefresh();
-    } catch (err) {
-      notify(String(err), true);
-    }
-  }
-
-  async function handleDeleteMemory(id: number) {
-    try {
-      await apiDelete(`/api/memory/${id}`);
-      notify('Факт удалён');
-      await onRefresh();
-    } catch (err) {
-      notify(String(err), true);
+      notify(err instanceof Error ? err.message : String(err), 'err');
     }
   }
 
@@ -74,301 +52,238 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
     try {
       await apiPost('/api/events', {
         title: evTitle.trim(),
-        event_date: evDate.trim(),
+        event_date: evDate,
+        event_time: evTime,
         category: evCategory,
+        notes: evNotes,
         doc_id: evDocId,
-        notes: evNotes.trim(),
-        privacy_level: evPrivacy,
       });
       setEvTitle('');
+      setEvDate('');
+      setEvTime('');
       setEvNotes('');
       setEvDocId('');
-      notify('Событие добавлено');
+      notify('Событие добавлено', 'ok');
       await onRefresh();
     } catch (err) {
-      notify(String(err), true);
-    }
-  }
-
-  async function toggleEventStatus(ev: EventItem) {
-    const next = ev.status === 'done' ? 'planned' : 'done';
-    try {
-      await apiPost(`/api/events/${ev.id}/status`, { status: next });
-      await onRefresh();
-    } catch (err) {
-      notify(String(err), true);
+      notify(err instanceof Error ? err.message : String(err), 'err');
     }
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      {/* Memories Panel */}
-      <section className="rounded-xl border p-4 space-y-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold">Общая память ({memories.length})</h2>
+    <div className="grid gap-5 lg:grid-cols-2">
+      {/* Shared Memory */}
+      <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Brain className="h-4 w-4" style={{ color: 'var(--accent)' }} />
+            <h2 className="text-sm font-semibold">Общая память AI-агентов ({memories.length})</h2>
+          </div>
+          {editMem && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditMem(null);
+                setMemFact('');
+              }}
+              className="text-xs underline"
+              style={{ color: 'var(--accent)' }}
+            >
+              Отменить правку
+            </button>
+          )}
         </div>
 
-        <form onSubmit={handleAddMemory} className="space-y-2.5 p-3 rounded-xl border" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              value={memTopic}
-              onChange={(e) => setMemTopic(e.target.value)}
-              placeholder="Тема"
-              className="flex-1 min-w-[120px] rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            />
-            <select
-              value={memPrivacy}
-              onChange={(e) => setMemPrivacy(e.target.value as 'standard' | 'local_only')}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <option value="standard">standard</option>
-              <option value="local_only">local_only</option>
-            </select>
-          </div>
+        <form onSubmit={handleSaveMemory} className="mb-4 space-y-2 rounded-lg border p-3" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+          <input
+            type="text"
+            value={memTopic}
+            onChange={(e) => setMemTopic(e.target.value)}
+            placeholder="Тема (Финансы, Медицина, Договоры...)"
+            className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+          />
+          {!editMem && <DocumentPicker documents={documents} value={memDocId} onChange={setMemDocId} />}
           <textarea
             rows={2}
             value={memFact}
             onChange={(e) => setMemFact(e.target.value)}
-            placeholder="Новый факт, решение или контакт..."
-            className="w-full rounded-lg border px-3 py-2 text-sm"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+            placeholder="Ключевой факт, решение, номер счёта или контакт..."
+            className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
-          <select
-            value={memDocId}
-            onChange={(e) => setMemDocId(e.target.value)}
-            className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-          >
-            <option value="">Без привязки к документу</option>
-            {documents.map((d) => (
-              <option key={d.doc_id} value={d.doc_id}>{d.filename}</option>
-            ))}
-          </select>
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-white cursor-pointer"
+            disabled={!memFact.trim()}
+            className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
             style={{ background: 'var(--accent)' }}
           >
-            <Plus className="w-4 h-4" />
-            Сохранить факт
+            <Plus className="h-3.5 w-3.5" />
+            {editMem ? 'Обновить факт' : 'Сохранить в память'}
           </button>
         </form>
 
-        <div className="space-y-2.5 max-h-[540px] overflow-y-auto">
-          {memories.length === 0 ? (
-            <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Записей памяти пока нет.</p>
-          ) : (
-            memories.map((m) => (
-              <div key={m.id} className="p-3 rounded-xl border space-y-2" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                <div className="flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium" style={{ color: 'var(--text)' }}>{m.topic}</span>
-                    {m.privacy_level === 'local_only' && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px]" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
-                        <Lock className="w-3 h-3" />
-                        local_only
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => {
-                        setEditingId(m.id);
-                        setEditFact(m.fact);
-                      }}
-                      title="Редактировать"
-                      className="p-1 rounded hover:opacity-80 cursor-pointer"
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => handleDeleteMemory(m.id)}
-                      title="Удалить"
-                      className="p-1 rounded hover:opacity-80 cursor-pointer"
-                      style={{ color: 'var(--danger)' }}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+        <div className="max-h-[480px] space-y-2 overflow-auto">
+          {memories.map((m) => (
+            <div key={m.id} className="rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+              <div className="flex items-start justify-between gap-2">
+                <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                  {m.topic}
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Редактировать"
+                    onClick={() => {
+                      setEditMem(m);
+                      setMemTopic(m.topic);
+                      setMemFact(m.fact);
+                    }}
+                    className="rounded p-1 hover:bg-black/10"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Удалить факт"
+                    onClick={async () => {
+                      await apiDelete(`/api/memory/${m.id}`);
+                      await onRefresh();
+                    }}
+                    className="rounded p-1 hover:bg-black/10"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-
-                {editingId === m.id ? (
-                  <div className="space-y-2">
-                    <textarea
-                      rows={2}
-                      value={editFact}
-                      onChange={(e) => setEditFact(e.target.value)}
-                      className="w-full rounded-lg border p-2 text-sm"
-                      style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                    />
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => handleSaveEdit(m)}
-                        className="px-2.5 py-1 rounded-lg text-xs font-medium text-white cursor-pointer"
-                        style={{ background: 'var(--accent)' }}
-                      >
-                        Сохранить
-                      </button>
-                      <button
-                        onClick={() => setEditingId(null)}
-                        className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
-                        style={{ borderColor: 'var(--border)' }}
-                      >
-                        Отмена
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-sm">{m.fact}</p>
-                )}
-
+              </div>
+              <p className="mt-1.5 leading-relaxed">{m.fact}</p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                <span>{m.author_agent} · {m.created_at.slice(0, 10)}</span>
                 {m.doc_id && (
                   <button
-                    onClick={() => onOpenDoc(m.doc_id!)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer"
+                    type="button"
+                    onClick={() => onOpenDoc(m.doc_id)}
+                    className="underline"
                     style={{ color: 'var(--accent)' }}
                   >
-                    <FileText className="w-3.5 h-3.5" />
-                    {m.doc_filename || m.doc_id.slice(0, 12)}
+                    {m.doc_filename || m.doc_id.slice(0, 8)}
                   </button>
                 )}
               </div>
-            ))
-          )}
+            </div>
+          ))}
         </div>
       </section>
 
-      {/* Events Panel */}
-      <section className="rounded-xl border p-4 space-y-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold">События и дедлайны ({events.length})</h2>
+      {/* Calendar / Deadlines / Appointments */}
+      <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Calendar className="h-4 w-4" style={{ color: 'var(--accent)' }} />
+            <h2 className="text-sm font-semibold">События, визиты и дедлайны ({events.length})</h2>
+          </div>
           <a
             href="/api/events/calendar.ics"
-            className="text-xs font-medium"
-            style={{ color: 'var(--accent)' }}
+            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
           >
-            Скачать .ics
+            <Download className="h-3.5 w-3.5" />
+            Экспорт .ics
           </a>
         </div>
 
-        <form onSubmit={handleAddEvent} className="space-y-2.5 p-3 rounded-xl border" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
+        <form onSubmit={handleAddEvent} className="mb-4 space-y-2 rounded-lg border p-3" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
           <input
             type="text"
             value={evTitle}
             onChange={(e) => setEvTitle(e.target.value)}
-            placeholder="Название визита, встречи или дедлайна"
-            className="w-full rounded-lg border px-3 py-1.5 text-sm"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+            placeholder="Событие или дедлайн..."
+            className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
-          <div className="flex flex-wrap gap-2">
+          <div className="grid gap-2 sm:grid-cols-3">
             <input
               type="date"
               value={evDate}
               onChange={(e) => setEvDate(e.target.value)}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+              className="rounded-md border px-2 py-1.5 text-xs"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+            />
+            <input
+              type="time"
+              value={evTime}
+              onChange={(e) => setEvTime(e.target.value)}
+              className="rounded-md border px-2 py-1.5 text-xs"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
             />
             <select
               value={evCategory}
               onChange={(e) => setEvCategory(e.target.value)}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+              className="rounded-md border px-2 py-1.5 text-xs"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
             >
-              <option value="meeting">Встреча</option>
-              <option value="doctor_visit">Врач</option>
-              <option value="deadline">Дедлайн</option>
-              <option value="payment">Платёж</option>
-            </select>
-            <select
-              value={evPrivacy}
-              onChange={(e) => setEvPrivacy(e.target.value as 'standard' | 'local_only')}
-              className="rounded-lg border px-2.5 py-1.5 text-sm"
-              style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <option value="standard">standard</option>
-              <option value="local_only">local_only</option>
+              <option value="meeting">Встреча / приём</option>
+              <option value="deadline">Дедлайн / оплата</option>
+              <option value="doctor">Врач / анализы</option>
+              <option value="reminder">Напоминание</option>
             </select>
           </div>
+          <DocumentPicker documents={documents} value={evDocId} onChange={setEvDocId} />
           <input
             type="text"
             value={evNotes}
             onChange={(e) => setEvNotes(e.target.value)}
-            placeholder="Заметка (необязательно)"
-            className="w-full rounded-lg border px-3 py-1.5 text-sm"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+            placeholder="Примечание, адрес или врач..."
+            className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
-          <select
-            value={evDocId}
-            onChange={(e) => setEvDocId(e.target.value)}
-            className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
-          >
-            <option value="">Без привязки к документу</option>
-            {documents.map((d) => (
-              <option key={d.doc_id} value={d.doc_id}>{d.filename}</option>
-            ))}
-          </select>
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-white cursor-pointer"
+            disabled={!evTitle.trim() || !evDate}
+            className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
             style={{ background: 'var(--accent)' }}
           >
-            <Calendar className="w-4 h-4" />
+            <Plus className="h-3.5 w-3.5" />
             Добавить событие
           </button>
         </form>
 
-        <div className="space-y-2.5 max-h-[540px] overflow-y-auto">
-          {events.length === 0 ? (
-            <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Событий пока нет.</p>
-          ) : (
-            events.map((ev) => (
-              <div key={ev.id} className="p-3 rounded-xl border flex items-start justify-between gap-3" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className={`text-sm font-medium ${ev.status === 'done' ? 'line-through opacity-60' : ''}`}>
-                      {ev.title}
-                    </span>
-                    {ev.privacy_level === 'local_only' && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px]" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
-                        <Lock className="w-3 h-3" />
-                        local_only
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    {ev.event_date} · {ev.category}
-                  </div>
-                  {ev.notes && <p className="text-xs" style={{ color: 'var(--text-muted)' }}>{ev.notes}</p>}
-                  {ev.doc_id && (
-                    <button
-                      onClick={() => onOpenDoc(ev.doc_id!)}
-                      className="inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
-                      style={{ color: 'var(--accent)' }}
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      {ev.doc_filename || ev.doc_id.slice(0, 12)}
-                    </button>
-                  )}
+        <div className="max-h-[450px] space-y-2 overflow-auto">
+          {events.map((ev) => (
+            <div key={ev.id} className="rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold">
+                  {ev.event_date} {ev.event_time && `· ${ev.event_time}`} — {ev.title}
                 </div>
-                <button
-                  onClick={() => toggleEventStatus(ev)}
-                  title={ev.status === 'done' ? 'Вернуть в план' : 'Отметить выполненным'}
-                  className="p-1.5 rounded-lg border cursor-pointer shrink-0"
-                  style={{
-                    background: ev.status === 'done' ? 'var(--ok-bg)' : 'var(--surface)',
-                    borderColor: 'var(--border)',
-                    color: ev.status === 'done' ? 'var(--ok)' : 'var(--text-muted)',
+                <select
+                  value={ev.status}
+                  onChange={async (e) => {
+                    await apiPost(`/api/events/${ev.id}/status`, { status: e.target.value });
+                    await onRefresh();
                   }}
+                  className="rounded border px-1.5 py-0.5 text-[11px]"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
                 >
-                  <Check className="w-4 h-4" />
-                </button>
+                  <option value="planned">Запланировано</option>
+                  <option value="done">Выполнено</option>
+                  <option value="cancelled">Отменено</option>
+                </select>
               </div>
-            ))
-          )}
+              {ev.notes && <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>{ev.notes}</p>}
+              {ev.doc_id && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDoc(ev.doc_id)}
+                  className="mt-1 text-[11px] underline"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  Документ: {ev.doc_filename || ev.doc_id.slice(0, 8)}
+                </button>
+              )}
+            </div>
+          ))}
         </div>
       </section>
     </div>
