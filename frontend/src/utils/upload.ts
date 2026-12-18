@@ -1,0 +1,177 @@
+import type { RejectedUploadFile } from '../types';
+
+export const DEFAULT_SUPPORTED_EXTENSIONS = [
+  '.bmp',
+  '.csv',
+  '.doc',
+  '.docx',
+  '.eml',
+  '.ics',
+  '.jpeg',
+  '.jpg',
+  '.md',
+  '.msg',
+  '.odt',
+  '.pdf',
+  '.png',
+  '.rtf',
+  '.tif',
+  '.tiff',
+  '.txt',
+  '.webp',
+  '.xls',
+  '.xlsx',
+  '.zip',
+];
+
+export const SUPPORTED_FORMAT_GROUPS: Array<{ label: string; exts: string[] }> = [
+  { label: 'Документы', exts: ['.pdf', '.docx', '.doc', '.odt', '.rtf', '.txt', '.md'] },
+  { label: 'Таблицы', exts: ['.xlsx', '.xls', '.csv'] },
+  { label: 'Почта и календарь', exts: ['.eml', '.msg', '.ics'] },
+  { label: 'Сканы и фото (OCR)', exts: ['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff', '.bmp'] },
+  { label: 'Архивы', exts: ['.zip'] },
+];
+
+const IGNORED_SYSTEM_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+
+export interface RawUploadItem {
+  file: File;
+  relativePath: string;
+}
+
+export function getFileExtension(name: string): string {
+  const base = (name || '').split(/[\\/]/).pop() || '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0) return '';
+  return base.slice(dotIdx).toLowerCase();
+}
+
+export function isSystemJunkFile(relativePath: string): boolean {
+  const norm = (relativePath || '').replace(/\\/g, '/');
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.some((p) => p.toLowerCase() === '__macosx')) return true;
+  const base = (parts[parts.length - 1] || '').toLowerCase();
+  if (!base) return true;
+  if (IGNORED_SYSTEM_NAMES.has(base)) return true;
+  if (base.startsWith('._')) return true;
+  return false;
+}
+
+export function isSupportedExtension(name: string, supportedExts: string[]): boolean {
+  const ext = getFileExtension(name);
+  if (!ext) return false;
+  const set = new Set(supportedExts.map((x) => x.toLowerCase()));
+  return set.has(ext);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function readAllDirectoryEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+  const all: FileSystemEntry[] = [];
+  while (true) {
+    const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject);
+    });
+    if (!batch || batch.length === 0) break;
+    all.push(...batch);
+  }
+  return all;
+}
+
+async function traverseEntry(entry: FileSystemEntry, prefix = ''): Promise<RawUploadItem[]> {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => {
+      (entry as FileSystemFileEntry).file(resolve, reject);
+    });
+    const rel = prefix ? `${prefix}/${file.name}` : file.name;
+    return [{ file, relativePath: rel }];
+  }
+  if (entry.isDirectory) {
+    const dirReader = (entry as FileSystemDirectoryEntry).createReader();
+    const entries = await readAllDirectoryEntries(dirReader);
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const out: RawUploadItem[] = [];
+    for (const child of entries) {
+      out.push(...(await traverseEntry(child, nextPrefix)));
+    }
+    return out;
+  }
+  return [];
+}
+
+export async function collectDataTransferFiles(dt: DataTransfer): Promise<RawUploadItem[]> {
+  const items = Array.from(dt.items || []);
+  const entries = items
+    .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
+    .filter((e): e is FileSystemEntry => e !== null);
+
+  if (entries.length > 0) {
+    const out: RawUploadItem[] = [];
+    for (const entry of entries) {
+      out.push(...(await traverseEntry(entry, '')));
+    }
+    if (out.length > 0) return out;
+  }
+  return collectFileList(dt.files || []);
+}
+
+export function collectFileList(files: FileList | File[]): RawUploadItem[] {
+  return Array.from(files).map((file) => {
+    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    return { file, relativePath: rel.replace(/\\/g, '/') };
+  });
+}
+
+export function partitionUploadItems(
+  rawItems: RawUploadItem[],
+  supportedExts: string[],
+): {
+  accepted: RawUploadItem[];
+  rejected: RejectedUploadFile[];
+  ignoredSystemCount: number;
+} {
+  const accepted: RawUploadItem[] = [];
+  const rejected: RejectedUploadFile[] = [];
+  let ignoredSystemCount = 0;
+
+  rawItems.forEach((it, idx) => {
+    const rel = (it.relativePath || it.file.name).replace(/\\/g, '/');
+    if (isSystemJunkFile(rel)) {
+      ignoredSystemCount += 1;
+      return;
+    }
+    const ext = getFileExtension(it.file.name);
+    if (isSupportedExtension(it.file.name, supportedExts)) {
+      accepted.push({ file: it.file, relativePath: rel });
+    } else {
+      rejected.push({
+        id: `rej_${Date.now()}_${idx}_${rel}`,
+        name: it.file.name,
+        relativePath: rel,
+        ext: ext || '(без расширения)',
+        size: it.file.size,
+        reason: ext
+          ? `Формат ${ext} не поддерживается`
+          : 'Файл без расширения не поддерживается',
+      });
+    }
+  });
+
+  return { accepted, rejected, ignoredSystemCount };
+}
+
+export function computeTargetPreviewPath(baseTopic: string, relativePath: string): string {
+  const cleanRel = (relativePath || '').replace(/\\/g, '/');
+  const slashIdx = cleanRel.lastIndexOf('/');
+  const relDir = slashIdx > 0 ? cleanRel.slice(0, slashIdx) : '';
+  const base = (baseTopic || '').trim().replace(/^\/+|\/+$/g, '');
+  if (relDir && base) return `${base}/${relDir}`;
+  if (relDir) return relDir;
+  if (base) return base;
+  return 'Автоопределение';
+}

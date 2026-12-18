@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Brain,
   CheckSquare,
@@ -18,7 +18,14 @@ import { SystemMcpView } from './components/SystemMcpView';
 import { TodosNotebooksView } from './components/TodosNotebooksView';
 import { UploadStageModal } from './components/UploadStageModal';
 import { VaultUnlockBanner } from './components/VaultUnlockBanner';
+import {
+  collectDataTransferFiles,
+  DEFAULT_SUPPORTED_EXTENSIONS,
+  SUPPORTED_FORMAT_GROUPS,
+  type RawUploadItem,
+} from './utils/upload';
 import type {
+  DocInnerTab,
   DocItem,
   EventItem,
   FolderNode,
@@ -31,55 +38,6 @@ import type {
   TodoItem,
   VaultStatus,
 } from './types';
-
-async function readAllDirectoryEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
-  const all: FileSystemEntry[] = [];
-  while (true) {
-    const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
-      reader.readEntries(resolve, reject);
-    });
-    if (!batch || batch.length === 0) break;
-    all.push(...batch);
-  }
-  return all;
-}
-
-async function traverseEntry(entry: FileSystemEntry, prefix = ''): Promise<Array<{ file: File; relativePath: string }>> {
-  if (entry.isFile) {
-    const file = await new Promise<File>((resolve, reject) => {
-      (entry as FileSystemFileEntry).file(resolve, reject);
-    });
-    const rel = prefix ? `${prefix}/${file.name}` : file.name;
-    return [{ file, relativePath: rel }];
-  }
-  if (entry.isDirectory) {
-    const dirReader = (entry as FileSystemDirectoryEntry).createReader();
-    const entries = await readAllDirectoryEntries(dirReader);
-    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const out: Array<{ file: File; relativePath: string }> = [];
-    for (const child of entries) {
-      out.push(...(await traverseEntry(child, nextPrefix)));
-    }
-    return out;
-  }
-  return [];
-}
-
-async function collectDataTransferFiles(dt: DataTransfer): Promise<Array<{ file: File; relativePath: string }>> {
-  const items = Array.from(dt.items || []);
-  const entries = items
-    .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
-    .filter((e): e is FileSystemEntry => e !== null);
-
-  if (entries.length > 0) {
-    const out: Array<{ file: File; relativePath: string }> = [];
-    for (const entry of entries) {
-      out.push(...(await traverseEntry(entry, '')));
-    }
-    return out;
-  }
-  return Array.from(dt.files || []).map((file) => ({ file, relativePath: file.name }));
-}
 
 export function App() {
   const [tab, setTab] = useState<TabId>('docs');
@@ -101,13 +59,22 @@ export function App() {
 
   const [selectedDocId, setSelectedDocId] = useState<string>('');
   const [focusPageNum, setFocusPageNum] = useState<number>(1);
+  const [docInitialTab, setDocInitialTab] = useState<DocInnerTab>('overview');
   const [activeFolderPath, setActiveFolderPath] = useState<string>('');
 
-  const [stagedUpload, setStagedUpload] = useState<Array<{ file: File; relativePath: string }> | null>(null);
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [incomingUploadBatch, setIncomingUploadBatch] = useState<{ id: number; items: RawUploadItem[] } | null>(null);
+  const uploadBatchIdRef = useRef(0);
+
   const [draggingOver, setDraggingOver] = useState(false);
   const dragDepthRef = useRef(0);
   const [scanBusy, setScanBusy] = useState(false);
   const [toast, setToast] = useState<{ msg: string; kind: 'info' | 'ok' | 'err' } | null>(null);
+
+  const supportedExtensions = useMemo(
+    () => (status?.supported_extensions && status.supported_extensions.length > 0 ? status.supported_extensions : DEFAULT_SUPPORTED_EXTENSIONS),
+    [status?.supported_extensions],
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -117,6 +84,12 @@ export function App() {
   const notify = useCallback((msg: string, kind: 'info' | 'ok' | 'err' = 'info') => {
     setToast({ msg, kind });
     window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
+  }, []);
+
+  const openUploadWithItems = useCallback((rawItems: RawUploadItem[] = []) => {
+    uploadBatchIdRef.current += 1;
+    setIncomingUploadBatch({ id: uploadBatchIdRef.current, items: rawItems });
+    setUploadModalOpen(true);
   }, []);
 
   const refreshData = useCallback(async (targetTab: TabId = tab) => {
@@ -176,10 +149,13 @@ export function App() {
     const pageParam = Number(params.get('page') || '1');
     if (docParam) {
       setSelectedDocId(docParam);
-      if (!Number.isNaN(pageParam) && pageParam > 0) setFocusPageNum(pageParam);
+      if (!Number.isNaN(pageParam) && pageParam > 0) {
+        setFocusPageNum(pageParam);
+        if (pageParam > 1) setDocInitialTab('markdown');
+      }
       setTab('docs');
     }
-    void refreshData(docParam ? 'docs' : 'docs');
+    void refreshData('docs');
   }, []);
 
   // Re-fetch active tab lazily on tab switch
@@ -196,7 +172,17 @@ export function App() {
     return () => window.removeEventListener('docvault:locked', onLocked);
   }, []);
 
-  // Global clipboard Ctrl+V / Cmd+V handler -> opens UploadStageModal
+  // Ensure drag overlay resets if external drag cancels
+  useEffect(() => {
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDraggingOver(false);
+    };
+    window.addEventListener('dragend', resetDrag);
+    return () => window.removeEventListener('dragend', resetDrag);
+  }, []);
+
+  // Global clipboard Ctrl+V / Cmd+V handler -> opens/appends to UploadStageModal
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const files = Array.from(e.clipboardData?.files || []);
@@ -211,11 +197,11 @@ export function App() {
         }
         return { file, relativePath: file.name };
       });
-      setStagedUpload(staged);
+      openUploadWithItems(staged);
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, []);
+  }, [openUploadWithItems]);
 
   async function handleScanInbox() {
     if (scanBusy) return;
@@ -231,9 +217,10 @@ export function App() {
     }
   }
 
-  function handleOpenDoc(docId: string, page = 1) {
+  function handleOpenDoc(docId: string, page = 1, targetInnerTab: DocInnerTab = page > 1 ? 'markdown' : 'overview') {
     setSelectedDocId(docId);
     setFocusPageNum(page);
+    setDocInitialTab(targetInnerTab);
     setTab('docs');
   }
 
@@ -270,7 +257,11 @@ export function App() {
         dragDepthRef.current = 0;
         setDraggingOver(false);
         void collectDataTransferFiles(e.dataTransfer).then((collected) => {
-          if (collected.length > 0) setStagedUpload(collected);
+          if (collected.length > 0) {
+            openUploadWithItems(collected);
+          } else {
+            notify('В перетаскиваемой области не найдено файлов.', 'info');
+          }
         });
       }}
     >
@@ -301,7 +292,7 @@ export function App() {
               </div>
               <div className="hidden text-[11px] sm:block" style={{ color: 'var(--text-muted)' }}>
                 {status?.stats?.needs_review ? `${status.stats.needs_review} в очереди AI · ` : ''}
-                Двойной клик — открыть файл на ПК
+                Перетащите файлы или папки на страницу · Двойной клик открывает файл на ПК
               </div>
             </div>
           </div>
@@ -333,10 +324,10 @@ export function App() {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setStagedUpload([])}
+              onClick={() => openUploadWithItems([])}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
               style={{ background: 'var(--accent)' }}
-              title="Загрузить файлы (также работает Drag & Drop и Ctrl+V)"
+              title="Загрузить файлы или папки (также работает Drag & Drop и Ctrl+V)"
             >
               <Upload className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Загрузить</span>
@@ -382,15 +373,18 @@ export function App() {
             tagDefs={tagDefs}
             quarantine={quarantine}
             status={status}
+            supportedExtensions={supportedExtensions}
             selectedDocId={selectedDocId}
             focusPageNum={focusPageNum}
+            initialInnerTab={docInitialTab}
             activeFolderPath={activeFolderPath}
             onSelectFolder={setActiveFolderPath}
             onSelectDoc={(id, pg = 1) => {
               setSelectedDocId(id);
               setFocusPageNum(pg);
+              setDocInitialTab(pg > 1 ? 'markdown' : 'overview');
             }}
-            onOpenUpload={(initial = []) => setStagedUpload(initial)}
+            onOpenUpload={(initial = []) => openUploadWithItems(initial)}
             onRefresh={() => refreshData('docs')}
             notify={notify}
           />
@@ -412,7 +406,7 @@ export function App() {
             todos={todos}
             notebooks={notebooks}
             documents={docs}
-            onOpenDoc={handleOpenDoc}
+            onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
             onRefresh={() => refreshData('tasks')}
             notify={notify}
           />
@@ -423,7 +417,7 @@ export function App() {
             memories={memories}
             events={events}
             documents={docs}
-            onOpenDoc={handleOpenDoc}
+            onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
             onRefresh={() => refreshData('memory')}
             notify={notify}
           />
@@ -439,33 +433,56 @@ export function App() {
         )}
       </main>
 
-      {/* Fullscreen Drag-and-Drop Overlay */}
-      {draggingOver && (
-        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-blue-950/35 backdrop-blur-xs">
+      {/* Large Fullscreen Drag-and-Drop Overlay (shown when modal isn't open) */}
+      {draggingOver && !uploadModalOpen && (
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-5 backdrop-blur-xs">
           <div
-            className="rounded-2xl border-2 border-dashed px-8 py-6 text-center shadow-2xl"
+            className="flex h-full max-h-[520px] w-full max-w-3xl flex-col items-center justify-center rounded-2xl border-2 border-dashed px-8 py-10 text-center shadow-2xl"
             style={{ background: 'var(--surface)', borderColor: 'var(--accent)' }}
           >
-            <Upload className="mx-auto mb-2 h-8 w-8" style={{ color: 'var(--accent)' }} />
-            <div className="text-base font-semibold">Отпустите файлы или папки</div>
-            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Откроется окно предпросмотра с выбором папки и проверкой дубликатов
+            <div
+              className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+            >
+              <Upload className="h-7 w-7" />
+            </div>
+            <div className="text-lg font-semibold">Отпустите файлы или целые папки</div>
+            <p className="mt-1 max-w-lg text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              Можно бросать сразу много файлов и вложенных папок. Неподдерживаемые форматы отфильтруются автоматически,
+              а перед сканированием откроется полный перечень для подтверждения.
+            </p>
+            <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+              {SUPPORTED_FORMAT_GROUPS.map((grp) => (
+                <span
+                  key={grp.label}
+                  className="rounded-md border px-2 py-1 text-[11px]"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                >
+                  <strong style={{ color: 'var(--text)' }}>{grp.label}:</strong> {grp.exts.join(', ')}
+                </span>
+              ))}
             </div>
           </div>
         </div>
       )}
 
-      {/* Upload Preview Modal (DnD / Ctrl+V / Button) */}
-      {stagedUpload !== null && (
+      {/* Upload Preview Manifest Modal (DnD / Ctrl+V / Button) */}
+      {uploadModalOpen && (
         <UploadStageModal
-          initialItems={stagedUpload}
+          incomingBatch={incomingUploadBatch}
           folders={folders}
+          supportedExtensions={supportedExtensions}
           defaultTopic={activeFolderPath}
-          onClose={() => setStagedUpload(null)}
+          onClose={() => {
+            setUploadModalOpen(false);
+            setIncomingUploadBatch(null);
+          }}
           onCompleted={async (_cnt, lastDocId) => {
             await refreshData('docs');
             if (lastDocId) {
               setSelectedDocId(lastDocId);
+              setFocusPageNum(1);
+              setDocInitialTab('overview');
               setTab('docs');
             }
           }}

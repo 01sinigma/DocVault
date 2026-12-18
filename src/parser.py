@@ -654,6 +654,27 @@ def extract_dynamic_tags_from_page_and_tables(
     return results
 
 
+_UNRESOLVED_MD_IMG_RE = re.compile(
+    r"!\[([^\]]*)\]\((?!https?://|/api/|data:)([^)\s]+?\.(?:png|jpe?g|webp|gif|bmp|svg))\)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_broken_md_images(text: str) -> str:
+    """Replace unresolved relative image tags from PDF/OCR output with readable Markdown notes."""
+    if not text or "![" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        alt = (match.group(1) or "").strip()
+        filename = Path((match.group(2) or "").strip()).name or "image"
+        if alt:
+            return f"*[Иллюстрация: {alt}]*"
+        return f"*[Иллюстрация в оригинале: {filename}]*"
+
+    return _UNRESOLVED_MD_IMG_RE.sub(_repl, text)
+
+
 def _extract_outline(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     outline: list[dict[str, Any]] = []
     for p in pages:
@@ -867,7 +888,7 @@ class DocumentParser:
                     truncated = True
                 for idx, p in enumerate(raw_pages, start=1):
                     p_num = int(getattr(p, "page_num", None) or getattr(p, "page", None) or idx)
-                    p_text = str(getattr(p, "markdown", None) or getattr(p, "text", None) or "")
+                    p_text = _sanitize_broken_md_images(str(getattr(p, "markdown", None) or getattr(p, "text", None) or ""))
                     p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
                     pages.append(
                         {
@@ -886,7 +907,7 @@ class DocumentParser:
                     split_pages = split_pages[: self.max_pages]
                     truncated = True
                 for idx, p_text in enumerate(split_pages, start=1):
-                    cleaned = p_text.strip()
+                    cleaned = _sanitize_broken_md_images(p_text.strip())
                     pages.append(
                         {
                             "page_num": idx,

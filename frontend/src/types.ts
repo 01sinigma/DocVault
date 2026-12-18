@@ -1,5 +1,7 @@
 export type TabId = 'docs' | 'graph' | 'tasks' | 'memory' | 'system';
 
+export type DocInnerTab = 'overview' | 'markdown' | 'tables' | 'tags' | 'links';
+
 export type AnalysisStatus = 'raw' | 'verified_agent' | 'needs_recheck';
 
 export interface VaultStatus {
@@ -60,6 +62,7 @@ export interface StatusInfo {
   ocr_backend: string;
   max_pages: number;
   topics: string[];
+  supported_extensions?: string[];
   quarantine_count: number;
   inbox_dirs: string[];
   originals_dir: string;
@@ -187,6 +190,27 @@ export interface AnalysisStages {
   agent_reviewed: boolean;
 }
 
+export interface ExtractionStats {
+  chars_count: number;
+  words_count: number;
+  chunks_count: number;
+  pages_count: number;
+  vlm_pages_count: number;
+  tables_count: number;
+  entities_count: number;
+  tags_count: number;
+  outline_count: number;
+  relations_count: number;
+  memories_count: number;
+  events_count: number;
+  todos_count: number;
+  notebooks_count: number;
+  archive_file_exists: boolean;
+  original_file_exists: boolean;
+  file_size_bytes: number;
+  ocr_backend: string;
+}
+
 export interface DocDetail extends DocItem {
   outline: Array<{ level: number; title: string; page: number }>;
   entities: Array<{ entity_type: string; value: string; normalized_value: string; page_num: number }>;
@@ -205,6 +229,7 @@ export interface DocDetail extends DocItem {
   pages: DocPage[];
   full_markdown: string;
   analysis_stages?: AnalysisStages;
+  extraction_stats?: ExtractionStats;
 }
 
 export interface MemoryItem {
@@ -354,10 +379,21 @@ export interface BackupItem {
 
 export interface UploadPreflightResult {
   name: string;
-  status: 'new' | 'exact_duplicate' | 'name_match';
+  ext?: string;
+  supported?: boolean;
+  status: 'new' | 'exact_duplicate' | 'name_match' | 'unsupported';
   duplicate_doc_id?: string;
   duplicate_filename?: string;
   duplicate_topic?: string;
+}
+
+export interface RejectedUploadFile {
+  id: string;
+  name: string;
+  relativePath: string;
+  ext: string;
+  size: number;
+  reason: string;
 }
 
 export interface StagedUploadFile {

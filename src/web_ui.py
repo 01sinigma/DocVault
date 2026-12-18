@@ -50,7 +50,7 @@ from .ingest import (
 from .logging_utils import log_event, read_recent_logs
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
 from .os_actions import open_file_natively, reveal_file_in_os, resolve_safe_user_file
-from .parser import extract_entities, extract_markdown_tables, render_pdf_page_png
+from .parser import SUPPORTED_EXTENSIONS, extract_entities, extract_markdown_tables, render_pdf_page_png
 from .runtime import get_shared_pipeline
 from .vault_ipc import clear_key_in_coordinator, push_key_to_coordinator
 
@@ -411,6 +411,7 @@ def api_status() -> dict[str, Any]:
         "ocr_backend": cfg.ocr_backend,
         "max_pages": cfg.max_pages,
         "topics": cfg.topic_categories,
+        "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
         "quarantine_count": len(list_quarantine_files(cfg)),
         "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
         "originals_dir": str(cfg.originals_dir),
@@ -483,23 +484,39 @@ def api_upload_preflight(req: UploadPreflightRequest) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for f in req.files:
         sha = (f.sha256 or "").strip().lower()
-        base_name = Path(f.name or "file").name.lower()
+        base_name = Path(f.name or "file").name
+        ext = Path(base_name).suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            results.append(
+                {
+                    "name": f.name,
+                    "ext": ext,
+                    "supported": False,
+                    "status": "unsupported",
+                }
+            )
+            continue
+        base_low = base_name.lower()
         if sha and sha in existing_by_id:
             ex = existing_by_id[sha]
             results.append(
                 {
                     "name": f.name,
+                    "ext": ext,
+                    "supported": True,
                     "status": "exact_duplicate",
                     "duplicate_doc_id": sha,
                     "duplicate_filename": ex["filename"],
                     "duplicate_topic": ex["topic"],
                 }
             )
-        elif base_name in by_name:
-            ex = by_name[base_name]
+        elif base_low in by_name:
+            ex = by_name[base_low]
             results.append(
                 {
                     "name": f.name,
+                    "ext": ext,
+                    "supported": True,
                     "status": "name_match",
                     "duplicate_doc_id": ex["doc_id"],
                     "duplicate_filename": ex["filename"],
@@ -507,7 +524,7 @@ def api_upload_preflight(req: UploadPreflightRequest) -> dict[str, Any]:
                 }
             )
         else:
-            results.append({"name": f.name, "status": "new"})
+            results.append({"name": f.name, "ext": ext, "supported": True, "status": "new"})
     return {"ok": True, "items": results}
 
 
@@ -526,6 +543,12 @@ async def api_upload(
 
     cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
     safe_name = Path(file.filename or "upload.pdf").name
+    ext = Path(safe_name).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Неподдерживаемый формат файла: {ext or '(без расширения)'}. Допустимые форматы: {', '.join(sorted(SUPPORTED_EXTENSIONS))}",
+        )
     staging_dir = cfg.inbox_dir / ".uploading"
     staging_dir.mkdir(parents=True, exist_ok=True)
     staged_file = staging_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
@@ -691,6 +714,31 @@ def api_document_detail(doc_id: str) -> dict[str, Any]:
     passport["full_markdown"] = _read_doc_markdown_text(cfg, db, passport)
     probe = Path(str(passport.get("archive_path") or passport.get("filename") or "")).suffix.lower()
     passport["can_preview_in_browser"] = probe in _BROWSER_PREVIEW_EXTS
+    total_chars = sum(len(str(p.get("text") or "")) for p in pages)
+    total_words = sum(len(str(p.get("text") or "").split()) for p in pages)
+    arch_resolved = resolve_safe_user_file(cfg, passport, prefer="archive")
+    orig_resolved = resolve_safe_user_file(cfg, passport, prefer="original")
+    size_src = arch_resolved or orig_resolved
+    passport["extraction_stats"] = {
+        "chars_count": total_chars,
+        "words_count": total_words,
+        "chunks_count": int((passport.get("analysis_stages") or {}).get("indexed_chunks", 0)),
+        "pages_count": len(pages),
+        "vlm_pages_count": int(passport.get("needs_vlm_pages_count") or 0),
+        "tables_count": len(passport["tables"]),
+        "entities_count": len(passport.get("entities") or []),
+        "tags_count": len(passport.get("tags") or []),
+        "outline_count": len(passport.get("outline") or []),
+        "relations_count": len(passport["relations"]),
+        "memories_count": len(passport["memories"]),
+        "events_count": len(passport["events"]),
+        "todos_count": len(passport.get("todos") or []),
+        "notebooks_count": len(passport.get("notebooks") or []),
+        "archive_file_exists": arch_resolved is not None,
+        "original_file_exists": orig_resolved is not None,
+        "file_size_bytes": int(size_src.stat().st_size) if size_src is not None and size_src.is_file() else 0,
+        "ocr_backend": cfg.ocr_backend,
+    }
     return passport
 
 

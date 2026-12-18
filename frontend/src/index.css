@@ -54,11 +54,16 @@ code, pre {
 }
 
 .doc-prose {
-  max-width: 75ch;
+  width: 100%;
+  max-width: 100%;
   font-size: 0.925rem;
   line-height: 1.65;
   color: var(--text);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+}
+
+.doc-prose p, .doc-prose ul, .doc-prose ol, .doc-prose blockquote {
+  max-width: 78ch;
 }
 
 .doc-prose h1, .doc-prose h2, .doc-prose h3 {
@@ -75,20 +80,42 @@ code, pre {
 .doc-prose ul { list-style-type: disc; margin: 0.5rem 0; padding-left: 1.45rem; }
 .doc-prose ol { list-style-type: decimal; margin: 0.5rem 0; padding-left: 1.45rem; }
 
-.doc-prose table {
+.doc-table-scroll {
   width: 100%;
-  border-collapse: collapse;
+  max-width: 100%;
+  overflow-x: auto;
   margin: 0.85rem 0;
-  font-size: 0.85rem;
-}
-
-.doc-prose th, .doc-prose td {
   border: 1px solid var(--border);
-  padding: 6px 10px;
-  text-align: left;
+  border-radius: 0.5rem;
+  background: var(--surface);
 }
 
+.doc-table-scroll table,
+.doc-prose .doc-table-scroll table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+.doc-table-scroll th,
 .doc-prose th {
+  border: 1px solid var(--border);
+  padding: 7px 11px;
+  text-align: left;
   background: var(--surface-alt);
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.doc-table-scroll td,
+.doc-prose td {
+  border: 1px solid var(--border);
+  padding: 6px 11px;
+  text-align: left;
+  max-width: 320px;
+  overflow-wrap: break-word;
+  word-break: normal;
+  vertical-align: top;
 }

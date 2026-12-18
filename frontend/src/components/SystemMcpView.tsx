@@ -256,7 +256,9 @@ export function SystemMcpView({ status, vaultStatus, onRefresh, notify }: Props)
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold">
               <Wrench className="h-4 w-4" style={{ color: 'var(--accent)' }} />
-              Диагностика и сверка (`--doctor` / `--reconcile`)
+              <span>
+                Диагностика и сверка (<code>--doctor</code> / <code>--reconcile</code>)
+              </span>
             </div>
             <div className="flex gap-1.5 text-xs">
               <button

@@ -2126,3 +2126,72 @@ def test_batch_mcp_recovery_downgrade_guard_updater_and_model_manager(env, monke
     _ = mm.get_parser(env.cfg)
     assert len(_REGISTRY) - before_len <= 2
 
+
+def test_ui_polish_upload_format_guard_md_images_and_extraction_stats(env):
+    from src.parser import SUPPORTED_EXTENSIONS, _sanitize_broken_md_images
+
+    # 1. Markdown broken local image tags are neutralized while /api/ and https:// links survive
+    sample_md = (
+        "Intro text\n"
+        "![](img_p1_1.png)\n"
+        "![Monetary Chart](sub/img_p3_2.JPG)\n"
+        "![Rendered](/api/documents/abc/pages/1/render)\n"
+        "![Remote](https://example.com/chart.png)\n"
+    )
+    sanitized = _sanitize_broken_md_images(sample_md)
+    assert "![](img_p1_1.png)" not in sanitized
+    assert "*[Иллюстрация в оригинале: img_p1_1.png]*" in sanitized
+    assert "*[Иллюстрация: Monetary Chart]*" in sanitized
+    assert "![Rendered](/api/documents/abc/pages/1/render)" in sanitized
+    assert "![Remote](https://example.com/chart.png)" in sanitized
+
+    client = TestClient(web_ui.app)
+
+    # 2. /api/status exposes exact SUPPORTED_EXTENSIONS list
+    st = client.get("/api/status").json()
+    assert st["supported_extensions"] == sorted(SUPPORTED_EXTENSIONS)
+
+    # 3. /api/upload/preflight strictly classifies unsupported formats
+    pre = client.post(
+        "/api/upload/preflight",
+        json={
+            "files": [
+                {"name": "clip.mp4", "size": 1024, "sha256": ""},
+                {"name": "installer.exe", "size": 2048, "sha256": ""},
+                {"name": "report.pdf", "size": 500, "sha256": ""},
+            ]
+        },
+    ).json()
+    assert pre["ok"] is True
+    assert pre["items"][0]["status"] == "unsupported" and pre["items"][0]["supported"] is False
+    assert pre["items"][1]["status"] == "unsupported" and pre["items"][1]["supported"] is False
+    assert pre["items"][2]["status"] == "new" and pre["items"][2]["supported"] is True
+
+    # 4. /api/upload rejects unsupported extensions cleanly with HTTP 400 and leaves quarantine/DB untouched
+    before_docs = len(client.get("/api/documents").json())
+    before_q = len(client.get("/api/quarantine").json())
+    r_bad = client.post(
+        "/api/upload",
+        files={"file": ("clip.mp4", b"fake-video-bytes", "video/mp4")},
+    )
+    assert r_bad.status_code == 400
+    assert len(client.get("/api/documents").json()) == before_docs
+    assert len(client.get("/api/quarantine").json()) == before_q
+
+    # 5. /api/documents/{id} returns extraction_stats for the rich inspector
+    txt_file = env.tmp_path / "stats_check.txt"
+    txt_file.write_text("Договор № Д-77 от 15.05.2026 на сумму 125000 руб.", encoding="utf-8")
+    ing = ingest_file(txt_file, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    doc_id = ing["doc_id"]
+    detail = client.get(f"/api/documents/{doc_id}").json()
+    es = detail["extraction_stats"]
+    assert es["chars_count"] > 10
+    assert es["words_count"] >= 6
+    assert es["chunks_count"] >= 1
+    assert es["pages_count"] == 1
+    assert es["entities_count"] >= 1
+    assert es["archive_file_exists"] is True
+    assert es["original_file_exists"] is True
+    assert es["file_size_bytes"] > 0
+
+
