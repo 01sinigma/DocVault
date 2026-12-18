@@ -11,11 +11,9 @@ quarantine_dir = "data/quarantine"
 backups_dir = "data/backups"
 logs_dir = "data/logs"
 obsidian_export_dir = "data/obsidian_vault"
-wheelhouse_dir = "wheelhouse"
 ocria_cache_dir = "models/ocria-nano"
 embedder_cache_dir = "models/embedder"
 reranker_cache_dir = "models/reranker"
-llm_dir = "models/llm"
 mcp_configs_dir = "generated_mcp_configs"
 
 [ocr]
@@ -29,41 +27,6 @@ min_chars_per_page = 30
 [embeddings]
 model_name = "intfloat/multilingual-e5-small"
 dimensions = 384
-
-[llm]
-active_profile = "external_agent"
-local_gguf_read_only = true
-
-[llm.profiles.external_agent]
-kind = "none"
-description = "Без локальной LLM: парсинг OCRia-nano + Regex + FTS5 + векторы. Анализ выполняет внешний агент по MCP."
-
-[llm.profiles.local_gguf]
-kind = "openai_compatible"
-base_url = "http://127.0.0.1:8080/v1"
-model = "qwen2.5-3b-instruct-q4_k_m"
-hf_repo = "Qwen/Qwen2.5-3B-Instruct-GGUF"
-hf_filename = "qwen2.5-3b-instruct-q4_k_m.gguf"
-api_key = "local-no-key"
-llama_server_port = 8080
-llama_server_threads = 4
-llama_server_ctx = 8192
-quality_warning = "Упрощённая локальная модель (Qwen2.5-3B) — возможны неточности, рекомендуется перепроверка внешним агентом."
-
-[llm.profiles.ollama]
-kind = "openai_compatible"
-base_url = "http://127.0.0.1:11434/v1"
-model = "qwen2.5:7b"
-api_key = "ollama"
-quality_warning = ""
-
-[llm.profiles.openai_api]
-kind = "openai_compatible"
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-api_key_env = "OPENAI_API_KEY"
-api_key = ""
-quality_warning = ""
 
 [topics]
 default_topic = "Без_темы"

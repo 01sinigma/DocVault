@@ -20,7 +20,6 @@ from .config import HarnessConfig
 from .crypto_vault import refresh_active_vault_session, resolve_runtime_db_path, seal_active_vault_session, write_protected_text
 from .db import HarnessDB
 from .embedder import LocalEmbedder
-from .llm_router import LLMRouter
 from .logging_utils import log_event
 from .ner_extractor import OptionalGLiNER
 from .parser import (
@@ -256,7 +255,6 @@ def _ingest_zip(
     db: HarnessDB,
     parser: DocumentParser,
     embedder: LocalEmbedder,
-    llm: LLMRouter,
     *,
     move_from_inbox: bool,
     forced_topic: str | None = None,
@@ -278,7 +276,6 @@ def _ingest_zip(
                     db,
                     parser,
                     embedder,
-                    llm,
                     move_from_inbox=True,
                     parent_doc_id=zip_id,
                     forced_topic=forced_topic,
@@ -315,7 +312,6 @@ def ingest_file(
     db: HarnessDB,
     parser: DocumentParser,
     embedder: LocalEmbedder,
-    llm: LLMRouter,
     *,
     move_from_inbox: bool = True,
     force: bool = False,
@@ -339,7 +335,6 @@ def ingest_file(
             db,
             parser,
             embedder,
-            llm,
             move_from_inbox=move_from_inbox,
             forced_topic=forced_topic,
             privacy_level=final_privacy,
@@ -390,14 +385,21 @@ def ingest_file(
 
     page_texts = [p["text"] for p in parsed.pages]
     preview = "\n\n".join(page_texts[:3])
-    analysis = llm.classify_and_summarize(file_path.name, preview)
+    quality_tier = "raw:no_llm"
+    quality_warning = "Ожидает анализа внешним AI-агентом по MCP."
+    first_line = next((ln.strip() for ln in preview.splitlines() if ln.strip()), "")[:220]
+    auto_summary = (
+        f"[raw:no_llm] {first_line}"
+        if first_line
+        else "[raw:no_llm] Пустой или отсканированный документ (требуется анализ агентом по MCP)."
+    )
 
-    resolved_topic = analysis.topic
-    topic_source = "llm" if resolved_topic != cfg.default_topic else "default"
+    resolved_topic = cfg.default_topic
+    topic_source = "default"
     if forced_topic and forced_topic.strip():
         resolved_topic = forced_topic.strip()
         topic_source = "folder_hint"
-    elif resolved_topic == cfg.default_topic and cfg.auto_sort_by_keywords:
+    elif cfg.auto_sort_by_keywords:
         rule_topic = cfg.classify_topic_by_rules(file_path.name, preview)
         if rule_topic:
             resolved_topic = rule_topic
@@ -495,13 +497,13 @@ def ingest_file(
         md_path=rel_md,
         json_path=rel_json,
         topic=resolved_topic,
-        summary=analysis.summary,
+        summary=auto_summary,
         outline=parsed.outline,
         page_count=parsed.page_count,
         parser_backend=cfg.ocr_backend,
-        llm_profile=cfg.active_llm_profile_name,
-        quality_tier=analysis.quality_tier,
-        quality_warning=analysis.quality_warning,
+        llm_profile="external_agent",
+        quality_tier=quality_tier,
+        quality_warning=quality_warning,
         status="truncated" if parsed.truncated else "indexed",
         parent_doc_id=parent_doc_id,
         privacy_level=final_privacy,
@@ -608,7 +610,7 @@ def ingest_file(
     db.log_history(
         event_type="document_ingested",
         doc_id=doc_id,
-        actor=f"ingest:{cfg.active_llm_profile_name}",
+        actor="ingest:external_agent",
         details={
             "filename": parsed.filename,
             "topic": resolved_topic,
@@ -620,7 +622,7 @@ def ingest_file(
             "tags_added": tag_sync["added"],
             "new_relations": new_relations,
             "needs_vlm_pages": vlm_pages,
-            "quality_tier": analysis.quality_tier,
+            "quality_tier": quality_tier,
             "duration_ms": duration_ms,
         },
         privacy_level=final_privacy,
@@ -660,7 +662,6 @@ def ingest_file(
                             db,
                             parser,
                             embedder,
-                            llm,
                             move_from_inbox=True,
                             parent_doc_id=doc_id,
                             forced_topic=forced_topic,
@@ -694,8 +695,8 @@ def ingest_file(
         "tags_added": tag_sync["added"],
         "new_relations": new_relations,
         "needs_vlm_pages": vlm_pages,
-        "quality_tier": analysis.quality_tier,
-        "quality_warning": analysis.quality_warning,
+        "quality_tier": quality_tier,
+        "quality_warning": quality_warning,
         "archive_path": rel_archive,
         "attachments_ingested": len(child_results),
         "near_duplicates": near_dups,
@@ -721,7 +722,6 @@ def retry_quarantine_file(
     db: HarnessDB,
     parser: DocumentParser,
     embedder: LocalEmbedder,
-    llm: LLMRouter,
     *,
     password: str | None = None,
 ) -> dict[str, Any]:
@@ -739,7 +739,6 @@ def retry_quarantine_file(
         db,
         parser,
         embedder,
-        llm,
         move_from_inbox=True,
         force=True,
         password=password or None,
@@ -749,7 +748,7 @@ def retry_quarantine_file(
     return res
 
 
-def build_pipeline(cfg: HarnessConfig | None = None) -> tuple[HarnessConfig, HarnessDB, DocumentParser, LocalEmbedder, LLMRouter]:
+def build_pipeline(cfg: HarnessConfig | None = None) -> tuple[HarnessConfig, HarnessDB, DocumentParser, LocalEmbedder]:
     c = cfg or HarnessConfig.load()
     c.ensure_directories()
     if c.encrypt_vault:
@@ -767,13 +766,12 @@ def build_pipeline(cfg: HarnessConfig | None = None) -> tuple[HarnessConfig, Har
         cache_dir=c.embedder_cache_dir,
         ttl_seconds=c.model_idle_ttl_sec,
     )
-    llm = LLMRouter(c)
-    return c, db, parser, embedder, llm
+    return c, db, parser, embedder
 
 
 def ingest_pending_inbox(cfg: HarnessConfig | None = None) -> list[dict[str, Any]]:
     t0 = time.monotonic()
-    c, db, parser, embedder, llm = build_pipeline(cfg)
+    c, db, parser, embedder = build_pipeline(cfg)
     results: list[dict[str, Any]] = []
     seen_paths: set[Path] = set()
     for inbox_dir in c.all_inbox_dirs:
@@ -794,7 +792,6 @@ def ingest_pending_inbox(cfg: HarnessConfig | None = None) -> list[dict[str, Any
                     db,
                     parser,
                     embedder,
-                    llm,
                     move_from_inbox=True,
                     forced_topic=topic_hint,
                     privacy_level=priv_hint,
@@ -840,7 +837,7 @@ def watch_inbox(cfg: HarnessConfig | None = None) -> None:
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
 
-    c, db, parser, embedder, llm = build_pipeline(cfg)
+    c, db, parser, embedder = build_pipeline(cfg)
     ingest_pending_inbox(c)
 
     work_q: queue.Queue[Path] = queue.Queue()
@@ -861,7 +858,6 @@ def watch_inbox(cfg: HarnessConfig | None = None) -> None:
                 db,
                 parser,
                 embedder,
-                llm,
                 move_from_inbox=True,
                 forced_topic=topic_hint,
                 privacy_level=priv_hint,
@@ -959,8 +955,8 @@ def main() -> None:
         items = [p.name for p in sorted(cfg.quarantine_dir.iterdir()) if not p.name.startswith(".")]
         print(json.dumps({"quarantine_dir": str(cfg.quarantine_dir), "files": items}, ensure_ascii=False, indent=2))
     elif args.file:
-        c, db, parser, embedder, llm = build_pipeline()
-        res = ingest_file(Path(args.file), c, db, parser, embedder, llm, move_from_inbox=False)
+        c, db, parser, embedder = build_pipeline()
+        res = ingest_file(Path(args.file), c, db, parser, embedder, move_from_inbox=False)
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.once:
         results = ingest_pending_inbox()

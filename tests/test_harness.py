@@ -21,7 +21,6 @@ from src.config import HarnessConfig
 from src.db import HarnessDB
 from src.embedder import LocalEmbedder
 from src.ingest import _extract_zip_safely, build_pipeline, ingest_file
-from src.llm_router import LLMRouter
 from src.parser import DocumentParser
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +53,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_embedder: LocalE
         max_pages=cfg.max_pages,
         min_chars_per_page=cfg.min_chars_per_page,
     )
-    llm = LLMRouter(cfg)
 
     # Isolate MCP and Web UI runtimes to this temporary HarnessConfig
     import tomllib
@@ -78,7 +76,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_embedder: LocalE
         db=db,
         parser=parser,
         embedder=shared_embedder,
-        llm=llm,
         tmp_path=tmp_path,
     )
 
@@ -163,7 +160,7 @@ def test_pdf_vlm_screenshot_and_max_pages_limit(env):
             "",
         ],
     )
-    res = ingest_file(pdf_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res = ingest_file(pdf_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res["status"] == "ingested"
     assert res["page_count"] == 2
     assert res["needs_vlm_pages"] >= 1
@@ -185,7 +182,7 @@ def test_pdf_vlm_screenshot_and_max_pages_limit(env):
         max_pages=2,
         min_chars_per_page=env.cfg.min_chars_per_page,
     )
-    res_cap = ingest_file(big_pdf, env.cfg, env.db, capped_parser, env.embedder, env.llm, move_from_inbox=False)
+    res_cap = ingest_file(big_pdf, env.cfg, env.db, capped_parser, env.embedder, move_from_inbox=False)
     assert res_cap["page_count"] == 2
     passport = env.db.get_document_passport(res_cap["doc_id"])
     assert passport is not None
@@ -195,7 +192,7 @@ def test_pdf_vlm_screenshot_and_max_pages_limit(env):
 def test_docx_xlsx_eml_zip_quarantine_and_duplicates(env):
     # 1. DOCX: headings + full table (Markdown & CSV)
     docx_path = _make_sample_docx(env.tmp_path / "contract.docx")
-    res_docx = ingest_file(docx_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_docx = ingest_file(docx_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res_docx["status"] == "ingested"
     assert res_docx["tables"] == 1
     p_docx = env.db.get_document_passport(res_docx["doc_id"])
@@ -207,7 +204,7 @@ def test_docx_xlsx_eml_zip_quarantine_and_duplicates(env):
 
     # 2. XLSX: 2 sheets -> 2 tables
     xlsx_path = _make_sample_xlsx(env.tmp_path / "report.xlsx")
-    res_xlsx = ingest_file(xlsx_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_xlsx = ingest_file(xlsx_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res_xlsx["status"] == "ingested"
     assert res_xlsx["page_count"] == 2
     assert res_xlsx["tables"] == 2
@@ -222,7 +219,7 @@ def test_docx_xlsx_eml_zip_quarantine_and_duplicates(env):
         "spec_attachment.txt",
         "Спецификация к договору № 777-ЭМЛ.\nИНН 7707083893\nСумма 120 000 руб.".encode("utf-8"),
     )
-    res_eml = ingest_file(eml_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_eml = ingest_file(eml_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res_eml["status"] == "ingested"
     assert res_eml["attachments_ingested"] == 1
     eml_rels = env.db.get_related_documents(res_eml["doc_id"])
@@ -235,7 +232,7 @@ def test_docx_xlsx_eml_zip_quarantine_and_duplicates(env):
     good_zip = env.tmp_path / "bundle.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
         zf.writestr("inside_note.txt", "Вложенная заметка из архива, договор № 901/2026.")
-    res_zip = ingest_file(good_zip, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_zip = ingest_file(good_zip, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res_zip["status"] == "zip_unpacked"
     assert len(res_zip["children"]) == 1
     assert res_zip["children"][0]["status"] == "ingested"
@@ -256,7 +253,7 @@ def test_docx_xlsx_eml_zip_quarantine_and_duplicates(env):
     # 5. Corrupt file -> quarantine/ with .error.txt
     broken = env.cfg.inbox_dir / "broken.docx"
     broken.write_bytes(b"THIS IS NOT A VALID DOCX ZIP STREAM")
-    res_q = ingest_file(broken, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=True)
+    res_q = ingest_file(broken, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=True)
     assert res_q["status"] == "quarantined"
     q_file = Path(res_q["quarantine_path"])
     assert q_file.exists()
@@ -266,13 +263,13 @@ def test_docx_xlsx_eml_zip_quarantine_and_duplicates(env):
     # 6. Duplicate file -> _duplicates/
     orig = env.cfg.inbox_dir / "dup_orig.txt"
     orig.write_text("Уникальный текст для проверки дубликатов 555666.", encoding="utf-8")
-    r1 = ingest_file(orig, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=True)
+    r1 = ingest_file(orig, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=True)
     assert r1["status"] == "ingested"
     docs_before = env.db.get_stats()["documents"]
 
     copy_f = env.cfg.inbox_dir / "dup_copy.txt"
     copy_f.write_text("Уникальный текст для проверки дубликатов 555666.", encoding="utf-8")
-    r2 = ingest_file(copy_f, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=True)
+    r2 = ingest_file(copy_f, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=True)
     assert r2["status"] == "duplicate"
     assert not copy_f.exists()
     assert (env.cfg.archive_dir / "_duplicates" / f"{r1['doc_id'][:8]}_dup_copy.txt").exists()
@@ -297,8 +294,8 @@ def test_find_exact_phones_inn_contract_and_russian_trigrams(env):
         "Менеджер Петров, тел. 8-916-555-44-33. Счёт № 88-Ф от 12.04.2026.",
         encoding="utf-8",
     )
-    ingest_file(doc1, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
-    ingest_file(doc2, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    ingest_file(doc1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    ingest_file(doc2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
 
     # +7 vs 8 phone normalization
     hit_p1 = env.db.find_exact("8 (999) 123-45-67")
@@ -336,8 +333,8 @@ def test_search_hybrid_sqlite_vec_and_superseded_filter(env):
     f_new = env.tmp_path / "policy_v2.txt"
     f_new.write_text("Обновлённый регламент резервного копирования баз данных и сброса SQLite WAL (версия 2).", encoding="utf-8")
 
-    r_old = ingest_file(f_old, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
-    r_new = ingest_file(f_new, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_old = ingest_file(f_old, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    r_new = ingest_file(f_new, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     old_id, new_id = r_old["doc_id"], r_new["doc_id"]
 
     assert env.db.mark_superseded(old_id, new_id, actor="tester") is True
@@ -364,8 +361,8 @@ def test_auto_relations_shared_phone_and_inn(env):
     d2 = env.tmp_path / "rel_b.txt"
     d2.write_text("Дополнительное соглашение, ИНН 7736050003, менеджер 8 903 222 33 44.", encoding="utf-8")
 
-    r1 = ingest_file(d1, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
-    r2 = ingest_file(d2, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r1 = ingest_file(d1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    r2 = ingest_file(d2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
 
     rels1 = env.db.get_related_documents(r1["doc_id"])
     rel_types1 = {r["relation_type"] for r in rels1 if r["doc_id"] == r2["doc_id"]}
@@ -378,50 +375,15 @@ def test_auto_relations_shared_phone_and_inn(env):
 # ---------------------------------------------------------------------------
 
 
-def test_quality_profiles_and_update_document_analysis(env, monkeypatch: pytest.MonkeyPatch):
-    # 1. external_agent -> raw:no_llm (neutral text without sorting keywords -> Без_темы)
+def test_quality_profiles_and_update_document_analysis(env):
+    # 1. Default ingest -> raw:no_llm (neutral text without sorting keywords -> Без_темы)
     f_raw = env.tmp_path / "raw_doc.txt"
     f_raw.write_text("Заметка без указания категории.", encoding="utf-8")
-    r_raw = ingest_file(f_raw, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_raw = ingest_file(f_raw, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert r_raw["quality_tier"] == "raw:no_llm"
     assert r_raw["topic"] == "Без_темы"
 
-    # 2. local_gguf: by default local_gguf_read_only=True keeps raw:no_llm during ingest
-    env.cfg.set_active_llm_profile("local_gguf")
-    f_ro = env.tmp_path / "ro_doc.txt"
-    f_ro.write_text("Квитанция без автоперезаписи.", encoding="utf-8")
-    r_ro = ingest_file(f_ro, env.cfg, env.db, env.parser, env.embedder, LLMRouter(env.cfg), move_from_inbox=False)
-    assert r_ro["quality_tier"] == "raw:no_llm"
-
-    # When local_gguf_read_only=False is explicitly set, local_gguf produces draft:local_llm + warning
-    env.cfg.raw.setdefault("llm", {})["local_gguf_read_only"] = False
-    env.cfg.save()
-
-    class _FakeResp:
-        def raise_for_status(self) -> None:
-            pass
-
-        def json(self) -> dict:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "content": '{"topic": "Финансы", "summary": "Платёжное поручение на сумму 50 000 руб."}'
-                        }
-                    }
-                ]
-            }
-
-    monkeypatch.setattr(httpx.Client, "post", lambda self, url, **kw: _FakeResp())
-    f_draft = env.tmp_path / "draft_doc.txt"
-    f_draft.write_text("Платёжное поручение № 12 от 01.06.2026 на 50 000 руб.", encoding="utf-8")
-    r_draft = ingest_file(f_draft, env.cfg, env.db, env.parser, env.embedder, LLMRouter(env.cfg), move_from_inbox=False)
-    assert r_draft["quality_tier"] == "draft:local_llm"
-    assert r_draft["topic"] == "Финансы"
-    assert "Qwen2.5-3B" in r_draft["quality_warning"]
-
-    # 3. External agent upgrades raw_doc via MCP update_document_analysis -> high:external_agent + moved to topic folder
-    env.cfg.set_active_llm_profile("external_agent")
+    # 2. External agent upgrades raw_doc via MCP update_document_analysis -> high:external_agent + moved to topic folder
     up = mcp_server.update_document_analysis(
         doc_id=r_raw["doc_id"],
         topic="Договоры",
@@ -452,11 +414,11 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     # Web UI index & status
     r_home = client.get("/")
     assert r_home.status_code == 200
-    assert "Portable Document" in r_home.text
+    assert "DocVault" in r_home.text
 
     r_status = client.get("/api/status")
     assert r_status.status_code == 200
-    assert r_status.json()["active_profile"] == "external_agent"
+    assert r_status.json()["brand"] == "DocVault"
 
     # Upload a document with a table + entities via Web UI
     docx_bytes_path = _make_sample_docx(env.tmp_path / "web_upload.docx")
@@ -473,29 +435,28 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     # FastMCP tools check
     mcp_status = mcp_server.get_harness_status()
     assert mcp_status["stats"]["documents"] >= 1
-    assert len(mcp_server.list_topics()) >= 1
     assert any(d["doc_id"] == doc_id for d in mcp_server.list_documents())
-    assert any(d["doc_id"] == doc_id for d in mcp_server.list_needs_review())
+    assert any(d["doc_id"] == doc_id for d in mcp_server.list_documents(needs_review_only=True))
     passport_up = mcp_server.get_document_passport(doc_id)
     assert passport_up["original_filename"] == "web_upload.docx"
     assert passport_up["filename"].endswith(".docx") and "web_upload" in passport_up["filename"]
-    assert len(mcp_server.read_document_pages(doc_id, 1, 5)) == 1
+    assert len(mcp_server.get_document_markdown(doc_id, start_page=1, end_page=5)["pages"]) == 1
     assert len(mcp_server.get_document_tables(doc_id)) == 1
     assert len(mcp_server.find_exact("7707083893")["entity_matches"]) >= 1
-    assert len(mcp_server.search_hybrid("поставка оборудования Сервер")) >= 1
+    assert len(mcp_server.search_documents("поставка оборудования Сервер")) >= 1
 
-    # Also exercise ingest_file_now, get_related_documents, mark_document_superseded, list_needs_vlm_pages, get_page_image_path
+    # Also exercise ingest_file_now, get_graph_context, mark_document_superseded, get_page_image
     vlm_pdf = _make_sample_pdf(env.tmp_path / "mcp_vlm.pdf", ["", "Second page text enough characters for OCR."])
     ing_now = mcp_server.ingest_file_now(str(vlm_pdf))
     assert ing_now["status"] == "ingested"
-    assert any(p["doc_id"] == ing_now["doc_id"] for p in mcp_server.list_needs_vlm_pages())
-    shot_info = mcp_server.get_page_image_path(ing_now["doc_id"], 1)
+    shot_info = mcp_server.get_page_image(ing_now["doc_id"], 1)
     assert shot_info["ok"] is True and Path(shot_info["image_path"]).exists()
 
     extra_txt = env.tmp_path / "mcp_related.txt"
     extra_txt.write_text("Связанный документ ООО Альфа ИНН 7707083893.", encoding="utf-8")
     ing_rel = mcp_server.ingest_file_now(str(extra_txt))
-    assert any(r["doc_id"] == doc_id for r in mcp_server.get_related_documents(ing_rel["doc_id"]))
+    ctx_rel = mcp_server.get_graph_context(ing_rel["doc_id"])
+    assert any(n["doc_id"] == doc_id for n in ctx_rel.get("nodes", []))
     assert mcp_server.mark_document_superseded(ing_rel["doc_id"], doc_id)["ok"] is True
 
     # Privacy: mark local_only via Web UI -> blocked in MCP, visible & toggleable in Web UI
@@ -503,13 +464,11 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     assert r_priv.status_code == 200
     assert env.cfg.enforce_local_only_in_mcp is True
 
-    # MCP must block reading and unlocking
+    # MCP must block reading
     assert mcp_server.get_document_passport(doc_id).get("blocked") is True
-    assert "error" in mcp_server.read_document_pages(doc_id)[0]
+    assert mcp_server.get_document_markdown(doc_id, start_page=1, end_page=5).get("blocked") is True
     assert "error" in mcp_server.get_document_tables(doc_id)[0]
     assert not any(d["doc_id"] == doc_id for d in mcp_server.list_documents())
-    unlock_attempt = mcp_server.set_document_privacy(doc_id, "standard")
-    assert unlock_attempt["ok"] is False
 
     # Web UI still sees local_only document and can unlock it
     assert any(d["doc_id"] == doc_id for d in client.get("/api/documents").json())
@@ -533,18 +492,12 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     assert r_mem_get.status_code == 200
     assert any("5 дней" in m["fact"] for m in r_mem_get.json())
 
-    # Audit history via MCP & Web UI
-    hist_mcp = mcp_server.get_history(limit=30)
-    event_types = {h["event_type"] for h in hist_mcp}
+    # Audit history via DB & Web UI
+    hist_db = env.db.get_history(limit=30, allow_local_only=True)
+    event_types = {h["event_type"] for h in hist_db}
     assert {"document_ingested", "privacy_changed", "memory_saved"} <= event_types
     assert client.get("/api/history").status_code == 200
-
-    # Web UI search, VLM pages & chat endpoint
-    assert client.get("/api/search/exact", params={"q": "7707083893"}).status_code == 200
-    assert client.get("/api/search/hybrid", params={"q": "сервер"}).status_code == 200
     assert client.get("/api/vlm-pages").status_code == 200
-    r_chat = client.post("/api/chat", json={"query": "Что в договоре?"})
-    assert r_chat.status_code == 200 and r_chat.json()["ok"] is False
 
     # WAL checkpoint & backup rotation (keep_count=2)
     b1 = env.db.checkpoint_and_backup(env.cfg.backups_dir, keep_count=2)
@@ -553,13 +506,10 @@ def test_privacy_memory_history_backup_mcp_and_webui(env):
     assert b3.exists()
     backups = list(env.cfg.backups_dir.glob("harness_*.db"))
     assert len(backups) == 2
-    # Verify backup is a readable SQLite DB containing our document
     with sqlite3.connect(str(b3)) as bconn:
         cnt = bconn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
         assert cnt >= 1
-    # Also test Web UI /api/backup & MCP backup_and_checkpoint
     assert client.post("/api/backup").json()["ok"] is True
-    assert mcp_server.backup_and_checkpoint()["ok"] is True
     assert b1 != b2
 
 
@@ -572,42 +522,25 @@ def test_rules_mcp_configs_and_tool_inventory(env):
     tool_names = {t.name for t in tools}
     expected_tools = {
         "get_harness_status",
-        "list_topics",
+        "scan_inboxes_now",
+        "ingest_file_now",
         "list_documents",
-        "list_needs_review",
-        "list_needs_vlm_pages",
-        "get_page_image_path",
         "get_document_passport",
         "get_document_markdown",
-        "find_exact",
-        "search_hybrid",
-        "read_document_pages",
         "get_document_tables",
-        "get_related_documents",
-        "update_document_analysis",
-        "mark_document_superseded",
-        "set_document_privacy",
-        "ingest_file_now",
-        "memory_save",
-        "memory_search",
-        "get_history",
-        "backup_and_checkpoint",
-        "list_tag_definitions",
-        "define_tag",
-        "list_tags",
-        "upsert_and_review_tags",
-        "update_page_markdown",
-        "preview_tag_rule",
-        "scan_inboxes_now",
-        "export_obsidian_vault",
-        "add_event",
-        "list_upcoming_events",
-        "create_quick_note",
-        "get_daily_brief",
+        "get_page_image",
+        "find_exact",
         "find_by_date",
         "search_documents",
         "get_graph_context",
-        "get_page_image",
+        "update_document_analysis",
+        "update_page_markdown",
+        "mark_document_superseded",
+        "memory_save",
+        "memory_search",
+        "add_event",
+        "get_daily_brief",
+        "export_obsidian_vault",
     }
     assert tool_names == expected_tools
 
@@ -623,20 +556,13 @@ def test_rules_mcp_configs_and_tool_inventory(env):
 
     cursor_cfg = json.loads((out_dir / "cursor_mcp.json").read_text(encoding="utf-8"))
     assert cursor_cfg["mcpServers"]["portable-doc-harness"]["cwd"] == str(env.cfg.root_dir)
-
     assert (out_dir / "PASTE_TO_AGENT_PROMPT.txt").exists()
-    assert (out_dir / "CONNECT_HERE.md").exists()
-    assert (REPO_ROOT / "CONNECT_AGENT.md").exists()
 
-    for rule_rel in ("AGENTS.md", "AGENT_RULES.md", ".agents/rules/mcp-agent-protocol.md"):
+    for rule_rel in ("AGENTS.md", "README.md", ".agents/rules/mcp-agent-protocol.md"):
         rule_file = REPO_ROOT / rule_rel
         assert rule_file.exists(), f"Missing rule file: {rule_rel}"
         raw_bytes = rule_file.read_bytes()
         assert 100 < len(raw_bytes) < 24_000
-        text = raw_bytes.decode("utf-8")
-        assert "update_document_analysis" in text or "portable-doc-harness" in text
-    rules_text = (REPO_ROOT / "AGENT_RULES.md").read_text(encoding="utf-8")
-    assert "Zero User Burden" in rules_text and "Proactive Drafting" in rules_text
 
 
 def test_dynamic_tags_tables_backfill_and_review(env):
@@ -656,12 +582,12 @@ def test_dynamic_tags_tables_backfill_and_review(env):
             tbl.rows[r_i].cells[c_i].text = v
     d.save(str(doc_path))
 
-    r1 = ingest_file(doc_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r1 = ingest_file(doc_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert r1["status"] == "ingested"
     doc1_id = r1["doc_id"]
 
     # Built-in table-column & regex tags should exist automatically
-    tags_tbl = mcp_server.list_tags(doc_id=doc1_id, only_tables=True)
+    tags_tbl = env.db.list_tags(doc_id=doc1_id, only_tables=True)
     tbl_types = {(t["tag_type"], t["value"]) for t in tags_tbl}
     assert ("sku", "SKU-9001") in tbl_types
     assert ("sku", "SKU-9002") in tbl_types
@@ -669,27 +595,34 @@ def test_dynamic_tags_tables_backfill_and_review(env):
     assert ("vat", "20%") in tbl_types
     assert all(t["table_idx"] >= 1 for t in tags_tbl)
 
-    all_doc1_tags = mcp_server.list_tags(doc_id=doc1_id)
+    all_doc1_tags = env.db.list_tags(doc_id=doc1_id)
     assert any(t["tag_type"] == "cadastral_number" and t["value"] == "77:01:0004012:45" for t in all_doc1_tags)
     assert any(t["tag_type"] == "bik" and t["value"] == "044525225" for t in all_doc1_tags)
 
+    client = TestClient(web_ui.app)
+
     # 2. Bad regex (matches empty string) must be rejected cleanly
-    bad_def = mcp_server.define_tag(tag_type="bad_rule", label="Bad", regex_pattern=".*")
-    assert bad_def["ok"] is False
+    bad_def = client.post("/api/tag-definitions", json={"tag_type": "bad_rule", "label": "Bad", "regex_pattern": ".*"})
+    assert bad_def.status_code == 400
 
     # 3. Dynamically define a new tag rule AFTER ingestion -> retroactive backfill on doc1
-    def_res = mcp_server.define_tag(
-        tag_type="project_code",
-        label="Код проекта",
-        description="Идентификатор проекта",
-        regex_pattern=r"Код проекта:\s*([A-Z0-9\-]+)",
-        table_column_hints=["проект"],
-        link_documents=True,
-        rescan_existing=True,
+    def_resp = client.post(
+        "/api/tag-definitions",
+        json={
+            "tag_type": "project_code",
+            "label": "Код проекта",
+            "description": "Идентификатор проекта",
+            "regex_pattern": r"Код проекта:\s*([A-Z0-9\-]+)",
+            "table_column_hints": ["проект"],
+            "link_documents": True,
+            "rescan_existing": True,
+        },
     )
+    assert def_resp.status_code == 200
+    def_res = def_resp.json()
     assert def_res["ok"] is True
     assert def_res["added"] >= 1
-    proj_tags = mcp_server.list_tags(doc_id=doc1_id, tag_type="project_code")
+    proj_tags = env.db.list_tags(doc_id=doc1_id, tag_type="project_code")
     assert len(proj_tags) == 1 and proj_tags[0]["value"] == "PRJ-2026-X"
 
     # 4. Ingest a second document mentioning the same project_code -> auto-linked via shared_project_code
@@ -700,28 +633,22 @@ def test_dynamic_tags_tables_backfill_and_review(env):
     ws.append(["Проект", "Статус"])
     ws.append(["PRJ-2026-X", "Принят"])
     wb.save(str(doc2_path))
-    r2 = ingest_file(doc2_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
-    rels = mcp_server.get_related_documents(r2["doc_id"])
+    r2 = ingest_file(doc2_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    rels = env.db.get_related_documents(r2["doc_id"])
     assert any(rel["doc_id"] == doc1_id and rel["relation_type"] == "shared_project_code" for rel in rels)
 
-    # 5. Old-tag verification lifecycle: verify one tag, edit another, reject a third, and recheck stale auto tags
+    # 5. Old-tag verification lifecycle: verify one tag, reject another, and recheck stale auto tags
     sku_tag = next(t for t in tags_tbl if t["tag_type"] == "sku" and t["value"] == "SKU-9001")
     vat_tag = next(t for t in tags_tbl if t["tag_type"] == "vat")
-    rev1 = mcp_server.upsert_and_review_tags(
-        doc_id=doc1_id,
-        review_updates=[
-            {"tag_id": sku_tag["id"], "status": "verified", "note": "Сверено по спецификации"},
-            {"tag_id": vat_tag["id"], "status": "rejected", "note": "Не нужен как тег"},
-        ],
-    )
-    assert all(item["ok"] for item in rev1["reviewed"])
+    assert client.post(f"/api/tags/{sku_tag['id']}/review", json={"status": "verified", "note": "Сверено по спецификации"}).json()["ok"] is True
+    assert client.post(f"/api/tags/{vat_tag['id']}/review", json={"status": "rejected", "note": "Не нужен как тег"}).json()["ok"] is True
 
-    # Rejected tag must stay rejected after recheck and be excluded from find_exact entity_matches
-    recheck_res = mcp_server.upsert_and_review_tags(doc_id=doc1_id, recheck_archive=True)
-    assert recheck_res["recheck"]["documents_checked"] == 1
-    vat_after = next(t for t in mcp_server.list_tags(doc_id=doc1_id) if t["id"] == vat_tag["id"])
+    # Rejected tag must stay rejected after recheck
+    recheck_res = client.post("/api/tags/recheck", json={"doc_id": doc1_id, "mark_stale_needs_review": False}).json()
+    assert recheck_res["documents_checked"] == 1
+    vat_after = next(t for t in env.db.list_tags(doc_id=doc1_id) if t["id"] == vat_tag["id"])
     assert vat_after["status"] == "rejected"
-    sku_after = next(t for t in mcp_server.list_tags(doc_id=doc1_id) if t["id"] == sku_tag["id"])
+    sku_after = next(t for t in env.db.list_tags(doc_id=doc1_id) if t["id"] == sku_tag["id"])
     assert sku_after["status"] == "verified"
 
     # Insert an orphaned 'auto' parser tag -> recheck_tags(mark_stale_needs_review=True) must flag it needs_review
@@ -735,7 +662,7 @@ def test_dynamic_tags_tables_backfill_and_review(env):
         conn.commit()
     stale_res = env.db.recheck_tags(doc_id=doc1_id, mark_stale_needs_review=True, actor="auditor")
     assert stale_res["flagged_needs_review"] >= 1
-    flagged = mcp_server.list_tags(doc_id=doc1_id, status="needs_review")
+    flagged = env.db.list_tags(doc_id=doc1_id, status="needs_review")
     assert any(t["tag_type"] == "legacy_ref" and t["value"] == "OLD-999" for t in flagged)
 
 
@@ -744,11 +671,11 @@ def test_markdown_viewer_and_webui_tags_and_connect(env):
 
     # Ingest DOCX + VLM PDF
     docx_path = _make_sample_docx(env.tmp_path / "md_view_doc.docx")
-    r_docx = ingest_file(docx_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_docx = ingest_file(docx_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     doc_id = r_docx["doc_id"]
 
     vlm_pdf = _make_sample_pdf(env.tmp_path / "md_vlm_scan.pdf", ["", "Enough text on second page for OCR test."])
-    r_pdf = ingest_file(vlm_pdf, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_pdf = ingest_file(vlm_pdf, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     pdf_id = r_pdf["doc_id"]
 
     # MCP get_document_markdown + local_only blocking
@@ -819,7 +746,6 @@ def test_installer_verify_and_mcp_registration(env):
     import os
     import setup as harness_setup
 
-    env.cfg.raw["paths"]["wheelhouse_dir"] = str(REPO_ROOT / "wheelhouse")
     out_dir = harness_setup.generate_mcp_configs(env.cfg)
     report = harness_setup.verify_installation(env.cfg)
     assert report["ok"] is True, f"Verify failed: {report}"
@@ -827,29 +753,20 @@ def test_installer_verify_and_mcp_registration(env):
     assert report["embedder_dim"] == 384
     assert report["mcp_config_ok"] is True
     assert report["project_mcp_ok"] is True
+    assert report["frontend_dist_ok"] is True
     assert (env.cfg.root_dir / ".mcp.json").is_file()
     assert (env.cfg.root_dir / ".cursor" / "mcp.json").is_file()
     assert (env.cfg.root_dir / ".vscode" / "mcp.json").is_file()
-    for doc_file in (
-        "AGENTS.md",
-        "AGENT_RULES.md",
-        "AGENT_INSTALL.md",
-        "CLAUDE.md",
-        "GEMINI.md",
-        ".cursorrules",
-        ".cursor/rules/portable-doc-harness.mdc",
-        ".github/copilot-instructions.md",
-    ):
-        assert (REPO_ROOT / doc_file).is_file(), f"Missing unified instruction file: {doc_file}"
+    for doc_file in ("AGENTS.md", "README.md", ".agents/rules/mcp-agent-protocol.md"):
+        assert (REPO_ROOT / doc_file).is_file(), f"Missing doc file: {doc_file}"
     assert report["db_stats"]["tag_types"] >= 14
-    assert report["all_os_bundle"]["ocria_x86_u8_present"] is True
-    assert report["all_os_bundle"]["test_wheels_present"] is True
 
     # Offline _pull_ocria_nano on an empty cache dir must NOT pull from network or create model files
     empty_ocria = env.tmp_path / "empty_ocria_offline"
     prev_ocria_dir = os.environ.get("LITEPARSE_MODEL_DIR")
     try:
-        harness_setup._pull_ocria_nano(empty_ocria, offline=True)
+        with pytest.raises(RuntimeError):
+            harness_setup._pull_ocria_nano(empty_ocria, offline=True)
         assert not (empty_ocria / "ocria-nano" / "manifest.json").exists()
     finally:
         if prev_ocria_dir is not None:
@@ -881,9 +798,9 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
 
     # 1. VLM PDF page write-back via MCP & Web UI
     vlm_pdf = _make_sample_pdf(env.tmp_path / "vlm_wb.pdf", ["", "Second page text for OCR verification."])
-    r_pdf = ingest_file(vlm_pdf, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_pdf = ingest_file(vlm_pdf, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     pdf_id = r_pdf["doc_id"]
-    assert any(p["doc_id"] == pdf_id and p["page_num"] == 1 for p in mcp_server.list_needs_vlm_pages())
+    assert any(p["doc_id"] == pdf_id and p["page_num"] == 1 for p in env.db.list_needs_vlm_pages())
 
     transcribed_md = (
         "# Расшифрованная рукопись\n\n"
@@ -895,10 +812,10 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
     wb_res = mcp_server.update_page_markdown(pdf_id, 1, transcribed_md, clear_vlm_flag=True, actor="vlm_agent")
     assert wb_res["ok"] is True
     assert wb_res["tables_on_page"] == 1
-    assert not any(p["doc_id"] == pdf_id and p["page_num"] == 1 for p in mcp_server.list_needs_vlm_pages())
+    assert not any(p["doc_id"] == pdf_id and p["page_num"] == 1 for p in env.db.list_needs_vlm_pages())
     assert "888-VLM" in mcp_server.get_document_markdown(pdf_id)["markdown"]
     assert any(e["normalized_value"] == "vlm-01" for e in mcp_server.find_exact("VLM-01")["entity_matches"])
-    assert any(t["tag_type"] == "counterparty" and t["value"] == "ООО Восход" for t in mcp_server.list_tags(doc_id=pdf_id, only_tables=True))
+    assert any(t["tag_type"] == "counterparty" and t["value"] == "ООО Восход" for t in env.db.list_tags(doc_id=pdf_id, only_tables=True))
 
     # Also test Web UI page markdown update endpoint
     r_ui_pg = client.post(
@@ -920,11 +837,11 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
     sh2.write(1, 0, "ЗАО СтарыйФормат")
     wb.save(str(xls_path))
 
-    r_xls = ingest_file(xls_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_xls = ingest_file(xls_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert r_xls["status"] == "ingested"
     assert r_xls["page_count"] == 2
     assert r_xls["tables"] == 2
-    xls_tags = mcp_server.list_tags(doc_id=r_xls["doc_id"], only_tables=True)
+    xls_tags = env.db.list_tags(doc_id=r_xls["doc_id"], only_tables=True)
     assert any(t["tag_type"] == "sku" and t["value"] == "LEG-100" for t in xls_tags)
     assert any(t["tag_type"] == "counterparty" and t["value"] == "ЗАО СтарыйФормат" for t in xls_tags)
 
@@ -933,14 +850,14 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
         r"{\rtf1\ansi {\pard Agreement 77-RTF from 15.12.2026 phone +7 (916) 444-55-66.\par}}",
         encoding="utf-8",
     )
-    r_rtf = ingest_file(rtf_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    r_rtf = ingest_file(rtf_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert r_rtf["status"] == "ingested"
-    assert any(t["tag_type"] == "phone" and t["normalized_value"] == "79164445566" for t in mcp_server.list_tags(doc_id=r_rtf["doc_id"]))
+    assert any(t["tag_type"] == "phone" and t["normalized_value"] == "79164445566" for t in env.db.list_tags(doc_id=r_rtf["doc_id"]))
 
     # 3. Quarantine listing & retry via Web UI
     bad_file = env.cfg.inbox_dir / "fixable_later.xlsx"
     bad_file.write_bytes(b"CORRUPT_BYTES")
-    r_q = ingest_file(bad_file, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=True)
+    r_q = ingest_file(bad_file, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=True)
     assert r_q["status"] == "quarantined"
     q_items = client.get("/api/quarantine").json()
     assert any(item["filename"] == "fixable_later.xlsx" for item in q_items)
@@ -985,8 +902,8 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env):
     assert r_creg.status_code == 200 and r_creg.json()["ok"] is True
     assert "portable-doc-harness" in json.loads(custom_mcp_target.read_text(encoding="utf-8"))["mcpServers"]
 
-    r_eject = client.post("/api/eject", json={"shutdown": False})
-    assert r_eject.status_code == 200 and r_eject.json()["ok"] is True
+    r_bkp = client.post("/api/backup")
+    assert r_bkp.status_code == 200 and r_bkp.json()["ok"] is True
 
 
 def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
@@ -1033,19 +950,19 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
 
     gov_id = docs["jobcenter_bescheid.txt"]["doc_id"]
     hr_id = docs["bank_hr_note.txt"]["doc_id"]
-    gov_tags = {(t["tag_type"], t["normalized_value"]) for t in mcp_server.list_tags(doc_id=gov_id)}
+    gov_tags = {(t["tag_type"], t["normalized_value"]) for t in env.db.list_tags(doc_id=gov_id)}
     assert ("iban", "de89370400440532013000") in gov_tags
     assert ("case_number", "12345bg0098765") in gov_tags
     assert ("tax_id_eu", "86095742719") in gov_tags
     for expected_amount in ("420", "442.50", "500", "1250.50", "120000", "1500", "99.90", "1200.00"):
         assert ("money", expected_amount) in gov_tags, f"Missing money tag {expected_amount} in {gov_tags}"
 
-    rels = mcp_server.get_related_documents(gov_id)
+    rels = env.db.get_related_documents(gov_id)
     rel_types = {r["relation_type"] for r in rels if r["doc_id"] == hr_id}
     assert "shared_iban" in rel_types and "shared_case_number" in rel_types
 
     # 3. Export clean Obsidian vault via MCP (and ensure local_only doc is excluded)
-    assert mcp_server.set_document_privacy(hr_id, "local_only")["ok"] is True
+    assert env.db.set_privacy_level(hr_id, "local_only") is True
     obs_res = mcp_server.export_obsidian_vault()
     assert obs_res["ok"] is True and obs_res["documents_exported"] == 1
     vault_dir = Path(obs_res["vault_dir"])
@@ -1108,7 +1025,7 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     sem_b.write_text(sem_text + " Редакция Б.", encoding="utf-8")
     res_sa = mcp_server.ingest_file_now(str(sem_a))
     res_sb = mcp_server.ingest_file_now(str(sem_b))
-    assert any(r["relation_type"] == "semantic_similar" and r["doc_id"] == res_sa["doc_id"] for r in mcp_server.get_related_documents(res_sb["doc_id"]))
+    assert any(r["relation_type"] == "semantic_similar" and r["doc_id"] == res_sa["doc_id"] for r in env.db.get_related_documents(res_sb["doc_id"]))
 
     r_reb = client.post("/api/relations/rebuild")
     assert r_reb.status_code == 200 and r_reb.json()["ok"] is True
@@ -1136,27 +1053,14 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     g_types = {e["relation_type"] for e in g["edges"]}
     assert "shared_iban" in g_types and "shared_case_number" in g_types and "semantic_similar" in g_types
     home_html = client.get("/").text
-    assert "tab-graph" in home_html and "loadGraph" in home_html
-    if shutil.which("node"):
-        import subprocess
-        import tempfile
-
-        script_src = home_html.split("<script>")[1].rsplit("</script>", 1)[0]
-        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
-            tf.write(script_src)
-            js_tmp = Path(tf.name)
-        try:
-            chk = subprocess.run(["node", "--check", str(js_tmp)], capture_output=True, text=True)
-            assert chk.returncode == 0, f"Web UI JS syntax error: {chk.stderr}"
-        finally:
-            js_tmp.unlink(missing_ok=True)
+    assert "DocVault" in home_html and "/assets/" in home_html
 
 
 def test_events_quick_notes_daily_brief_medical_tags_and_dhash_dedup(env):
     from datetime import date, timedelta
 
     # 1. Medical & everyday tag definitions (26 built-ins) + insurance_number extraction
-    defs = {d["tag_type"]: d for d in mcp_server.list_tag_definitions()}
+    defs = {d["tag_type"]: d for d in env.db.list_tag_definitions()}
     for med_tag in ("doctor", "clinic", "medication", "address", "insurance_number"):
         assert med_tag in defs, f"Missing medical tag definition: {med_tag}"
     assert len(defs) >= 26
@@ -1174,7 +1078,7 @@ def test_events_quick_notes_daily_brief_medical_tags_and_dhash_dedup(env):
     )
     assert ev_res["ok"] is True
     ev_id = ev_res["event"]["id"]
-    upcoming = mcp_server.list_upcoming_events(days_ahead=7, category="doctor")
+    upcoming = env.db.list_events(days_ahead=7, category="doctor", allow_local_only=True)
     assert any(e["id"] == ev_id for e in upcoming)
 
     client = TestClient(web_ui.app)
@@ -1182,16 +1086,19 @@ def test_events_quick_notes_daily_brief_medical_tags_and_dhash_dedup(env):
     assert r_ics.status_code == 200
     assert "BEGIN:VCALENDAR" in r_ics.text and "BEGIN:VEVENT" in r_ics.text and "Dr. Müller" in r_ics.text
 
-    # 3. Quick note without external file (MCP + Web UI) + insurance_number extraction
-    qn = mcp_server.create_quick_note(
-        title="Приём у Dr. Müller",
-        content="Versichertennummer: A123456789\nНазначение: курс витамина D3. Повторный визит завтра.",
-        topic="Медицина/Врачи",
-        note_type="doctor",
-        tags=[{"tag_type": "doctor", "value": "Dr. Müller"}],
-    )
+    # 3. Quick note without external file (Web UI) + insurance_number extraction
+    qn = client.post(
+        "/api/notes/quick",
+        json={
+            "title": "Приём у Dr. Müller",
+            "content": "Versichertennummer: A123456789\nНазначение: курс витамина D3. Повторный визит завтра.",
+            "topic": "Медицина/Врачи",
+            "note_type": "doctor",
+        },
+    ).json()
     assert qn["ok"] is True and qn["doc_id"]
-    qn_tags = {(t["tag_type"], t["normalized_value"]) for t in mcp_server.list_tags(doc_id=qn["doc_id"])}
+    client.post(f"/api/documents/{qn['doc_id']}/tags", json={"tag_type": "doctor", "value": "Dr. Müller"})
+    qn_tags = {(t["tag_type"], t["normalized_value"]) for t in env.db.list_tags(doc_id=qn["doc_id"])}
     assert ("insurance_number", "a123456789") in qn_tags
     assert ("doctor", "dr. müller") in qn_tags
 
@@ -1206,7 +1113,7 @@ def test_events_quick_notes_daily_brief_medical_tags_and_dhash_dedup(env):
     assert client.get("/api/brief").status_code == 200
 
     assert client.post(f"/api/events/{ev_id}/status", json={"status": "done"}).status_code == 200
-    assert not any(e["id"] == ev_id for e in mcp_server.list_upcoming_events(days_ahead=7, status="planned"))
+    assert not any(e["id"] == ev_id for e in env.db.list_events(days_ahead=7, status="planned", allow_local_only=True))
 
     # 4. Perceptual dHash near-duplicate scan linking (two different PNGs of the same document)
     img1 = Image.new("RGB", (600, 320), "white")
@@ -1221,15 +1128,17 @@ def test_events_quick_notes_daily_brief_medical_tags_and_dhash_dedup(env):
     p2 = env.tmp_path / "scan_phone_2.png"
     img2.save(p2)
 
-    res1 = ingest_file(p1, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
-    res2 = ingest_file(p2, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res1 = ingest_file(p1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    res2 = ingest_file(p2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res1["doc_id"] != res2["doc_id"]
     assert any(nd["doc_id"] == res1["doc_id"] for nd in res2["near_duplicates"])
-    assert any(r["relation_type"] == "near_duplicate_scan" and r["doc_id"] == res1["doc_id"] for r in mcp_server.get_related_documents(res2["doc_id"]))
+    assert any(r["relation_type"] == "near_duplicate_scan" and r["doc_id"] == res1["doc_id"] for r in env.db.get_related_documents(res2["doc_id"]))
 
 
 def test_aes256_vault_encryption_and_free_originals(env, monkeypatch: pytest.MonkeyPatch):
     from src.crypto_vault import VaultKeyError, VaultSession, close_vault_sessions, is_encrypted_blob, seal_workspace
+
+    client = TestClient(web_ui.app)
 
     for gh_file in (".gitignore", "LICENSE", ".github/dependabot.yml"):
         assert (REPO_ROOT / gh_file).is_file(), f"Missing GitHub readiness file: {gh_file}"
@@ -1242,7 +1151,7 @@ def test_aes256_vault_encryption_and_free_originals(env, monkeypatch: pytest.Mon
     # Ingest a document while encrypt_vault=True
     src = env.tmp_path / "secret_contract.txt"
     src.write_text("Секретный договор № 9988/2026.\nИНН 7707083893\nСумма 500 €.", encoding="utf-8")
-    res = ingest_file(src, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res = ingest_file(src, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     doc_id = res["doc_id"]
 
     # Originals & sorted archive copy must remain plain & readable
@@ -1266,7 +1175,7 @@ def test_aes256_vault_encryption_and_free_originals(env, monkeypatch: pytest.Mon
     assert md_res["ok"] is True and "Секретный договор" in md_res["markdown"]
 
     # Encrypted backup check
-    b_res = mcp_server.backup_and_checkpoint()
+    b_res = client.post("/api/backup").json()
     assert b_res["ok"] is True and b_res["encrypted"] is True
     assert b_res["backup_path"].endswith(".db.enc")
     assert is_encrypted_blob(Path(b_res["backup_path"]).read_bytes())
@@ -1349,10 +1258,10 @@ def test_parent_child_chunks_reranker_multilingual_dates_and_ttl(env, monkeypatc
         "END:VCALENDAR\r\n",
         encoding="utf-8",
     )
-    res_ics = ingest_file(ics_file, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_ics = ingest_file(ics_file, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert res_ics["status"] == "ingested"
     assert env.db.get_document_passport(res_ics["doc_id"])["doc_type"] == "calendar"
-    assert any("Dr. Weber" in e["title"] for e in mcp_server.list_upcoming_events(days_ahead=14))
+    assert any("Dr. Weber" in e["title"] for e in env.db.list_events(days_ahead=14, allow_local_only=True))
 
     # 3. Direct .eml & fallback .msg email headers indexed (sender / recipient / subject)
     eml_file = _make_sample_eml(
@@ -1362,7 +1271,7 @@ def test_parent_child_chunks_reranker_multilingual_dates_and_ttl(env, monkeypatc
         subject="Invoice INV-2026-777",
         body="Please confirm billing details before May 15, 2026.",
     )
-    res_eml = ingest_file(eml_file, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_eml = ingest_file(eml_file, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     p_eml = env.db.get_document_passport(res_eml["doc_id"])
     assert p_eml["doc_type"] == "email" and "INV-2026-777" in p_eml["subject"]
     assert any(m["doc_id"] == res_eml["doc_id"] for m in mcp_server.find_exact("INV-2026-777")["text_matches"])
@@ -1370,7 +1279,7 @@ def test_parent_child_chunks_reranker_multilingual_dates_and_ttl(env, monkeypatc
     msg_file = env.tmp_path / "outlook_fallback.msg"
     msg_payload = "From: hr@acme-corp.de\nTo: user@example.com\nSubject: Contract Offer 991\nDate: 15.05.2026\nBody text."
     msg_file.write_bytes(msg_payload.encode("utf-16-le"))
-    res_msg = ingest_file(msg_file, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_msg = ingest_file(msg_file, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert env.db.get_document_passport(res_msg["doc_id"])["doc_type"] == "email"
 
     # 4. Parent-Child chunks + contextual headers + search_documents with CrossEncoder reranker
@@ -1381,7 +1290,7 @@ def test_parent_child_chunks_reranker_multilingual_dates_and_ttl(env, monkeypatc
         + ("Заключительные примечания по логистике.\n" * 20)
     )
     long_doc.write_text(long_text, encoding="utf-8")
-    res_long = ingest_file(long_doc, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_long = ingest_file(long_doc, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     assert env.db.get_stats()["chunks"] >= 2
 
     fake_reranker = LocalReranker(enabled=True, backend="fastembed")
@@ -1417,7 +1326,7 @@ def test_find_by_date_graph_context_wikilinks_and_on_demand_page_image(env):
     # Chain A <-> B (via Obsidian [[wikilink]]) <-> C (via shared ИНН)
     doc_a = env.tmp_path / "contract_alpha.txt"
     doc_a.write_text("Контракт Альфа от 2026-07-10.\nИНН 7707083893", encoding="utf-8")
-    res_a = ingest_file(doc_a, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_a = ingest_file(doc_a, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
 
     doc_b = env.tmp_path / "obsidian_note_b.md"
     doc_b.write_text(
@@ -1429,11 +1338,11 @@ def test_find_by_date_graph_context_wikilinks_and_on_demand_page_image(env):
         "См. [[contract_alpha]] и обсуждение от 15 мая 2026.\n",
         encoding="utf-8",
     )
-    res_b = ingest_file(doc_b, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_b = ingest_file(doc_b, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
 
     doc_c = env.tmp_path / "invoice_c.txt"
     doc_c.write_text("Счёт № 88 от 15.05.2026.\nИНН 7707083893\nСумма 900 €.", encoding="utf-8")
-    res_c = ingest_file(doc_c, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_c = ingest_file(doc_c, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
 
     # find_by_date finds documents & date mentions across multilingual dates
     by_d = mcp_server.find_by_date(exact_date="2026-05-15")
@@ -1456,7 +1365,7 @@ def test_find_by_date_graph_context_wikilinks_and_on_demand_page_image(env):
             "Page 2 regular readable text with enough characters for OCRia-nano.",
         ],
     )
-    res_pdf = ingest_file(norm_pdf, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_pdf = ingest_file(norm_pdf, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     img_res = mcp_server.get_page_image(res_pdf["doc_id"], page_num=2)
     assert img_res["ok"] is True and Path(img_res["image_path"]).is_file()
 
@@ -1529,12 +1438,12 @@ def test_local_only_zero_leak_and_offline_mcp_override(env, monkeypatch: pytest.
     # 2. Verify cloud-safe MCP exposes ZERO information about local_only docs, memories, tags, events, history, or Obsidian
     st_cloud = mcp_server.get_harness_status()
     assert st_cloud["mcp_access_mode"] == "cloud_safe_local_only_blocked"
-    assert "онлайн" in st_cloud["privacy_notice"].lower()
+    assert "cloud-safe" in st_cloud["privacy_notice"].lower()
 
     assert mcp_server.find_exact("Kardio-X999")["text_matches"] == []
     assert mcp_server.find_exact("79017778899")["entity_matches"] == []
     assert not any(h["doc_id"] in {priv_doc_id, priv2_id} for h in mcp_server.search_documents("Kardio-X999 дозировка"))
-    assert not any(h["doc_id"] in {priv_doc_id, priv2_id} for h in mcp_server.search_hybrid("SEC-8888 сейф"))
+    assert not any(h["doc_id"] in {priv_doc_id, priv2_id} for h in mcp_server.search_documents("SEC-8888 сейф", use_reranker=False))
 
     by_d = mcp_server.find_by_date(date_from="2026-01-01", date_to="2028-12-31")
     assert all(d["doc_id"] not in {priv_doc_id, priv2_id} for d in by_d["documents"])
@@ -1542,22 +1451,15 @@ def test_local_only_zero_leak_and_offline_mcp_override(env, monkeypatch: pytest.
     assert all("Kardio-X999" not in e["title"] for e in by_d["events"])
 
     assert mcp_server.get_graph_context(priv_doc_id)["blocked"] is True
-    prev = mcp_server.preview_tag_rule(regex_pattern=r"SEC-\d{4}")
-    assert prev["match_count"] == 0 and prev["documents_matched"] == 0
 
     assert all("Kardio-X999" not in m["fact"] and "StandaloneSecretPin" not in m["fact"] for m in mcp_server.memory_search("Kardio-X999"))
     assert all("StandaloneSecretPin" not in m["fact"] for m in mcp_server.memory_search("StandaloneSecretPin"))
-    hist_dump = str(mcp_server.get_history(limit=100))
+    hist_dump = str(env.db.get_history(limit=100, allow_local_only=False))
     assert "secret_med" not in hist_dump and "Kardio-X999" not in hist_dump and priv_doc_id not in hist_dump
-    assert all("Kardio-X999" not in e["title"] for e in mcp_server.list_upcoming_events(days_ahead=30, include_past=True))
     brief = mcp_server.get_daily_brief(days_ahead=30)
     assert all("Kardio-X999" not in e["title"] for e in brief["upcoming_events"])
     assert all("StandaloneSecretPin" not in m["fact"] for m in brief["recent_memories"])
 
-    def_res = mcp_server.define_tag(tag_type="sec_code", label="SecCode", regex_pattern=r"SEC-\d{4}", rescan_existing=True)
-    assert def_res["added"] == 0
-    rec_res = mcp_server.upsert_and_review_tags(doc_id=priv_doc_id, recheck_archive=True)
-    assert rec_res["recheck"]["documents_checked"] == 0
     assert mcp_server.memory_save(topic="Медицина", fact="Нельзя привязать", doc_id=priv_doc_id)["blocked"] is True
     assert mcp_server.add_event(title="Блок", event_date=tomorrow, doc_id=priv_doc_id)["blocked"] is True
 
@@ -1567,14 +1469,13 @@ def test_local_only_zero_leak_and_offline_mcp_override(env, monkeypatch: pytest.
     assert "public_doc" in vault_dump
     assert "Kardio-X999" not in vault_dump and "secret_med" not in vault_dump and "StandaloneSecretPin" not in vault_dump
 
-    # 3. Trusted offline MCP override (--allow-local-only) allows reading private docs, but STILL blocks privacy downgrade
+    # 3. Trusted offline MCP override (--allow-local-only) allows reading private docs
     monkeypatch.setattr(mcp_server, "_TRUSTED_OFFLINE_MCP", True)
     assert mcp_server.get_harness_status()["mcp_access_mode"] == "trusted_offline_local_only_enabled"
     assert any(m["doc_id"] == priv_doc_id for m in mcp_server.find_exact("Kardio-X999")["text_matches"])
     assert mcp_server.get_document_passport(priv_doc_id).get("blocked") is None
     assert any("Kardio-X999" in m["fact"] for m in mcp_server.memory_search("Kardio-X999"))
-    assert any("Kardio-X999" in e["title"] for e in mcp_server.list_upcoming_events(days_ahead=30, include_past=True))
-    assert mcp_server.set_document_privacy(priv_doc_id, "standard")["ok"] is False
+    assert any("Kardio-X999" in e["title"] for e in mcp_server.get_daily_brief(days_ahead=30)["upcoming_events"])
 
 
 def test_mcp_evidence_links_and_webui_deeplink(env):
@@ -1585,11 +1486,11 @@ def test_mcp_evidence_links_and_webui_deeplink(env):
         env.tmp_path / "evidence_contract.pdf",
         ["Contract 500-EV dated 2026-08-01 INN 7707083893 amount 1000 EUR.", ""],
     )
-    res_pdf = ingest_file(pdf_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_pdf = ingest_file(pdf_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     pdf_id = res_pdf["doc_id"]
 
     docx_path = _make_sample_docx(env.tmp_path / "evidence_spec.docx")
-    res_docx = ingest_file(docx_path, env.cfg, env.db, env.parser, env.embedder, env.llm, move_from_inbox=False)
+    res_docx = ingest_file(docx_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
     docx_id = res_docx["doc_id"]
 
     ev_date = (date.today() + timedelta(days=2)).isoformat()
@@ -1620,7 +1521,7 @@ def test_mcp_evidence_links_and_webui_deeplink(env):
     assert s_docs and "evidence" in s_docs[0]
     _assert_ev(s_docs[0]["evidence"], s_docs[0]["doc_id"])
 
-    s_hyb = mcp_server.search_hybrid("Contract 500-EV", limit=5)
+    s_hyb = mcp_server.search_documents("Contract 500-EV", limit=5, use_reranker=False)
     assert s_hyb and "evidence" in s_hyb[0]
 
     by_d = mcp_server.find_by_date(exact_date="2026-08-01")
@@ -1636,18 +1537,16 @@ def test_mcp_evidence_links_and_webui_deeplink(env):
     assert tbls and tbls[0]["evidence"]["table_idx"] >= 1
     _assert_ev(tbls[0]["evidence"], docx_id, visual=False)
 
-    pages = mcp_server.read_document_pages(docx_id, 1, 2)
-    assert pages and "evidence" in pages[0]
-    tags = mcp_server.list_tags(doc_id=docx_id)
-    assert tags and "evidence" in tags[0]
+    md_pages = mcp_server.get_document_markdown(docx_id, start_page=1, end_page=2)
+    assert md_pages["pages"] and "evidence" in md_pages["pages"][0]
     mems = mcp_server.memory_search("500-EV")
     assert mems and mems[0]["evidence"]["doc_id"] == pdf_id
-    evs = mcp_server.list_upcoming_events(days_ahead=14, include_past=True)
+    evs = mcp_server.get_daily_brief(days_ahead=14)["upcoming_events"]
     assert any(e.get("evidence", {}).get("doc_id") == docx_id for e in evs)
 
-    # Web UI deep-link support, on-demand PNG render & non-VLM screenshot pruning
+    # Built React Web UI check + on-demand PNG render & non-VLM screenshot pruning
     home_html = client.get("/").text
-    assert "URLSearchParams" in home_html and "togglePageRender" in home_html and "uploadPrivate" in home_html
+    assert "DocVault" in home_html and "/assets/" in home_html
 
     r_ren = client.get(f"/api/documents/{pdf_id}/pages/1/render")
     assert r_ren.status_code == 200 and r_ren.headers["content-type"] == "image/png"
@@ -1717,7 +1616,6 @@ def test_ingest_sensitive_path_guard_and_mcp_unregister(env):
     out_dir = harness_setup.generate_mcp_configs(env.cfg)
     off_cfg = json.loads((out_dir / "offline_local_mcp.json").read_text(encoding="utf-8"))
     assert off_cfg["mcpServers"]["portable-doc-harness"]["args"] == ["-m", "src.mcp_server", "--allow-local-only"]
-    assert (out_dir / "OFFLINE_MCP_WARNING.txt").is_file()
 
     target = env.tmp_path / "global_client_mcp.json"
     target.write_text(json.dumps({"mcpServers": {"keep-me": {"command": "echo"}}}, indent=2), encoding="utf-8")
@@ -1748,52 +1646,32 @@ def test_ingest_sensitive_path_guard_and_mcp_unregister(env):
 
 def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
     import re
-    import shutil
-    import subprocess
     from fastapi.testclient import TestClient
     from src import web_ui
     from src.ingest import ingest_file
-    from src.llm_router import LLMRouter
 
-    router = LLMRouter(env.cfg)
     client = TestClient(web_ui.app)
 
-    # 1. HTML markers + node --check
+    # 1. Built React app HTML + static /assets/* bundle
     r_html = client.get("/")
     assert r_html.status_code == 200
     html = r_html.text
-    for marker in (
-        "DocVault",
-        "Portable Document",
-        "tab-overview",
-        "tab-private",
-        "tab-graph",
-        "loadGraph",
-        "URLSearchParams",
-        "togglePageRender",
-        "uploadPrivate",
-        "focusInGraph",
-        "toggleTheme",
-    ):
-        assert marker in html, f"missing UI marker: {marker}"
-
-    if shutil.which("node"):
-        scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
-        assert scripts
-        js_file = env.tmp_path / "ui_check.js"
-        js_file.write_text("\n".join(scripts), encoding="utf-8")
-        proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
-        assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+    assert "DocVault" in html
+    assets = re.findall(r'(/assets/[^"\']+)', html)
+    assert assets, "built React frontend/dist assets missing"
+    for asset_url in assets:
+        r_asset = client.get(asset_url)
+        assert r_asset.status_code == 200, f"failed to serve {asset_url}"
 
     # 2. Seed one standard doc and one local_only doc
     std_file = env.tmp_path / "contract_std.txt"
     std_file.write_text("Договор № DV-100 от 2026-05-10 на сумму 1200 EUR.", encoding="utf-8")
-    res_std = ingest_file(std_file, env.cfg, env.db, env.parser, env.embedder, router, forced_topic="Договоры", privacy_level="standard")
+    res_std = ingest_file(std_file, env.cfg, env.db, env.parser, env.embedder, forced_topic="Договоры", privacy_level="standard")
     std_id = res_std["doc_id"]
 
     priv_file = env.tmp_path / "blood_priv.txt"
     priv_file.write_text("Результаты анализа крови от 2026-06-15. Врач: Dr. Weber.", encoding="utf-8")
-    res_priv = ingest_file(priv_file, env.cfg, env.db, env.parser, env.embedder, router, forced_topic="Медицина", privacy_level="local_only")
+    res_priv = ingest_file(priv_file, env.cfg, env.db, env.parser, env.embedder, forced_topic="Медицина", privacy_level="local_only")
     priv_id = res_priv["doc_id"]
 
     # 3. Document privacy filter
@@ -1825,7 +1703,7 @@ def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
         for m in client.get("/api/memory?privacy=local_only").json()
     )
 
-    # 5. Events + Quick note privacy + Date search
+    # 5. Events + Quick note privacy + MCP find_by_date
     r_evt = client.post(
         "/api/events",
         json={"title": "Контроль анализов", "event_date": "2026-07-01", "doc_id": priv_id, "privacy_level": "local_only"},
@@ -1843,10 +1721,6 @@ def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
     r_evts_priv = client.get("/api/events?privacy=local_only&include_past=true")
     assert r_evts_priv.status_code == 200
     assert any(e["title"] == "Контроль анализов" and e["doc_id"] == priv_id for e in r_evts_priv.json())
-
-    r_by_date = client.get("/api/search/by-date?date_from=2026-06-01&date_to=2026-07-15")
-    assert r_by_date.status_code == 200
-    assert any(e["title"] == "Контроль анализов" for e in r_by_date.json()["events"])
 
     # 6. Document detail cross-links (relations, memories, events) & Graph counts
     r_detail = client.get(f"/api/documents/{priv_id}")

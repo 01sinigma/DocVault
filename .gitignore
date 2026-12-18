@@ -7,20 +7,20 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 build/
-dist/
+/dist/
 
 # OS & backups
 .DS_Store
 Thumbs.db
 *.bak
 
-# Heavy models, wheels, and vendor binaries (downloaded or prepared locally)
+# Heavy models (downloaded locally)
 models/
 !models/.gitkeep
 !models/**/.gitkeep
-wheelhouse/
-!wheelhouse/.gitkeep
-vendor/
+
+# Frontend dependencies (dist/ is tracked so Node is not needed at runtime)
+frontend/node_modules/
 
 # Personal user documents, DB, parsed files, logs, and generated local configs
 data/

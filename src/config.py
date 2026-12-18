@@ -81,10 +81,6 @@ class HarnessConfig:
         return resolve_path(self.raw.get("paths", {}).get("reranker_cache_dir", "models/reranker"), self.root_dir)
 
     @property
-    def llm_dir(self) -> Path:
-        return self.path("llm_dir")
-
-    @property
     def mcp_configs_dir(self) -> Path:
         return self.path("mcp_configs_dir")
 
@@ -99,10 +95,6 @@ class HarnessConfig:
     @property
     def logs_dir(self) -> Path:
         return resolve_path(self.raw.get("paths", {}).get("logs_dir", "data/logs"), self.root_dir)
-
-    @property
-    def wheelhouse_dir(self) -> Path:
-        return resolve_path(self.raw.get("paths", {}).get("wheelhouse_dir", "wheelhouse"), self.root_dir)
 
     @property
     def extra_inbox_dirs(self) -> list[Path]:
@@ -236,10 +228,6 @@ class HarnessConfig:
         return os.environ.get(self.master_key_env, "")
 
     @property
-    def local_gguf_read_only(self) -> bool:
-        return bool(self.raw.get("llm", {}).get("local_gguf_read_only", True))
-
-    @property
     def reranker_enabled(self) -> bool:
         return bool(self.raw.get("reranker", {}).get("enabled", False))
 
@@ -313,15 +301,6 @@ class HarnessConfig:
         return int(self.raw.get("embeddings", {}).get("dimensions", 384))
 
     @property
-    def active_llm_profile_name(self) -> str:
-        return str(self.raw.get("llm", {}).get("active_profile", "external_agent"))
-
-    @property
-    def active_llm_profile(self) -> dict[str, Any]:
-        profiles = self.raw.get("llm", {}).get("profiles", {})
-        return dict(profiles.get(self.active_llm_profile_name, {"kind": "none"}))
-
-    @property
     def topic_categories(self) -> list[str]:
         return list(self.raw.get("topics", {}).get("categories", ["Без_темы"]))
 
@@ -348,25 +327,6 @@ class HarnessConfig:
                 extra_dir.joinpath(*clean_parts).mkdir(parents=True, exist_ok=True)
         return normalized
 
-    def set_active_llm_profile(self, profile_name: str) -> None:
-        profiles = self.raw.get("llm", {}).get("profiles", {})
-        if profile_name not in profiles:
-            raise ValueError(f"Unknown LLM profile: {profile_name}")
-        self.raw.setdefault("llm", {})["active_profile"] = profile_name
-        self.save()
-
-    def update_profile(self, profile_name: str, updates: dict[str, Any]) -> None:
-        profiles = self.raw.setdefault("llm", {}).setdefault("profiles", {})
-        profile = profiles.setdefault(profile_name, {})
-        profile.update(updates)
-        self.save()
-
-    def resolve_api_key(self, profile: dict[str, Any]) -> str:
-        env_name = profile.get("api_key_env")
-        if env_name and os.environ.get(env_name):
-            return os.environ[env_name]
-        return str(profile.get("api_key", ""))
-
     def ensure_directories(self) -> None:
         for key in (
             "inbox_dir",
@@ -374,7 +334,6 @@ class HarnessConfig:
             "parsed_dir",
             "ocria_cache_dir",
             "embedder_cache_dir",
-            "llm_dir",
             "mcp_configs_dir",
         ):
             self.path(key).mkdir(parents=True, exist_ok=True)
@@ -420,7 +379,6 @@ class HarnessConfig:
         self.backups_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.obsidian_export_dir.mkdir(parents=True, exist_ok=True)
-        self.wheelhouse_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         for topic in self.topic_categories:
             (self.archive_dir / topic).mkdir(parents=True, exist_ok=True)

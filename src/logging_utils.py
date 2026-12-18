@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 _LOCK = threading.Lock()
-_ALLOWED_LOG_FILES = {"harness.log", "install.log", "llama_server.log"}
+_ALLOWED_LOG_FILES = {"harness.log", "install.log"}
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 
 
