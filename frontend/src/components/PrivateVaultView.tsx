@@ -1,21 +1,34 @@
 import { useRef, useState } from 'react';
-import { Calendar, FileText, Lock, ShieldAlert, Upload } from 'lucide-react';
+import { Calendar, Check, Download, FileText, Lock, ShieldAlert, Square, Upload } from 'lucide-react';
 import { apiPost, apiUpload } from '../api';
-import type { DocumentSummary, EventItem, MemoryItem } from '../types';
+import type { DocumentSummary, EventItem, MemoryItem, NotebookItem, TodoItem } from '../types';
 
 interface Props {
   documents: DocumentSummary[];
   memories: MemoryItem[];
   events: EventItem[];
+  todos: TodoItem[];
+  notebooks: NotebookItem[];
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
   notify: (msg: string, isErr?: boolean) => void;
 }
 
-export function PrivateVaultView({ documents, memories, events, onOpenDoc, onRefresh, notify }: Props) {
+export function PrivateVaultView({ documents, memories, events, todos, notebooks, onOpenDoc, onRefresh, notify }: Props) {
   const privDocs = documents.filter((d) => d.privacy_level === 'local_only');
   const privMemories = memories.filter((m) => m.privacy_level === 'local_only');
   const privEvents = events.filter((e) => e.privacy_level === 'local_only');
+  const privTodos = todos.filter((t) => t.privacy_level === 'local_only');
+  const privNotebooks = notebooks.filter((n) => n.privacy_level === 'local_only');
+
+  async function togglePrivTodo(t: TodoItem) {
+    try {
+      await apiPost(`/api/todos/${t.id}`, { done: !t.done });
+      await onRefresh();
+    } catch (err) {
+      notify(String(err), true);
+    }
+  }
 
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
@@ -95,27 +108,55 @@ export function PrivateVaultView({ documents, memories, events, onOpenDoc, onRef
           ) : (
             <div className="space-y-2">
               {privDocs.map((d) => (
-                <button
+                <div
                   key={d.doc_id}
-                  onClick={() => onOpenDoc(d.doc_id)}
-                  className="w-full text-left p-2.5 rounded-lg border cursor-pointer"
+                  className="p-2.5 rounded-lg border flex items-center justify-between gap-2"
                   style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium truncate">{d.filename}</span>
-                    <Lock className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--danger)' }} />
+                  <button
+                    onClick={() => onOpenDoc(d.doc_id)}
+                    className="flex-1 min-w-0 text-left cursor-pointer"
+                  >
+                    <div className="text-sm font-medium truncate">{d.filename}</div>
+                    <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>{d.topic}</div>
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <a
+                      href={`/api/documents/${encodeURIComponent(d.doc_id)}/download?kind=original`}
+                      title="Скачать оригинал"
+                      className="p-1.5 rounded border"
+                      style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </a>
+                    <Lock className="w-3.5 h-3.5" style={{ color: 'var(--danger)' }} />
                   </div>
-                  <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>{d.topic}</div>
-                </button>
+                </div>
               ))}
             </div>
           )}
         </section>
 
-        {/* Private memory + events */}
+        {/* Private memory + events + todos + notebooks */}
         <section className="rounded-xl border p-4 space-y-3" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
-          <h3 className="text-sm font-semibold">Память и события ({privMemories.length + privEvents.length})</h3>
+          <h3 className="text-sm font-semibold">
+            Память, задачи и события ({privMemories.length + privEvents.length + privTodos.length + privNotebooks.length})
+          </h3>
           <div className="space-y-2 max-h-[380px] overflow-y-auto">
+            {privTodos.map((t) => (
+              <div key={`pt-${t.id}`} className="p-2.5 rounded-lg border text-xs flex items-center gap-2" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
+                <button onClick={() => togglePrivTodo(t)} className="cursor-pointer shrink-0" style={{ color: t.done ? 'var(--ok)' : 'var(--text-muted)' }}>
+                  {t.done ? <Check className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                </button>
+                <span className={`text-sm ${t.done ? 'line-through opacity-60' : ''}`}>{t.title}</span>
+              </div>
+            ))}
+            {privNotebooks.map((nb) => (
+              <div key={`pnb-${nb.id}`} className="p-2.5 rounded-lg border text-xs space-y-1" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
+                <div className="font-semibold text-sm">{nb.title} (блокнот)</div>
+                {nb.content && <p className="line-clamp-2" style={{ color: 'var(--text-muted)' }}>{nb.content}</p>}
+              </div>
+            ))}
             {privMemories.map((m) => (
               <div key={`pm-${m.id}`} className="p-2.5 rounded-lg border text-xs space-y-1" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
                 <div className="font-semibold">{m.topic}</div>
@@ -140,8 +181,8 @@ export function PrivateVaultView({ documents, memories, events, onOpenDoc, onRef
                 {ev.notes && <p style={{ color: 'var(--text-muted)' }}>{ev.notes}</p>}
               </div>
             ))}
-            {privMemories.length === 0 && privEvents.length === 0 && (
-              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Приватных фактов и событий нет.</p>
+            {privMemories.length === 0 && privEvents.length === 0 && privTodos.length === 0 && privNotebooks.length === 0 && (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Приватных фактов, задач и событий нет.</p>
             )}
           </div>
         </section>

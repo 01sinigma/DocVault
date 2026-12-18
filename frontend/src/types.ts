@@ -26,8 +26,14 @@ export interface StatusResponse {
     tag_types: number;
     tags_needs_review: number;
     relations: number;
+    unique_relations?: number;
     memories: number;
     events_planned: number;
+    todos_open?: number;
+    todos_done?: number;
+    notebooks?: number;
+    schema_version?: number;
+    state_version?: string;
     needs_review: number;
     needs_vlm_pages: number;
     superseded_docs: number;
@@ -108,6 +114,50 @@ export interface EventItem {
   privacy_level: 'standard' | 'local_only';
 }
 
+export interface TodoItem {
+  id: number;
+  title: string;
+  done: number;
+  priority: 'low' | 'normal' | 'high';
+  due_date?: string;
+  topic: string;
+  notes?: string;
+  doc_id?: string;
+  doc_filename?: string;
+  notebook_id?: number;
+  notebook_title?: string;
+  privacy_level: 'standard' | 'local_only';
+  created_by?: string;
+  completed_at?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface NotebookItem {
+  id: number;
+  title: string;
+  topic: string;
+  content: string;
+  doc_id?: string;
+  doc_filename?: string;
+  pinned?: number;
+  privacy_level: 'standard' | 'local_only';
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AnalysisStages {
+  parsed: boolean;
+  indexed_chunks: number;
+  tables_extracted: number;
+  entities_extracted: number;
+  tags_extracted: number;
+  tags_verified: number;
+  relations_linked: number;
+  agent_reviewed: boolean;
+}
+
 export interface DocumentDetail extends DocumentSummary {
   archive_path?: string;
   original_path?: string;
@@ -118,6 +168,9 @@ export interface DocumentDetail extends DocumentSummary {
   relations: DocRelation[];
   memories: MemoryItem[];
   events: EventItem[];
+  todos?: TodoItem[];
+  notebooks?: NotebookItem[];
+  analysis_stages?: AnalysisStages;
   entities?: Array<{ entity_type: string; value: string; normalized_value?: string; page_num?: number }>;
   tags?: Array<{ id: number; tag_type: string; label?: string; value: string; status: string; source?: string; table_idx?: number; page_num?: number }>;
 }
@@ -125,6 +178,7 @@ export interface DocumentDetail extends DocumentSummary {
 export interface GraphData {
   nodes: Array<{
     id: string;
+    node_type?: 'document' | 'entity' | 'topic';
     label?: string;
     filename?: string;
     topic: string;
@@ -133,6 +187,10 @@ export interface GraphData {
     summary?: string;
     memory_count: number;
     event_count: number;
+    entity_count?: number;
+    tag_count?: number;
+    table_count?: number;
+    todo_count?: number;
   }>;
   edges: Array<{
     source: string;
@@ -140,9 +198,35 @@ export interface GraphData {
     source_filename?: string;
     target_filename?: string;
     relation_type: string;
+    relation_label?: string;
+    category?: string;
     shared_value?: string;
+    directed?: boolean;
     confidence?: number;
   }>;
+  edge_breakdown?: Record<string, number>;
+  doc_node_count?: number;
+  entity_node_count?: number;
+  topic_node_count?: number;
+  raw_relations_total?: number;
+}
+
+export interface UpdateCheckReport {
+  ok: boolean;
+  has_git: boolean;
+  has_remote: boolean;
+  remote_url?: string;
+  branch?: string;
+  current_commit?: string;
+  dirty_tracked?: boolean;
+  update_available: boolean;
+  commits_behind: number;
+  changelog: string[];
+  suggest_reanalyze?: boolean;
+  schema_version?: number;
+  checked_at?: string;
+  message?: string;
+  error?: string;
 }
 
 export interface QuarantineItem {

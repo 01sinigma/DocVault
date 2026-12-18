@@ -541,6 +541,8 @@ def test_rules_mcp_configs_and_tool_inventory(env):
         "add_event",
         "get_daily_brief",
         "export_obsidian_vault",
+        "manage_todos",
+        "manage_notebooks",
     }
     assert tool_names == expected_tools
 
@@ -1739,3 +1741,115 @@ def test_docvault_ui_memory_crud_private_filters_and_date_search(env):
     r_del = client.delete(f"/api/memory/{mem_id}")
     assert r_del.status_code == 200 and r_del.json()["ok"] is True
     assert all(m["id"] != mem_id for m in client.get("/api/memory").json())
+
+
+def test_migrations_multilayer_graph_todos_notebooks_downloads_and_legacy_docs(env):
+    import io
+    import zipfile as _zf
+
+    # 1. Verify PRAGMA user_version == 2 & non-destructive migration
+    with env.db._connect() as conn:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "todo_items" in tables and "notebooks" in tables
+
+    # 2. Parse synthetic .odt (with heading + table + INN/phone) and legacy .doc (RTF-wrapped or OLE2)
+    odt_path = env.tmp_path / "contract_partner.odt"
+    content_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">'
+        '<office:body><office:text>'
+        '<text:h text:outline-level="1">Договор поставки № ODT-99</text:h>'
+        '<text:p>Контрагент ООО «Омега» ИНН 7707083893 телефон +7 (999) 555-44-33.</text:p>'
+        '<table:table><table:table-row>'
+        '<table:table-cell><text:p>Артикул</text:p></table:table-cell>'
+        '<table:table-cell><text:p>Сумма</text:p></table:table-cell>'
+        '</table:table-row><table:table-row>'
+        '<table:table-cell><text:p>SKU-ODT-7</text:p></table:table-cell>'
+        '<table:table-cell><text:p>45 000 руб.</text:p></table:table-cell>'
+        '</table:table-row></table:table>'
+        '</office:text></office:body></office:document-content>'
+    )
+    with _zf.ZipFile(odt_path, "w") as zf:
+        zf.writestr("mimetype", "application/vnd.oasis.opendocument.text")
+        zf.writestr("content.xml", content_xml)
+
+    doc_legacy_path = env.tmp_path / "partner_memo.doc"
+    doc_legacy_path.write_text(
+        r"{\rtf1\ansi\deff0 Памятка по контрагенту ООО «Омега» ИНН 7707083893 от 20.05.2026.}",
+        encoding="utf-8",
+    )
+
+    r_odt = ingest_file(odt_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    r_doc = ingest_file(doc_legacy_path, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)
+    assert r_odt["status"] == "ingested" and r_doc["status"] == "ingested"
+    odt_id, doc_legacy_id = r_odt["doc_id"], r_doc["doc_id"]
+
+    # Private doc should stay isolated from MCP even with multi-layer graph & todos/notebooks
+    priv_txt = env.tmp_path / "secret_doc.txt"
+    priv_txt.write_text("Закрытый ИНН 7707083893 и секретный протокол.", encoding="utf-8")
+    r_priv = ingest_file(priv_txt, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False, privacy_level="local_only")
+    priv_id = r_priv["doc_id"]
+
+    # 3. Verify unique_relations == get_graph_data edge_count (no double-counting) and multi-layer graph
+    stats = env.db.get_stats()
+    g_base = env.db.get_graph_data(allow_local_only=True)
+    assert stats["unique_relations"] == g_base["edge_count"]
+    assert stats["relations"] >= stats["unique_relations"]
+
+    g_layers = env.db.get_graph_data(include_entities=True, include_topics=True, hide_semantic=True, allow_local_only=True)
+    assert g_layers["entity_node_count"] >= 1
+    assert g_layers["topic_node_count"] >= 1
+    assert all(e["relation_type"] != "semantic_similar" for e in g_layers["edges"])
+
+    g_mcp_safe = env.db.get_graph_data(include_entities=True, include_topics=True, allow_local_only=False)
+    assert all(n["id"] != priv_id and n["privacy_level"] != "local_only" for n in g_mcp_safe["nodes"])
+
+    # 4. Todos & Notebooks CRUD via REST API and MCP (with local_only enforcement)
+    client = TestClient(web_ui.app)
+    r_td = client.post("/api/todos", json={"title": "Проверить счёт SKU-ODT-7", "priority": "high", "doc_id": odt_id})
+    assert r_td.status_code == 200 and r_td.json()["ok"] is True
+    todo_id = r_td.json()["todo"]["id"]
+
+    r_td_priv = client.post("/api/todos", json={"title": "Секретная задача", "doc_id": priv_id, "privacy_level": "local_only"})
+    assert r_td_priv.status_code == 200
+    priv_todo_id = r_td_priv.json()["todo"]["id"]
+
+    r_nb = client.post("/api/notebooks", json={"title": "Сводка Омега", "content": "# Итоги\nПервый пункт", "doc_id": odt_id})
+    assert r_nb.status_code == 200 and r_nb.json()["ok"] is True
+    nb_id = r_nb.json()["notebook"]["id"]
+
+    # MCP manage_todos / manage_notebooks append & cloud-safe isolation
+    mcp_todos = mcp_server.manage_todos(action="list")
+    assert any(t["id"] == todo_id for t in mcp_todos["todos"])
+    assert all(t["id"] != priv_todo_id for t in mcp_todos["todos"])
+    assert mcp_server.manage_todos(action="toggle", todo_id=todo_id)["todo"]["done"] == 1
+    assert mcp_server.manage_todos(action="toggle", todo_id=priv_todo_id)["ok"] is False
+
+    mcp_nb_upd = mcp_server.manage_notebooks(action="save", notebook_id=nb_id, content="Дополнение от агента", append=True)
+    assert mcp_nb_upd["ok"] is True and "Первый пункт" in mcp_nb_upd["notebook"]["content"] and "Дополнение от агента" in mcp_nb_upd["notebook"]["content"]
+
+    # Passport includes analysis_stages & todos
+    r_pass = client.get(f"/api/documents/{odt_id}")
+    assert r_pass.status_code == 200
+    pdata = r_pass.json()
+    assert pdata["analysis_stages"]["tables_extracted"] >= 1
+    assert any(t["id"] == todo_id for t in pdata["todos"])
+
+    # 5. Single & batch ZIP downloads + system update/reanalyze endpoints
+    r_dl_orig = client.get(f"/api/documents/{odt_id}/download?kind=original")
+    assert r_dl_orig.status_code == 200 and "attachment" in r_dl_orig.headers.get("content-disposition", "")
+    r_dl_md = client.get(f"/api/documents/{odt_id}/download?kind=markdown")
+    assert r_dl_md.status_code == 200 and "SKU-ODT-7" in r_dl_md.text
+    r_zip = client.post("/api/documents/download-zip", json={"doc_ids": [odt_id, doc_legacy_id], "include_markdown": True})
+    assert r_zip.status_code == 200
+    with _zf.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+        assert len(zf.namelist()) >= 4
+
+    r_upd_chk = client.get("/api/system/update-check")
+    assert r_upd_chk.status_code == 200 and "schema_version" in r_upd_chk.json()
+    r_reanalyze = client.post("/api/system/reanalyze")
+    assert r_reanalyze.status_code == 200 and r_reanalyze.json()["ok"] is True

@@ -1,4 +1,4 @@
-"""FastMCP server exposing 20 clean tools for DocVault to external AI agents."""
+"""FastMCP server exposing 22 clean tools for DocVault to external AI agents."""
 
 from __future__ import annotations
 
@@ -703,6 +703,146 @@ def export_obsidian_vault() -> dict[str, Any]:
     cfg, db, _ = _get_runtime()
     allow_vault_local = cfg.export_local_only_to_obsidian and _allow_local_only(cfg)
     return run_export_obsidian_vault(cfg, db, allow_local_only=allow_vault_local)
+
+
+@mcp.tool()
+def manage_todos(
+    action: str = "list",
+    todo_id: int = 0,
+    title: str = "",
+    done: bool | None = None,
+    priority: str = "normal",
+    due_date: str = "",
+    topic: str = "Задачи",
+    notes: str = "",
+    doc_id: str = "",
+    notebook_id: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Manage To-Do checklists (action: list|add|toggle|update|delete) with optional doc/notebook links and local_only privacy."""
+    cfg, db, _ = _get_runtime()
+    allow = _allow_local_only(cfg)
+    act = (action or "list").strip().lower()
+    if act == "list":
+        items = db.list_todos(
+            done=done,
+            topic=topic if (topic and topic != "Задачи") else None,
+            doc_id=doc_id or None,
+            notebook_id=notebook_id or None,
+            allow_local_only=allow,
+            limit=limit,
+        )
+        attach_evidence_to_items(cfg, db, items, quote_fields=("title", "notes"))
+        return {"ok": True, "todos": items, "count": len(items)}
+    if act == "add":
+        item = db.add_todo(
+            title=title,
+            priority=priority,
+            due_date=due_date,
+            topic=topic or "Задачи",
+            notes=notes,
+            doc_id=doc_id,
+            notebook_id=notebook_id,
+            created_by="external_agent",
+            allow_local_only=allow,
+        )
+        _seal_vault_if_needed(cfg)
+        return {"ok": not bool(item.get("blocked")), "todo": item}
+    if act in {"toggle", "update"}:
+        if not todo_id:
+            return {"ok": False, "error": "todo_id is required"}
+        next_done = done
+        if act == "toggle" and next_done is None:
+            cur_list = db.list_todos(allow_local_only=allow, limit=500)
+            found = next((t for t in cur_list if int(t["id"]) == int(todo_id)), None)
+            if not found:
+                return {"ok": False, "error": f"Задача {todo_id} не найдена или заблокирована local_only"}
+            next_done = not bool(found["done"])
+        res = db.update_todo(
+            int(todo_id),
+            title=title or None,
+            done=next_done,
+            priority=priority if priority in {"low", "normal", "high"} else None,
+            due_date=due_date if due_date != "" else None,
+            topic=topic if (topic and topic != "Задачи") else None,
+            notes=notes if notes != "" else None,
+            doc_id=doc_id if doc_id != "" else None,
+            actor="external_agent",
+            allow_local_only=allow,
+        )
+        _seal_vault_if_needed(cfg)
+        return res
+    if act == "delete":
+        if not todo_id:
+            return {"ok": False, "error": "todo_id is required"}
+        res = db.delete_todo(int(todo_id), actor="external_agent", allow_local_only=allow)
+        _seal_vault_if_needed(cfg)
+        return res
+    return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+@mcp.tool()
+def manage_notebooks(
+    action: str = "list",
+    notebook_id: int = 0,
+    title: str = "",
+    content: str = "",
+    append: bool = False,
+    topic: str = "Заметки",
+    doc_id: str = "",
+    pinned: bool | None = None,
+    query: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Manage Markdown notebooks (action: list|get|save|delete, supports append=True and local_only isolation)."""
+    cfg, db, _ = _get_runtime()
+    allow = _allow_local_only(cfg)
+    act = (action or "list").strip().lower()
+    if act == "list":
+        items = db.list_notebooks(
+            topic=topic if (topic and topic != "Заметки") else None,
+            doc_id=doc_id or None,
+            query=query or None,
+            allow_local_only=allow,
+            limit=limit,
+        )
+        attach_evidence_to_items(cfg, db, items, quote_fields=("title", "content"))
+        return {"ok": True, "notebooks": items, "count": len(items)}
+    if act == "get":
+        if not notebook_id:
+            return {"ok": False, "error": "notebook_id is required"}
+        nb = db.get_notebook(int(notebook_id), allow_local_only=allow)
+        if not nb:
+            return {"ok": False, "error": f"Блокнот {notebook_id} не найден"}
+        if nb.get("blocked"):
+            return {"ok": False, "blocked": True, "error": nb.get("error")}
+        return {"ok": True, "notebook": nb}
+    if act == "save":
+        res = db.save_notebook(
+            notebook_id=int(notebook_id) if notebook_id else None,
+            title=title,
+            topic=topic or "Заметки",
+            content=content,
+            append=append,
+            doc_id=doc_id,
+            pinned=pinned,
+            created_by="external_agent",
+            allow_local_only=allow,
+        )
+        if res.get("ok") and cfg.auto_export_obsidian:
+            try:
+                run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian and allow)
+            except Exception:
+                pass
+        _seal_vault_if_needed(cfg)
+        return res
+    if act == "delete":
+        if not notebook_id:
+            return {"ok": False, "error": "notebook_id is required"}
+        res = db.delete_notebook(int(notebook_id), actor="external_agent", allow_local_only=allow)
+        _seal_vault_if_needed(cfg)
+        return res
+    return {"ok": False, "error": f"Unknown action: {action}"}
 
 
 def main() -> None:

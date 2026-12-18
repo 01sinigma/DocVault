@@ -22,6 +22,55 @@ from .parser import (
     validate_tag_regex,
 )
 
+SCHEMA_VERSION = 2
+
+_RELATION_LABELS: dict[str, str] = {
+    "shared_inn": "Общий ИНН",
+    "shared_phone": "Общий телефон",
+    "shared_email": "Общий Email",
+    "shared_iban": "Общий IBAN",
+    "shared_doc_number": "Общий № документа",
+    "shared_date": "Общая дата",
+    "shared_event_date": "Общая дата события",
+    "shared_counterparty": "Общий контрагент",
+    "shared_organization": "Общая организация",
+    "shared_person": "Общее физлицо",
+    "shared_case_number": "Общий № дела",
+    "shared_tax_id_eu": "Общий налоговый ID",
+    "shared_cadastral_number": "Общий кадастровый №",
+    "shared_sku": "Общий артикул",
+    "shared_project_code": "Общий код проекта",
+    "shared_bik": "Общий БИК",
+    "shared_bank_account": "Общий расчётный счёт",
+    "has_attachment": "Вложение",
+    "attachment_of": "Вложение",
+    "supersedes": "Новая версия",
+    "wikilink": "Ссылка Obsidian",
+    "agent_related": "Связь AI-агента",
+    "semantic_similar": "Похожий смысл",
+    "near_duplicate_scan": "Похожий скан",
+    "entity_hub": "Общий реквизит",
+    "topic_hub": "Раздел темы",
+}
+
+
+def _classify_relation(rtype: str) -> tuple[str, str]:
+    rt = str(rtype or "")
+    label = _RELATION_LABELS.get(rt) or rt.replace("shared_", "Общий ").replace("_", " ")
+    if rt in {"has_attachment", "attachment_of"}:
+        return "attachment", label
+    if rt == "supersedes":
+        return "version", label
+    if rt in {"wikilink", "agent_related"}:
+        return "wikilink", label
+    if rt in {"semantic_similar", "near_duplicate_scan"}:
+        return "semantic", label
+    if rt == "entity_hub":
+        return "entity_hub", label
+    if rt == "topic_hub":
+        return "topic_hub", label
+    return "exact", label
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -344,7 +393,54 @@ class HarnessDB:
                         now,
                     ),
                 )
+            self._run_migrations(conn)
             conn.commit()
+            self.schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        """Apply sequential non-destructive schema migrations using PRAGMA user_version."""
+        cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if cur_ver < 1:
+            conn.execute("PRAGMA user_version = 1;")
+            cur_ver = 1
+        if cur_ver < 2:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS notebooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    topic TEXT NOT NULL DEFAULT 'Заметки',
+                    content TEXT NOT NULL DEFAULT '',
+                    doc_id TEXT DEFAULT '',
+                    pinned INTEGER DEFAULT 0,
+                    privacy_level TEXT DEFAULT 'standard',
+                    created_by TEXT DEFAULT 'user',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_notebooks_topic ON notebooks(topic, updated_at);
+
+                CREATE TABLE IF NOT EXISTS todo_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    priority TEXT NOT NULL DEFAULT 'normal',
+                    due_date TEXT DEFAULT '',
+                    topic TEXT NOT NULL DEFAULT 'Задачи',
+                    notes TEXT DEFAULT '',
+                    doc_id TEXT DEFAULT '',
+                    notebook_id INTEGER DEFAULT 0,
+                    privacy_level TEXT DEFAULT 'standard',
+                    created_by TEXT DEFAULT 'user',
+                    completed_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_todos_done_due ON todo_items(done, due_date, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_todos_doc ON todo_items(doc_id);
+                """
+            )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def _is_doc_blocked(self, conn: sqlite3.Connection, doc_id: str, allow_local_only: bool) -> bool:
         if allow_local_only:
@@ -1305,6 +1401,30 @@ class HarnessDB:
                 (doc_id,),
             ).fetchall()
             result["related_documents"] = [dict(r) for r in rels]
+
+            chunk_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM chunks WHERE doc_id = ?", (doc_id,)).fetchone()
+            chunks_count = int(chunk_cnt["cnt"]) if chunk_cnt else 0
+            todo_priv = "" if allow_local_only else " AND COALESCE(privacy_level, 'standard') != 'local_only'"
+            todos_rows = conn.execute(
+                f"SELECT * FROM todo_items WHERE doc_id = ?{todo_priv} ORDER BY done ASC, updated_at DESC",
+                (doc_id,),
+            ).fetchall()
+            nb_rows = conn.execute(
+                f"SELECT * FROM notebooks WHERE doc_id = ?{todo_priv} ORDER BY pinned DESC, updated_at DESC",
+                (doc_id,),
+            ).fetchall()
+            result["todos"] = [dict(t) for t in todos_rows]
+            result["notebooks"] = [dict(n) for n in nb_rows]
+            result["analysis_stages"] = {
+                "parsed": int(result.get("page_count") or 0) > 0,
+                "indexed_chunks": chunks_count,
+                "tables_extracted": result["table_count"],
+                "entities_extracted": len(result["entities"]),
+                "tags_extracted": len(result["tags"]),
+                "tags_verified": sum(1 for t in result["tags"] if t.get("status") == "verified"),
+                "relations_linked": len(result["related_documents"]),
+                "agent_reviewed": str(result.get("quality_tier") or "").startswith("high:"),
+            }
             return result
 
     def read_pages(
@@ -1795,7 +1915,42 @@ class HarnessDB:
                 "SELECT COUNT(*) AS c FROM document_tags WHERE status IN ('auto', 'proposed', 'needs_review')"
             ).fetchone()["c"]
             ev_cnt = conn.execute("SELECT COUNT(*) AS c FROM events WHERE status = 'planned'").fetchone()["c"]
+            ev_total = conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"]
             chunk_cnt = conn.execute("SELECT COUNT(*) AS c FROM chunks").fetchone()["c"]
+            todo_open = conn.execute("SELECT COUNT(*) AS c FROM todo_items WHERE done = 0").fetchone()["c"]
+            todo_done = conn.execute("SELECT COUNT(*) AS c FROM todo_items WHERE done = 1").fetchone()["c"]
+            nb_cnt = conn.execute("SELECT COUNT(*) AS c FROM notebooks").fetchone()["c"]
+            schema_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+            # Compute deduplicated undirected graph edge count matching get_graph_data()
+            directed_types = {"supersedes", "has_attachment", "attachment_of"}
+            seen_edges: set[tuple[str, str, str, str]] = set()
+            for r in conn.execute(
+                """
+                SELECT r.source_doc_id, r.target_doc_id, r.relation_type, r.shared_value
+                FROM relations r
+                JOIN documents ds ON ds.doc_id = r.source_doc_id
+                JOIN documents dt ON dt.doc_id = r.target_doc_id
+                """
+            ).fetchall():
+                src = r["source_doc_id"]
+                dst = r["target_doc_id"]
+                if src == dst:
+                    continue
+                rtype = str(r["relation_type"] or "")
+                sval = str(r["shared_value"] or "")
+                if rtype == "attachment_of":
+                    src, dst, rtype = dst, src, "has_attachment"
+                if rtype in directed_types:
+                    seen_edges.add((src, dst, rtype, sval))
+                else:
+                    a, b = (src, dst) if src <= dst else (dst, src)
+                    seen_edges.add((a, b, rtype, sval))
+            unique_rel_cnt = len(seen_edges)
+
+            max_hist = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM history_log").fetchone()["m"]
+            latest_upd = conn.execute("SELECT COALESCE(MAX(updated_at), '') AS u FROM documents").fetchone()["u"]
+            state_ver = f"{max_hist}:{doc_cnt}:{rel_cnt}:{tag_cnt}:{mem_cnt}:{ev_total}:{todo_open + todo_done}:{nb_cnt}:{latest_upd}"
             return {
                 "documents": doc_cnt,
                 "pages": page_cnt,
@@ -1806,8 +1961,14 @@ class HarnessDB:
                 "tag_types": tag_type_cnt,
                 "tags_needs_review": tag_rev_cnt,
                 "relations": rel_cnt,
+                "unique_relations": unique_rel_cnt,
                 "memories": mem_cnt,
                 "events_planned": ev_cnt,
+                "todos_open": todo_open,
+                "todos_done": todo_done,
+                "notebooks": nb_cnt,
+                "schema_version": schema_ver,
+                "state_version": state_ver,
                 "needs_review": rev_cnt,
                 "needs_vlm_pages": vlm_cnt,
                 "superseded_docs": sup_cnt,
@@ -2045,7 +2206,7 @@ class HarnessDB:
         return "\r\n".join(lines) + "\r\n"
 
     def get_daily_brief(self, days_ahead: int = 14, allow_local_only: bool = True) -> dict[str, Any]:
-        """Return compact operational brief: upcoming appointments/deadlines, pending review, VLM pages, and stats."""
+        """Return compact operational brief: upcoming appointments/deadlines, open todos, pending review, VLM pages, and stats."""
         return {
             "upcoming_events": self.list_events(
                 status="planned",
@@ -2054,6 +2215,7 @@ class HarnessDB:
                 allow_local_only=allow_local_only,
                 limit=30,
             ),
+            "open_todos": self.list_todos(done=False, allow_local_only=allow_local_only, limit=25),
             "needs_review_docs": self.list_needs_review(limit=20, allow_local_only=allow_local_only),
             "needs_vlm_pages": self.list_needs_vlm_pages(limit=20, allow_local_only=allow_local_only),
             "recent_memories": self.memory_search("", limit=10, allow_local_only=allow_local_only),
@@ -3061,8 +3223,11 @@ class HarnessDB:
         relation_type: str | None = None,
         allow_local_only: bool = True,
         limit_nodes: int = 120,
+        include_entities: bool = False,
+        include_topics: bool = False,
+        hide_semantic: bool = False,
     ) -> dict[str, Any]:
-        """Build deduplicated nodes and edges for interactive Web UI graph visualization."""
+        """Build deduplicated multi-layer nodes (documents, entities, topics) and edges for Web UI."""
         with self._connect() as conn:
             sql = """
                 SELECT doc_id, filename, topic, summary, page_count, quality_tier,
@@ -3085,6 +3250,7 @@ class HarnessDB:
             rel_rows = conn.execute(
                 "SELECT source_doc_id, target_doc_id, relation_type, shared_value, confidence FROM relations ORDER BY id ASC"
             ).fetchall()
+            raw_relations_total = len(rel_rows)
             mem_counts = {
                 r["doc_id"]: int(r["c"])
                 for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM memory_log WHERE doc_id != '' GROUP BY doc_id").fetchall()
@@ -3093,12 +3259,53 @@ class HarnessDB:
                 r["doc_id"]: int(r["c"])
                 for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM events WHERE doc_id != '' GROUP BY doc_id").fetchall()
             }
+            ent_counts = {
+                r["doc_id"]: int(r["c"])
+                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM entities GROUP BY doc_id").fetchall()
+            }
+            tag_counts = {
+                r["doc_id"]: int(r["c"])
+                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM document_tags WHERE status != 'rejected' GROUP BY doc_id").fetchall()
+            }
+            tbl_counts = {
+                r["doc_id"]: int(r["c"])
+                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM tables_data GROUP BY doc_id").fetchall()
+            }
+            todo_counts = {
+                r["doc_id"]: int(r["c"])
+                for r in conn.execute("SELECT doc_id, COUNT(*) AS c FROM todo_items WHERE doc_id != '' AND done = 0 GROUP BY doc_id").fetchall()
+            }
+
+            ent_tag_rows: list[sqlite3.Row] = []
+            tag_labels: dict[str, str] = {}
+            if include_entities and node_ids:
+                tag_labels = {
+                    r["tag_type"]: str(r["label"])
+                    for r in conn.execute("SELECT tag_type, label FROM tag_definitions").fetchall()
+                }
+                ph = ",".join("?" for _ in node_ids)
+                ent_tag_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT doc_id, tag_type, value, normalized_value
+                    FROM document_tags
+                    WHERE doc_id IN ({ph})
+                      AND status != 'rejected'
+                      AND tag_type IN (
+                        'inn', 'phone', 'email', 'iban', 'doc_number',
+                        'counterparty', 'organization', 'person',
+                        'case_number', 'tax_id_eu', 'cadastral_number', 'sku', 'project_code'
+                      )
+                    ORDER BY doc_id, tag_type
+                    """,
+                    list(node_ids),
+                ).fetchall()
 
         directed_types = {"supersedes", "has_attachment", "attachment_of"}
         seen: set[tuple[str, str, str, str]] = set()
         edges: list[dict[str, Any]] = []
         rel_types_all: set[str] = set()
         degree: dict[str, int] = {did: 0 for did in node_ids}
+        edge_breakdown: dict[str, int] = {}
 
         for r in rel_rows:
             src = r["source_doc_id"]
@@ -3107,7 +3314,11 @@ class HarnessDB:
                 continue
             rtype = str(r["relation_type"])
             sval = str(r["shared_value"] or "")
+            if rtype == "attachment_of":
+                src, dst, rtype = dst, src, "has_attachment"
             rel_types_all.add(rtype)
+            if hide_semantic and rtype == "semantic_similar":
+                continue
             if relation_type and rtype != relation_type:
                 continue
             if rtype in directed_types:
@@ -3122,6 +3333,8 @@ class HarnessDB:
             seen.add(key)
             degree[u] = degree.get(u, 0) + 1
             degree[v] = degree.get(v, 0) + 1
+            cat, rlabel = _classify_relation(rtype)
+            edge_breakdown[cat] = edge_breakdown.get(cat, 0) + 1
             edges.append(
                 {
                     "source": u,
@@ -3129,15 +3342,19 @@ class HarnessDB:
                     "source_filename": by_id[u]["filename"],
                     "target_filename": by_id[v]["filename"],
                     "relation_type": rtype,
+                    "relation_label": rlabel,
+                    "category": cat,
                     "shared_value": sval,
                     "directed": rtype in directed_types,
                     "confidence": float(r["confidence"]),
                 }
             )
 
-        nodes = [
+        nodes: list[dict[str, Any]] = [
             {
                 "id": r["doc_id"],
+                "node_type": "document",
+                "label": r["filename"],
                 "filename": r["filename"],
                 "topic": r["topic"],
                 "summary": r["summary"],
@@ -3149,15 +3366,139 @@ class HarnessDB:
                 "degree": degree.get(r["doc_id"], 0),
                 "memory_count": mem_counts.get(r["doc_id"], 0),
                 "event_count": ev_counts.get(r["doc_id"], 0),
+                "entity_count": ent_counts.get(r["doc_id"], 0),
+                "tag_count": tag_counts.get(r["doc_id"], 0),
+                "table_count": tbl_counts.get(r["doc_id"], 0),
+                "todo_count": todo_counts.get(r["doc_id"], 0),
             }
             for r in doc_rows
         ]
+
+        entity_nodes_count = 0
+        if include_entities and ent_tag_rows:
+            ent_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+            for er in ent_tag_rows:
+                ttype = str(er["tag_type"])
+                norm = str(er["normalized_value"] or "").strip()
+                val = str(er["value"] or "").strip()
+                if not norm or len(norm) < 3:
+                    continue
+                bucket = ent_buckets.setdefault(
+                    (ttype, norm),
+                    {"tag_type": ttype, "value": val, "norm": norm, "docs": []},
+                )
+                if er["doc_id"] not in bucket["docs"]:
+                    bucket["docs"].append(er["doc_id"])
+
+            # Prioritize shared entities (>= 2 docs) first, then key identifiers, up to 40 entity hubs
+            priority_types = {"inn": 0, "phone": 1, "doc_number": 2, "iban": 3, "email": 4, "counterparty": 5}
+            ranked_ents = sorted(
+                ent_buckets.values(),
+                key=lambda b: (-len(b["docs"]), priority_types.get(b["tag_type"], 9), b["value"]),
+            )[:40]
+            for b in ranked_ents:
+                ent_id = f"ent:{b['tag_type']}:{b['norm']}"
+                tlabel = tag_labels.get(b["tag_type"], b["tag_type"])
+                all_priv = all(by_id[did]["privacy_level"] == "local_only" for did in b["docs"] if did in by_id)
+                nodes.append(
+                    {
+                        "id": ent_id,
+                        "node_type": "entity",
+                        "label": f"{tlabel}: {b['value']}",
+                        "filename": b["value"],
+                        "topic": tlabel,
+                        "summary": f"Реквизит «{b['value']}» встречается в {len(b['docs'])} док.",
+                        "page_count": 0,
+                        "quality_tier": b["tag_type"],
+                        "is_active": True,
+                        "superseded_by": "",
+                        "privacy_level": "local_only" if all_priv else "standard",
+                        "degree": len(b["docs"]),
+                        "memory_count": 0,
+                        "event_count": 0,
+                        "entity_count": len(b["docs"]),
+                        "tag_count": len(b["docs"]),
+                        "table_count": 0,
+                        "todo_count": 0,
+                    }
+                )
+                entity_nodes_count += 1
+                for did in b["docs"]:
+                    edges.append(
+                        {
+                            "source": did,
+                            "target": ent_id,
+                            "source_filename": by_id[did]["filename"],
+                            "target_filename": b["value"],
+                            "relation_type": "entity_hub",
+                            "relation_label": tlabel,
+                            "category": "entity_hub",
+                            "shared_value": b["value"],
+                            "directed": False,
+                            "confidence": 1.0,
+                        }
+                    )
+                    edge_breakdown["entity_hub"] = edge_breakdown.get("entity_hub", 0) + 1
+
+        topic_nodes_count = 0
+        if include_topics and doc_rows:
+            topics_map: dict[str, list[dict[str, Any]]] = {}
+            for r in doc_rows:
+                topics_map.setdefault(str(r["topic"] or "Разное"), []).append(r)
+            for tname, tdocs in sorted(topics_map.items()):
+                tid = f"topic:{tname}"
+                all_priv = all(d["privacy_level"] == "local_only" for d in tdocs)
+                nodes.append(
+                    {
+                        "id": tid,
+                        "node_type": "topic",
+                        "label": tname,
+                        "filename": tname,
+                        "topic": tname,
+                        "summary": f"Тематический раздел: {len(tdocs)} док.",
+                        "page_count": sum(int(d["page_count"]) for d in tdocs),
+                        "quality_tier": "topic",
+                        "is_active": True,
+                        "superseded_by": "",
+                        "privacy_level": "local_only" if all_priv else "standard",
+                        "degree": len(tdocs),
+                        "memory_count": 0,
+                        "event_count": 0,
+                        "entity_count": 0,
+                        "tag_count": 0,
+                        "table_count": 0,
+                        "todo_count": 0,
+                    }
+                )
+                topic_nodes_count += 1
+                for d in tdocs:
+                    edges.append(
+                        {
+                            "source": d["doc_id"],
+                            "target": tid,
+                            "source_filename": d["filename"],
+                            "target_filename": tname,
+                            "relation_type": "topic_hub",
+                            "relation_label": "Раздел темы",
+                            "category": "topic_hub",
+                            "shared_value": tname,
+                            "directed": False,
+                            "confidence": 1.0,
+                        }
+                    )
+                    edge_breakdown["topic_hub"] = edge_breakdown.get("topic_hub", 0) + 1
+
         return {
             "nodes": nodes,
             "edges": edges,
             "relation_types": sorted(rel_types_all),
+            "edge_breakdown": edge_breakdown,
             "node_count": len(nodes),
+            "doc_node_count": len(doc_rows),
+            "entity_node_count": entity_nodes_count,
+            "topic_node_count": topic_nodes_count,
             "edge_count": len(edges),
+            "raw_relations_total": raw_relations_total,
         }
 
     def get_doc_paths_map(self, doc_ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -3247,3 +3588,374 @@ class HarnessDB:
             "kept_vlm_screenshots": kept_vlm,
             "freed_bytes": freed_bytes,
         }
+
+    # ------------------------------------------------------------------
+    # Notebooks & To-Do checklists (v2) with local_only privacy isolation
+    # ------------------------------------------------------------------
+
+    def add_todo(
+        self,
+        *,
+        title: str,
+        priority: str = "normal",
+        due_date: str = "",
+        topic: str = "Задачи",
+        notes: str = "",
+        doc_id: str = "",
+        notebook_id: int = 0,
+        privacy_level: str = "standard",
+        created_by: str = "user",
+        allow_local_only: bool = True,
+    ) -> dict[str, Any]:
+        clean_title = (title or "").strip()
+        if not clean_title:
+            raise ValueError("Название задачи не может быть пустым")
+        if priority not in {"low", "normal", "high"}:
+            priority = "normal"
+        if privacy_level not in {"standard", "local_only"}:
+            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        now = _utc_now()
+        final_privacy = privacy_level
+        clean_doc_id = (doc_id or "").strip()
+        nb_id = int(notebook_id or 0)
+        with self._connect() as conn:
+            if clean_doc_id:
+                d_row = conn.execute("SELECT privacy_level FROM documents WHERE doc_id = ?", (clean_doc_id,)).fetchone()
+                if d_row and d_row["privacy_level"] == "local_only":
+                    if not allow_local_only:
+                        return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
+                    final_privacy = "local_only"
+            if nb_id:
+                n_row = conn.execute("SELECT privacy_level FROM notebooks WHERE id = ?", (nb_id,)).fetchone()
+                if n_row and n_row["privacy_level"] == "local_only":
+                    if not allow_local_only:
+                        return {"ok": False, "blocked": True, "error": "Блокнот помечен как local_only."}
+                    final_privacy = "local_only"
+            if not allow_local_only and final_privacy == "local_only":
+                return {"ok": False, "blocked": True, "error": "Создание local_only задач запрещено в cloud-safe MCP."}
+
+            cur = conn.execute(
+                """
+                INSERT INTO todo_items
+                (title, done, priority, due_date, topic, notes, doc_id, notebook_id, privacy_level, created_by, completed_at, created_at, updated_at)
+                VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                """,
+                (
+                    clean_title,
+                    priority,
+                    (due_date or "").strip(),
+                    (topic or "Задачи").strip(),
+                    (notes or "").strip(),
+                    clean_doc_id,
+                    nb_id,
+                    final_privacy,
+                    created_by,
+                    now,
+                    now,
+                ),
+            )
+            todo_id = int(cur.lastrowid or 0)
+            conn.commit()
+            row = conn.execute(
+                """
+                SELECT t.*, COALESCE(d.filename, '') AS doc_filename
+                FROM todo_items t
+                LEFT JOIN documents d ON d.doc_id = t.doc_id
+                WHERE t.id = ?
+                """,
+                (todo_id,),
+            ).fetchone()
+        self.log_history(
+            event_type="todo_created",
+            doc_id=clean_doc_id,
+            actor=created_by,
+            privacy_level=final_privacy,
+            details={"todo_id": todo_id, "title": clean_title[:120]},
+        )
+        return dict(row) if row else {"id": todo_id, "title": clean_title, "done": 0}
+
+    def list_todos(
+        self,
+        *,
+        done: bool | None = None,
+        topic: str | None = None,
+        doc_id: str | None = None,
+        notebook_id: int | None = None,
+        privacy_level: str | None = None,
+        allow_local_only: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = """
+            SELECT t.*, COALESCE(d.filename, '') AS doc_filename, COALESCE(n.title, '') AS notebook_title
+            FROM todo_items t
+            LEFT JOIN documents d ON d.doc_id = t.doc_id
+            LEFT JOIN notebooks n ON n.id = t.notebook_id
+            WHERE 1=1
+        """
+        params: list[Any] = []
+        if done is not None:
+            sql += " AND t.done = ?"
+            params.append(1 if done else 0)
+        if topic:
+            sql += " AND t.topic = ?"
+            params.append(topic)
+        if doc_id:
+            sql += " AND t.doc_id = ?"
+            params.append(doc_id)
+        if notebook_id:
+            sql += " AND t.notebook_id = ?"
+            params.append(int(notebook_id))
+        if not allow_local_only:
+            sql += (
+                " AND COALESCE(t.privacy_level, 'standard') != 'local_only'"
+                " AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
+                " AND COALESCE(n.privacy_level, 'standard') != 'local_only'"
+            )
+        elif privacy_level in {"standard", "local_only"}:
+            sql += " AND COALESCE(t.privacy_level, 'standard') = ?"
+            params.append(privacy_level)
+        sql += " ORDER BY t.done ASC, CASE t.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, t.due_date ASC, t.updated_at DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def update_todo(
+        self,
+        todo_id: int,
+        *,
+        title: str | None = None,
+        done: bool | None = None,
+        priority: str | None = None,
+        due_date: str | None = None,
+        topic: str | None = None,
+        notes: str | None = None,
+        doc_id: str | None = None,
+        privacy_level: str | None = None,
+        actor: str = "user",
+        allow_local_only: bool = True,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM todo_items WHERE id = ?", (todo_id,)).fetchone()
+            if not row:
+                return {"ok": False, "error": f"Задача {todo_id} не найдена"}
+            if not allow_local_only and (
+                row["privacy_level"] == "local_only"
+                or (row["doc_id"] and self._is_doc_blocked(conn, row["doc_id"], False))
+            ):
+                return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
+
+            new_title = title.strip() if (title is not None and title.strip()) else row["title"]
+            new_done = (1 if done else 0) if done is not None else int(row["done"])
+            new_prio = priority if priority in {"low", "normal", "high"} else row["priority"]
+            new_due = due_date.strip() if due_date is not None else row["due_date"]
+            new_topic = (topic.strip() or "Задачи") if topic is not None else row["topic"]
+            new_notes = notes.strip() if notes is not None else row["notes"]
+            new_doc_id = doc_id.strip() if doc_id is not None else row["doc_id"]
+            new_priv = privacy_level if privacy_level in {"standard", "local_only"} else row["privacy_level"]
+            if new_doc_id and self._is_doc_blocked(conn, new_doc_id, False):
+                if not allow_local_only:
+                    return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
+                new_priv = "local_only"
+            completed_at = now if (new_done == 1 and int(row["done"]) == 0) else ("" if new_done == 0 else row["completed_at"])
+
+            conn.execute(
+                """
+                UPDATE todo_items
+                SET title = ?, done = ?, priority = ?, due_date = ?, topic = ?, notes = ?,
+                    doc_id = ?, privacy_level = ?, completed_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_title, new_done, new_prio, new_due, new_topic, new_notes, new_doc_id, new_priv, completed_at, now, todo_id),
+            )
+            conn.commit()
+            updated = conn.execute(
+                """
+                SELECT t.*, COALESCE(d.filename, '') AS doc_filename
+                FROM todo_items t
+                LEFT JOIN documents d ON d.doc_id = t.doc_id
+                WHERE t.id = ?
+                """,
+                (todo_id,),
+            ).fetchone()
+        self.log_history(
+            event_type="todo_updated",
+            doc_id=new_doc_id,
+            actor=actor,
+            privacy_level=new_priv,
+            details={"todo_id": todo_id, "done": bool(new_done)},
+        )
+        return {"ok": True, "todo": dict(updated) if updated else {}}
+
+    def delete_todo(self, todo_id: int, *, actor: str = "user", allow_local_only: bool = True) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT privacy_level, doc_id FROM todo_items WHERE id = ?", (todo_id,)).fetchone()
+            if not row:
+                return {"ok": False, "error": "Задача не найдена"}
+            if not allow_local_only and row["privacy_level"] == "local_only":
+                return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
+            conn.execute("DELETE FROM todo_items WHERE id = ?", (todo_id,))
+            conn.commit()
+        self.log_history(event_type="todo_deleted", actor=actor, details={"todo_id": todo_id})
+        return {"ok": True, "deleted": todo_id}
+
+    def save_notebook(
+        self,
+        *,
+        notebook_id: int | None = None,
+        title: str = "",
+        topic: str = "Заметки",
+        content: str = "",
+        append: bool = False,
+        doc_id: str = "",
+        pinned: bool | None = None,
+        privacy_level: str = "standard",
+        created_by: str = "user",
+        allow_local_only: bool = True,
+    ) -> dict[str, Any]:
+        if privacy_level not in {"standard", "local_only"}:
+            raise ValueError("privacy_level must be 'standard' or 'local_only'")
+        now = _utc_now()
+        clean_doc_id = (doc_id or "").strip()
+        with self._connect() as conn:
+            if notebook_id:
+                existing = conn.execute("SELECT * FROM notebooks WHERE id = ?", (int(notebook_id),)).fetchone()
+                if not existing:
+                    return {"ok": False, "error": f"Блокнот {notebook_id} не найден"}
+                if not allow_local_only and existing["privacy_level"] == "local_only":
+                    return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
+                new_title = title.strip() or existing["title"]
+                new_topic = topic.strip() or existing["topic"]
+                if append and content.strip():
+                    prev = existing["content"].rstrip()
+                    new_content = f"{prev}\n\n{content.strip()}" if prev else content.strip()
+                else:
+                    new_content = content if content != "" or not append else existing["content"]
+                new_doc = clean_doc_id if doc_id != "" else existing["doc_id"]
+                new_pinned = (1 if pinned else 0) if pinned is not None else int(existing["pinned"])
+                new_priv = privacy_level if privacy_level in {"standard", "local_only"} else existing["privacy_level"]
+                if new_doc and self._is_doc_blocked(conn, new_doc, False):
+                    if not allow_local_only:
+                        return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
+                    new_priv = "local_only"
+                conn.execute(
+                    """
+                    UPDATE notebooks
+                    SET title = ?, topic = ?, content = ?, doc_id = ?, pinned = ?, privacy_level = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_title, new_topic, new_content, new_doc, new_pinned, new_priv, now, int(notebook_id)),
+                )
+                conn.commit()
+                nb_id = int(notebook_id)
+                ev_type = "notebook_updated"
+            else:
+                clean_title = (title or "").strip() or "Новый блокнот"
+                final_priv = privacy_level
+                if clean_doc_id and self._is_doc_blocked(conn, clean_doc_id, False):
+                    if not allow_local_only:
+                        return {"ok": False, "blocked": True, "error": "Документ помечен как local_only."}
+                    final_priv = "local_only"
+                if not allow_local_only and final_priv == "local_only":
+                    return {"ok": False, "blocked": True, "error": "Создание local_only блокнотов запрещено в cloud-safe MCP."}
+                cur = conn.execute(
+                    """
+                    INSERT INTO notebooks
+                    (title, topic, content, doc_id, pinned, privacy_level, created_by, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_title,
+                        (topic or "Заметки").strip(),
+                        content or "",
+                        clean_doc_id,
+                        1 if pinned else 0,
+                        final_priv,
+                        created_by,
+                        now,
+                        now,
+                    ),
+                )
+                nb_id = int(cur.lastrowid or 0)
+                conn.commit()
+                ev_type = "notebook_created"
+                new_doc = clean_doc_id
+                new_priv = final_priv
+
+            row = conn.execute(
+                """
+                SELECT n.*, COALESCE(d.filename, '') AS doc_filename
+                FROM notebooks n
+                LEFT JOIN documents d ON d.doc_id = n.doc_id
+                WHERE n.id = ?
+                """,
+                (nb_id,),
+            ).fetchone()
+        self.log_history(event_type=ev_type, doc_id=new_doc, actor=created_by, privacy_level=new_priv, details={"notebook_id": nb_id})
+        return {"ok": True, "notebook": dict(row) if row else {}}
+
+    def list_notebooks(
+        self,
+        *,
+        topic: str | None = None,
+        doc_id: str | None = None,
+        query: str | None = None,
+        privacy_level: str | None = None,
+        allow_local_only: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = """
+            SELECT n.*, COALESCE(d.filename, '') AS doc_filename
+            FROM notebooks n
+            LEFT JOIN documents d ON d.doc_id = n.doc_id
+            WHERE 1=1
+        """
+        params: list[Any] = []
+        if topic:
+            sql += " AND n.topic = ?"
+            params.append(topic)
+        if doc_id:
+            sql += " AND n.doc_id = ?"
+            params.append(doc_id)
+        if query and query.strip():
+            q = f"%{query.strip().lower()}%"
+            sql += " AND (lower(n.title) LIKE ? OR lower(n.content) LIKE ?)"
+            params.extend([q, q])
+        if not allow_local_only:
+            sql += " AND COALESCE(n.privacy_level, 'standard') != 'local_only' AND COALESCE(d.privacy_level, 'standard') != 'local_only'"
+        elif privacy_level in {"standard", "local_only"}:
+            sql += " AND COALESCE(n.privacy_level, 'standard') = ?"
+            params.append(privacy_level)
+        sql += " ORDER BY n.pinned DESC, n.updated_at DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_notebook(self, notebook_id: int, *, allow_local_only: bool = True) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT n.*, COALESCE(d.filename, '') AS doc_filename
+                FROM notebooks n
+                LEFT JOIN documents d ON d.doc_id = n.doc_id
+                WHERE n.id = ?
+                """,
+                (int(notebook_id),),
+            ).fetchone()
+            if not row:
+                return None
+            if not allow_local_only and row["privacy_level"] == "local_only":
+                return {"blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
+            return dict(row)
+
+    def delete_notebook(self, notebook_id: int, *, actor: str = "user", allow_local_only: bool = True) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT privacy_level FROM notebooks WHERE id = ?", (int(notebook_id),)).fetchone()
+            if not row:
+                return {"ok": False, "error": "Блокнот не найден"}
+            if not allow_local_only and row["privacy_level"] == "local_only":
+                return {"ok": False, "blocked": True, "error": "Доступ заблокирован политикой приватности (local_only)."}
+            conn.execute("DELETE FROM notebooks WHERE id = ?", (int(notebook_id),))
+            conn.commit()
+        self.log_history(event_type="notebook_deleted", actor=actor, details={"notebook_id": notebook_id})
+        return {"ok": True, "deleted": notebook_id}

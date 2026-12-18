@@ -332,6 +332,202 @@ def sync_installation(cfg, *, offline: bool = False) -> dict[str, Any]:
     return verify_installation(cfg)
 
 
+def _git_run(args: list[str], cwd: Path, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def check_github_updates(cfg, *, fetch: bool = True) -> dict[str, Any]:
+    """Check current git commit/branch, schema version, and optional remote commits behind."""
+    from datetime import datetime, timezone
+    from src.db import SCHEMA_VERSION, HarnessDB
+
+    repo = cfg.root_dir
+    db = HarnessDB(cfg.db_path, embedding_dim=cfg.embedding_dimensions)
+    schema_ver = getattr(db, "schema_version", SCHEMA_VERSION)
+
+    cache_file = cfg.logs_dir / "update_check.json"
+    cached: dict[str, Any] = {}
+    if cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8") or "{}")
+        except Exception:
+            cached = {}
+
+    if not (repo / ".git").exists():
+        return {
+            "ok": True,
+            "has_git": False,
+            "has_remote": False,
+            "update_available": False,
+            "commits_behind": 0,
+            "changelog": [],
+            "schema_version": schema_ver,
+            "message": "Папка запущена без .git — автообновление через git недоступно.",
+        }
+
+    branch = _git_run(["rev-parse", "--abbrev-ref", "HEAD"], repo).stdout.strip() or "main"
+    commit = _git_run(["rev-parse", "--short", "HEAD"], repo).stdout.strip()
+    dirty_lines = [
+        ln for ln in _git_run(["status", "--porcelain", "--untracked-files=no"], repo).stdout.splitlines() if ln.strip()
+    ]
+    remote_url = _git_run(["remote", "get-url", "origin"], repo).stdout.strip()
+
+    if not remote_url:
+        res = {
+            "ok": True,
+            "has_git": True,
+            "has_remote": False,
+            "branch": branch,
+            "current_commit": commit,
+            "dirty_tracked": len(dirty_lines) > 0,
+            "update_available": False,
+            "commits_behind": 0,
+            "changelog": [],
+            "suggest_reanalyze": False,
+            "schema_version": schema_ver,
+            "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "message": "Remote origin не настроен (локальный репозиторий). Чтобы включить обновления, добавьте GitHub remote.",
+        }
+        cache_file.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        return res
+
+    fetch_ok = True
+    fetch_err = ""
+    if fetch:
+        try:
+            p = _git_run(["fetch", "--quiet", "origin", branch], repo, timeout=15)
+            if p.returncode != 0:
+                fetch_ok = False
+                fetch_err = (p.stderr or p.stdout or "git fetch failed").strip()
+        except Exception as exc:
+            fetch_ok = False
+            fetch_err = str(exc)
+    elif cached.get("checked_at"):
+        # Use cached remote info if within 24h and explicit fetch=False
+        try:
+            prev_dt = datetime.fromisoformat(str(cached["checked_at"]))
+            age_sec = (datetime.now(timezone.utc) - prev_dt).total_seconds()
+            if age_sec < 86400 and cached.get("current_commit") == commit:
+                return {**cached, "schema_version": schema_ver}
+        except Exception:
+            pass
+
+    behind_raw = _git_run(["rev-list", "--count", f"HEAD..origin/{branch}"], repo)
+    commits_behind = int(behind_raw.stdout.strip()) if behind_raw.returncode == 0 and behind_raw.stdout.strip().isdigit() else 0
+    changelog: list[str] = []
+    suggest_reanalyze = False
+    if commits_behind > 0:
+        log_out = _git_run(["log", "--oneline", "-n", "10", f"HEAD..origin/{branch}"], repo).stdout.splitlines()
+        changelog = [ln.strip() for ln in log_out if ln.strip()]
+        diff_files = _git_run(["diff", "--name-only", f"HEAD..origin/{branch}"], repo).stdout.splitlines()
+        suggest_reanalyze = any(f.strip() in {"src/parser.py", "src/db.py"} for f in diff_files)
+
+    res = {
+        "ok": fetch_ok,
+        "has_git": True,
+        "has_remote": True,
+        "remote_url": remote_url,
+        "branch": branch,
+        "current_commit": commit,
+        "dirty_tracked": len(dirty_lines) > 0,
+        "update_available": commits_behind > 0,
+        "commits_behind": commits_behind,
+        "changelog": changelog,
+        "suggest_reanalyze": suggest_reanalyze,
+        "schema_version": schema_ver,
+        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "error": fetch_err,
+        "message": (
+            f"Доступно обновлений: {commits_behind}"
+            if commits_behind > 0
+            else ("Установлена актуальная версия." if fetch_ok else f"Не удалось проверить GitHub: {fetch_err}")
+        ),
+    }
+    cache_file.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    return res
+
+
+def apply_safe_github_update(cfg) -> dict[str, Any]:
+    """Create hot SQLite backup first, fast-forward pull from GitHub if clean, run DB migrations and MCP config sync."""
+    from src.db import HarnessDB
+
+    db = HarnessDB(cfg.db_path, embedding_dim=cfg.embedding_dimensions)
+    passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+    backup_path = db.checkpoint_and_backup(
+        cfg.backups_dir,
+        keep_count=max(5, int(getattr(cfg, "backup_keep_count", 3))),
+        encrypt_passphrase=passphrase,
+    )
+
+    chk = check_github_updates(cfg, fetch=True)
+    if not chk.get("has_git") or not chk.get("has_remote"):
+        return {
+            "ok": True,
+            "updated": False,
+            "backup_path": str(backup_path),
+            "schema_version": chk.get("schema_version"),
+            "message": f"Создан резервный снимок БД ({backup_path.name}). " + str(chk.get("message", "")),
+        }
+
+    if chk.get("dirty_tracked"):
+        return {
+            "ok": False,
+            "updated": False,
+            "backup_path": str(backup_path),
+            "error": "В отслеживаемых файлах кода есть незакоммиченные изменения. Обновление остановлено для сохранности, бэкап БД создан.",
+        }
+
+    if int(chk.get("commits_behind") or 0) == 0:
+        generate_mcp_configs(cfg)
+        return {
+            "ok": True,
+            "updated": False,
+            "backup_path": str(backup_path),
+            "schema_version": getattr(db, "schema_version", 2),
+            "message": f"Уже установлена последняя версия. Бэкап БД сохранён: {backup_path.name}",
+        }
+
+    branch = str(chk.get("branch") or "main")
+    pull_proc = _git_run(["pull", "--ff-only", "origin", branch], cfg.root_dir, timeout=60)
+    if pull_proc.returncode != 0:
+        return {
+            "ok": False,
+            "updated": False,
+            "backup_path": str(backup_path),
+            "error": f"git pull --ff-only завершился ошибкой: {(pull_proc.stderr or pull_proc.stdout).strip()}",
+        }
+
+    # Re-run non-destructive schema migrations and MCP config generation
+    db_after = HarnessDB(cfg.db_path, embedding_dim=cfg.embedding_dimensions)
+    generate_mcp_configs(cfg)
+
+    frontend_rebuilt = False
+    npm_bin = shutil.which("npm")
+    fe_dir = cfg.root_dir / "frontend"
+    if npm_bin and (fe_dir / "package.json").is_file() and (fe_dir / "node_modules").is_dir():
+        bproc = subprocess.run([npm_bin, "run", "build"], cwd=str(fe_dir), capture_output=True, text=True, timeout=120, check=False)
+        frontend_rebuilt = bproc.returncode == 0
+
+    new_commit = _git_run(["rev-parse", "--short", "HEAD"], cfg.root_dir).stdout.strip()
+    return {
+        "ok": True,
+        "updated": True,
+        "new_commit": new_commit,
+        "backup_path": str(backup_path),
+        "schema_version": getattr(db_after, "schema_version", 2),
+        "frontend_rebuilt": frontend_rebuilt,
+        "suggest_reanalyze": bool(chk.get("suggest_reanalyze")),
+        "message": f"Обновлено до {new_commit}. Бэкап БД: {backup_path.name}. Все документы, память и задачи сохранены.",
+    }
+
+
 def main() -> None:
     from src.config import HarnessConfig
     from src.db import HarnessDB
@@ -345,6 +541,8 @@ def main() -> None:
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--doctor", action="store_true")
     ap.add_argument("--sync", action="store_true")
+    ap.add_argument("--check-update", action="store_true")
+    ap.add_argument("--apply-update", action="store_true")
     ap.add_argument("--prune-screenshots", action="store_true")
     args = ap.parse_args()
 
@@ -377,6 +575,14 @@ def main() -> None:
 
     if args.sync:
         _print(json.dumps(sync_installation(cfg, offline=args.offline), ensure_ascii=False, indent=2))
+        return
+
+    if args.check_update:
+        _print(json.dumps(check_github_updates(cfg, fetch=True), ensure_ascii=False, indent=2))
+        return
+
+    if args.apply_update:
+        _print(json.dumps(apply_safe_github_update(cfg), ensure_ascii=False, indent=2))
         return
 
     if args.mcp_configs and not (args.non_interactive or args.verify):

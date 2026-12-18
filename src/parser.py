@@ -31,6 +31,8 @@ SUPPORTED_EXTENSIONS = {
     ".md",
     ".csv",
     ".docx",
+    ".doc",
+    ".odt",
     ".xlsx",
     ".xls",
     ".rtf",
@@ -683,6 +685,24 @@ class DocumentParser:
             for idx, txt in enumerate(chunks, start=1):
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
 
+        elif ext == ".odt":
+            md_text = self._parse_odt(file_path)
+            chunks = self._split_text_pages(md_text, chars_per_page=3500)
+            if len(chunks) > self.max_pages:
+                chunks = chunks[: self.max_pages]
+                truncated = True
+            for idx, txt in enumerate(chunks, start=1):
+                pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+
+        elif ext == ".doc":
+            md_text = self._parse_doc(file_path)
+            chunks = self._split_text_pages(md_text, chars_per_page=3500)
+            if len(chunks) > self.max_pages:
+                chunks = chunks[: self.max_pages]
+                truncated = True
+            for idx, txt in enumerate(chunks, start=1):
+                pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+
         elif ext == ".xlsx":
             pages, truncated = self._parse_xlsx(file_path)
 
@@ -836,6 +856,138 @@ class DocumentParser:
                 if md_tbl:
                     blocks_md.append(md_tbl)
         return "\n\n".join(blocks_md)
+
+    @staticmethod
+    def _parse_odt(file_path: Path) -> str:
+        """Parse OpenDocument (.odt) paragraphs, headings, and tables via native ZIP/XML."""
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        with zipfile.ZipFile(file_path, "r") as zf:
+            if "content.xml" not in zf.namelist():
+                raise ValueError(f"Invalid ODT archive (missing content.xml): {file_path.name}")
+            root = ET.fromstring(zf.read("content.xml"))
+
+        def _local_tag(tag: str) -> str:
+            return tag.split("}", 1)[1] if "}" in tag else tag
+
+        body = None
+        for el in root.iter():
+            if _local_tag(el.tag) == "text":
+                body = el
+                break
+        if body is None:
+            return ""
+
+        blocks_md: list[str] = []
+        for child in body:
+            lt = _local_tag(child.tag)
+            if lt == "h":
+                txt = " ".join("".join(child.itertext()).split()).strip()
+                if txt:
+                    lvl_raw = next((v for k, v in child.attrib.items() if k.endswith("outline-level")), "1")
+                    lvl = min(4, max(1, int(lvl_raw))) if str(lvl_raw).isdigit() else 1
+                    blocks_md.append(f"{'#' * lvl} {txt}")
+            elif lt == "p":
+                txt = " ".join("".join(child.itertext()).split()).strip()
+                if txt:
+                    blocks_md.append(txt)
+            elif lt == "table":
+                rows: list[list[str]] = []
+                for tr in child:
+                    if _local_tag(tr.tag) != "table-row":
+                        continue
+                    row_cells: list[str] = []
+                    for tc in tr:
+                        if _local_tag(tc.tag) != "table-cell":
+                            continue
+                        cell_txt = " ".join("".join(tc.itertext()).split()).strip()
+                        row_cells.append(cell_txt)
+                    if any(row_cells):
+                        rows.append(row_cells)
+                md_tbl = _rows_to_markdown_table(rows)
+                if md_tbl:
+                    blocks_md.append(md_tbl)
+            elif lt == "list":
+                for item in child:
+                    txt = " ".join("".join(item.itertext()).split()).strip()
+                    if txt:
+                        blocks_md.append(f"- {txt}")
+        return "\n\n".join(blocks_md)
+
+    @classmethod
+    def _parse_doc(cls, file_path: Path) -> str:
+        """Parse legacy .doc via RTF/ZIP signature check, macOS textutil, antiword/LibreOffice, or OLE2 text fallback."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        head = file_path.read_bytes()
+        if not head:
+            raise ValueError(f"Empty .doc file: {file_path.name}")
+        if head.lstrip().startswith(b"{\\rtf"):
+            return cls._parse_rtf(file_path)
+        if head.startswith(b"PK\x03\x04"):
+            return cls._parse_docx(file_path)
+
+        is_ole2 = head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+
+        # 1. macOS built-in textutil
+        textutil_bin = shutil.which("textutil")
+        if textutil_bin and is_ole2:
+            proc = subprocess.run(
+                [textutil_bin, "-convert", "txt", "-stdout", str(file_path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+
+        # 2. antiword / catdoc (Linux/macOS)
+        for tool in ("antiword", "catdoc"):
+            tbin = shutil.which(tool)
+            if tbin and is_ole2:
+                proc = subprocess.run(
+                    [tbin, str(file_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return proc.stdout.strip()
+
+        # 3. LibreOffice headless fallback
+        lo_bin = shutil.which("libreoffice") or shutil.which("soffice")
+        if lo_bin and is_ole2:
+            with tempfile.TemporaryDirectory(prefix="docvault_doc_") as td:
+                proc = subprocess.run(
+                    [lo_bin, "--headless", "--convert-to", "txt:Text", "--outdir", td, str(file_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                )
+                out_txt = Path(td) / f"{file_path.stem}.txt"
+                if proc.returncode == 0 and out_txt.is_file():
+                    content = out_txt.read_text(encoding="utf-8", errors="replace").strip()
+                    if content:
+                        return content
+
+        # 4. Pure-Python OLE2 readable segment extractor (UTF-16LE + UTF-8/CP1251)
+        if not is_ole2:
+            raise ValueError(f"Unsupported or corrupted .doc binary file: {file_path.name}")
+        u16_chunks = re.findall(rb"(?:[\x20-\x7e\r\n\t]\x00|[\x00-\xff]\x04){8,}", head)
+        parts = [c.decode("utf-16-le", errors="ignore").strip() for c in u16_chunks]
+        parts = [p for p in parts if len(p) >= 4]
+        if not parts:
+            parts = [s.decode("cp1251", errors="ignore").strip() for s in re.findall(rb"[\x20-\x7e\xc0-\xff]{12,}", head)]
+        text = "\n\n".join(p for p in parts if p)
+        if not text.strip():
+            raise ValueError(f"No readable text extracted from .doc: {file_path.name}")
+        return text
 
     def _parse_xlsx(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
         import openpyxl

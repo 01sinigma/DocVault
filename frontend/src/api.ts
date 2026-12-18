@@ -41,3 +41,24 @@ export async function apiUpload(file: File, topic = '', privacyLevel: 'standard'
   }
   return res.json();
 }
+
+export async function apiDownloadZip(docIds: string[], topic = '', includeMarkdown = true): Promise<void> {
+  const res = await fetch('/api/documents/download-zip', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ doc_ids: docIds, topic, include_markdown: includeMarkdown }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`${res.status} ${res.statusText}: ${text}`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'docvault_export.zip';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}

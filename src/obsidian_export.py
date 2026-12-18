@@ -38,7 +38,8 @@ def export_obsidian_vault(
     docs_dir = vault_dir / "Documents"
     entities_dir = vault_dir / "Entities"
     memory_dir = vault_dir / "Memory"
-    for d_sub in (topics_dir, docs_dir, entities_dir, memory_dir):
+    notebooks_dir = vault_dir / "Notebooks"
+    for d_sub in (topics_dir, docs_dir, entities_dir, memory_dir, notebooks_dir):
         d_sub.mkdir(parents=True, exist_ok=True)
         for old_md in d_sub.glob("*.md"):
             old_md.unlink(missing_ok=True)
@@ -202,6 +203,63 @@ def export_obsidian_vault(
         (memory_dir / f"{m_slug}.md").write_text(mem_text, encoding="utf-8")
         memory_lines.append(f"- [[Memory/{m_slug}|{m_topic}]] — **{len(m_items)}** фактов")
 
+    # Export notebooks (Notebooks/) and checklists (01_Checklists_Todos.md)
+    notebooks = db.list_notebooks(limit=500, allow_local_only=allow_local_only)
+    todos = db.list_todos(limit=1000, allow_local_only=allow_local_only)
+    todos_by_nb: dict[int, list[dict[str, Any]]] = {}
+    for t in todos:
+        nb_id = int(t.get("notebook_id") or 0)
+        if nb_id:
+            todos_by_nb.setdefault(nb_id, []).append(t)
+
+    notebook_lines: list[str] = []
+    for nb in notebooks:
+        nb_slug = _safe_note_name(f"{nb['id']}_{nb['title']}")[:80]
+        did = str(nb.get("doc_id") or "")
+        doc_link = f"\n**Документ:** [[Documents/{stems[did]}|{nb.get('doc_filename') or did}]]\n" if did and did in stems else ""
+        nb_todos = todos_by_nb.get(int(nb["id"]), [])
+        todo_lines = [
+            f"- [{'x' if t['done'] else ' '}] {t['title']}" + (f" (до {t['due_date']})" if t.get("due_date") else "")
+            for t in nb_todos
+        ]
+        nb_text = "\n".join(
+            [
+                "---",
+                "type: notebook",
+                f"topic: \"{nb.get('topic', 'Заметки')}\"",
+                f"privacy_level: \"{nb.get('privacy_level', 'standard')}\"",
+                "tags: [notebook]",
+                "---",
+                f"# {nb['title']}",
+                doc_link,
+                str(nb.get("content") or "").strip(),
+                *(["", "## Задачи блокнота", *todo_lines] if todo_lines else []),
+            ]
+        )
+        (notebooks_dir / f"{nb_slug}.md").write_text(nb_text, encoding="utf-8")
+        notebook_lines.append(f"- [[Notebooks/{nb_slug}|{nb['title']}]] ({nb.get('topic', 'Заметки')})")
+        if doc_link:
+            links_written += 1
+
+    todo_md_lines = [
+        "---",
+        "type: checklists",
+        "tags: [todos]",
+        "---",
+        "# Чек-листы и задачи (DocVault)",
+        "",
+    ]
+    if todos:
+        for t in todos:
+            mark = "x" if t["done"] else " "
+            did = str(t.get("doc_id") or "")
+            dlink = f" — [[Documents/{stems[did]}|{t.get('doc_filename') or did}]]" if did and did in stems else ""
+            due = f" (срок: {t['due_date']})" if t.get("due_date") else ""
+            todo_md_lines.append(f"- [{mark}] **{t['title']}**{due} · `{t.get('topic', 'Задачи')}`{dlink}")
+    else:
+        todo_md_lines.append("- Задач пока нет.")
+    (vault_dir / "01_Checklists_Todos.md").write_text("\n".join(todo_md_lines), encoding="utf-8")
+
     index_text = "\n".join(
         [
             "---",
@@ -214,10 +272,15 @@ def export_obsidian_vault(
             f"- Тематических разделов: **{len(by_topic)}**",
             f"- Хабов сущностей (Entities): **{entities_exported}**",
             f"- Фактов памяти из диалогов (Memory): **{memories_exported}**",
+            f"- Блокнотов: **{len(notebooks)}** | Задач: **{len(todos)}**",
             f"- Связей в графе: **{links_written}**",
             "",
             "## Разделы",
             *(topic_lines or ["- Пока нет документов в архиве."]),
+            "",
+            "## Блокноты и чек-листы",
+            "- [[01_Checklists_Todos|Все задачи и чек-листы]]",
+            *(notebook_lines or ["- Блокнотов пока нет."]),
             "",
             "## Память и решения из диалогов",
             *(memory_lines or ["- Пока нет сохранённых фактов памяти."]),

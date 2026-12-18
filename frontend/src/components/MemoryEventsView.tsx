@@ -1,19 +1,21 @@
 import { useState } from 'react';
 import { Calendar, Check, Edit2, FileText, Lock, Plus, Trash2 } from 'lucide-react';
 import { apiDelete, apiPost } from '../api';
-import type { EventItem, MemoryItem } from '../types';
+import type { DocumentSummary, EventItem, MemoryItem } from '../types';
 
 interface Props {
   memories: MemoryItem[];
   events: EventItem[];
+  documents: DocumentSummary[];
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
   notify: (msg: string, isErr?: boolean) => void;
 }
 
-export function MemoryEventsView({ memories, events, onOpenDoc, onRefresh, notify }: Props) {
+export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRefresh, notify }: Props) {
   const [memTopic, setMemTopic] = useState('Заметки');
   const [memFact, setMemFact] = useState('');
+  const [memDocId, setMemDocId] = useState('');
   const [memPrivacy, setMemPrivacy] = useState<'standard' | 'local_only'>('standard');
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editFact, setEditFact] = useState('');
@@ -21,6 +23,7 @@ export function MemoryEventsView({ memories, events, onOpenDoc, onRefresh, notif
   const [evTitle, setEvTitle] = useState('');
   const [evDate, setEvDate] = useState('');
   const [evCategory, setEvCategory] = useState('meeting');
+  const [evDocId, setEvDocId] = useState('');
   const [evNotes, setEvNotes] = useState('');
   const [evPrivacy, setEvPrivacy] = useState<'standard' | 'local_only'>('standard');
 
@@ -28,8 +31,14 @@ export function MemoryEventsView({ memories, events, onOpenDoc, onRefresh, notif
     e.preventDefault();
     if (!memFact.trim()) return;
     try {
-      await apiPost('/api/memory', { topic: memTopic.trim() || 'Заметки', fact: memFact.trim(), privacy_level: memPrivacy });
+      await apiPost('/api/memory', {
+        topic: memTopic.trim() || 'Заметки',
+        fact: memFact.trim(),
+        doc_id: memDocId,
+        privacy_level: memPrivacy,
+      });
       setMemFact('');
+      setMemDocId('');
       notify('Факт сохранён в память');
       await onRefresh();
     } catch (err) {
@@ -67,11 +76,13 @@ export function MemoryEventsView({ memories, events, onOpenDoc, onRefresh, notif
         title: evTitle.trim(),
         event_date: evDate.trim(),
         category: evCategory,
+        doc_id: evDocId,
         notes: evNotes.trim(),
         privacy_level: evPrivacy,
       });
       setEvTitle('');
       setEvNotes('');
+      setEvDocId('');
       notify('Событие добавлено');
       await onRefresh();
     } catch (err) {
@@ -125,6 +136,17 @@ export function MemoryEventsView({ memories, events, onOpenDoc, onRefresh, notif
             className="w-full rounded-lg border px-3 py-2 text-sm"
             style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
           />
+          <select
+            value={memDocId}
+            onChange={(e) => setMemDocId(e.target.value)}
+            className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+          >
+            <option value="">Без привязки к документу</option>
+            {documents.map((d) => (
+              <option key={d.doc_id} value={d.doc_id}>{d.filename}</option>
+            ))}
+          </select>
           <button
             type="submit"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-white cursor-pointer"
@@ -278,6 +300,17 @@ export function MemoryEventsView({ memories, events, onOpenDoc, onRefresh, notif
             className="w-full rounded-lg border px-3 py-1.5 text-sm"
             style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
           />
+          <select
+            value={evDocId}
+            onChange={(e) => setEvDocId(e.target.value)}
+            className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
+          >
+            <option value="">Без привязки к документу</option>
+            {documents.map((d) => (
+              <option key={d.doc_id} value={d.doc_id}>{d.filename}</option>
+            ))}
+          </select>
           <button
             type="submit"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-white cursor-pointer"

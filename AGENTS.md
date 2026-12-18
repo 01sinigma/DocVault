@@ -4,10 +4,10 @@
 
 ## 1. Архитектура и роль агента
 
-- Локальный харнес отвечает за CPU-парсинг (`LiteParse OCRia-nano`, `.docx`, `.xlsx`, `.xls`, `.rtf`, `.eml`, `.zip`), извлечение таблиц и Regex-реквизитов, гибридные индексы (`SQLite FTS5 + trigram + sqlite-vec + bge-reranker`), граф связей, версионность, память и события в `data/db/harness.db`.
+- Локальный харнес отвечает за CPU-парсинг (`LiteParse OCRia-nano`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.rtf`, `.eml`, `.zip`), извлечение таблиц и Regex-реквизитов, гибридные индексы (`SQLite FTS5 + trigram + sqlite-vec + bge-reranker`), граф связей, версионность, память, блокноты, задачи и события в `data/db/harness.db`.
 - Встроенной локальной LLM нет: глубокий анализ, классификацию, ответы и поиск выполняет **подключённый внешний агент через MCP** (`src/mcp_server.py`).
 
-## 2. Обязательный протокол работы по MCP (20 инструментов)
+## 2. Обязательный протокол работы по MCP (22 инструмента)
 
 1. **Начало сессии:** вызови `get_harness_status()`, `scan_inboxes_now()` и `get_daily_brief()`.
 2. **Непроверенные документы:** проверь `list_documents(needs_review_only=True)` → прочитай `get_document_passport(doc_id)`, `get_document_markdown(doc_id)` и `get_document_tables(doc_id)` → сохрани итог через `update_document_analysis()` (статус повышается с `raw:no_llm` до `high:external_agent`, файл переименовывается и переносится в папку темы).
@@ -19,7 +19,7 @@
    - Связи по общим реквизитам, вложениям и `[[wikilinks]]` → `get_graph_context(doc_id)`.
    - Версии документов → `mark_document_superseded(old_doc_id, new_doc_id)`.
 5. **Evidence-First:** каждый факт, дата, сумма или реквизит в ответе пользователю обязан опираться на объект `evidence` (`doc_id`, страница, цитата, `web_ui_url` вида `/?doc=...&page=N`).
-6. **Живая память и события:** важные решения, контакты, диагнозы и дедлайны сохраняй сразу по ходу диалога через `memory_save(topic, fact, doc_id)` и `add_event(...)`, а перед поиском проверяй `memory_search()`.
+6. **Живая память, блокноты, задачи и события:** важные решения, контакты, диагнозы и дедлайны сохраняй сразу по ходу диалога через `memory_save(topic, fact, doc_id)`, `add_event(...)`, `manage_notebooks(...)` и `manage_todos(...)`, а перед поиском проверяй `memory_search()`.
 7. **Obsidian:** при необходимости обнови граф через `export_obsidian_vault()`.
 
 ## 3. Политика приватности и безопасности

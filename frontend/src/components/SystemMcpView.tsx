@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Database, Download, FolderGit2, Shield, Terminal } from 'lucide-react';
+import { CheckCircle2, Copy, Database, Download, FolderGit2, RefreshCw, Shield, Terminal } from 'lucide-react';
 import { apiGet, apiPost } from '../api';
-import type { HistoryItem, StatusResponse } from '../types';
+import type { HistoryItem, StatusResponse, UpdateCheckReport } from '../types';
 
 interface ConnectInfo {
   root_dir: string;
@@ -33,19 +33,65 @@ export function SystemMcpView({ status, onRefresh, notify }: Props) {
   const [connectInfo, setConnectInfo] = useState<ConnectInfo | null>(null);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckReport | null>(null);
+  const [busyUpdate, setBusyUpdate] = useState(false);
 
   async function loadAll() {
     try {
-      const [ci, doc, hist] = await Promise.all([
+      const [ci, doc, hist, upd] = await Promise.all([
         apiGet<ConnectInfo>('/api/connect-info'),
         apiGet<DoctorReport>('/api/doctor'),
         apiGet<HistoryItem[]>('/api/history'),
+        apiGet<UpdateCheckReport>('/api/system/update-check'),
       ]);
       setConnectInfo(ci);
       setDoctor(doc);
       setHistory(hist);
+      setUpdateInfo(upd);
     } catch (err) {
       notify(String(err), true);
+    }
+  }
+
+  async function checkUpdatesNow() {
+    setBusyUpdate(true);
+    try {
+      const res = await apiGet<UpdateCheckReport>('/api/system/update-check?fetch=1');
+      setUpdateInfo(res);
+      notify(res.message || 'Проверка обновлений завершена');
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setBusyUpdate(false);
+    }
+  }
+
+  async function applySafeUpdate() {
+    setBusyUpdate(true);
+    try {
+      const res = await apiPost<{ ok: boolean; message?: string; error?: string }>('/api/system/update-apply');
+      if (!res.ok && res.error) notify(res.error, true);
+      else notify(res.message || 'Обновление выполнено с резервной копией БД');
+      await loadAll();
+      await onRefresh();
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setBusyUpdate(false);
+    }
+  }
+
+  async function reanalyzeEntities() {
+    setBusyUpdate(true);
+    try {
+      const res = await apiPost<{ ok: boolean; tags?: { documents_checked: number; added: number } }>('/api/system/reanalyze');
+      notify(`Перепроверено документов: ${res.tags?.documents_checked ?? 0}, новых тегов: ${res.tags?.added ?? 0}`);
+      await loadAll();
+      await onRefresh();
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setBusyUpdate(false);
     }
   }
 
@@ -204,6 +250,55 @@ export function SystemMcpView({ status, onRefresh, notify }: Props) {
           </div>
         </section>
       </div>
+
+      {/* GitHub Safe Updates & Non-Destructive Reanalysis */}
+      <section className="rounded-xl border p-4 space-y-3" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-semibold inline-flex items-center gap-2">
+            <RefreshCw className="w-4 h-4" />
+            Обновления GitHub и миграции БД
+          </h2>
+          <div className="text-xs flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
+            <span>Схема БД: v{updateInfo?.schema_version ?? status?.stats.schema_version ?? 2}</span>
+            {updateInfo?.current_commit && <span>· Коммит: <code>{updateInfo.current_commit}</code></span>}
+            {updateInfo?.branch && <span>({updateInfo.branch})</span>}
+          </div>
+        </div>
+        {updateInfo?.message && (
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>{updateInfo.message}</p>
+        )}
+        {updateInfo?.changelog && updateInfo.changelog.length > 0 && (
+          <pre className="p-2.5 rounded-lg border text-xs overflow-x-auto" style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}>
+            {updateInfo.changelog.join('\n')}
+          </pre>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={checkUpdatesNow}
+            disabled={busyUpdate}
+            className="px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
+            style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
+          >
+            Проверить обновления
+          </button>
+          <button
+            onClick={applySafeUpdate}
+            disabled={busyUpdate}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer"
+            style={{ background: 'var(--accent)' }}
+          >
+            Безопасно обновить с бэкапом
+          </button>
+          <button
+            onClick={reanalyzeEntities}
+            disabled={busyUpdate}
+            className="px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
+            style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)', color: 'var(--text)' }}
+          >
+            Перепроверить сущности на старых файлах
+          </button>
+        </div>
+      </section>
 
       {/* MCP Config Snippets */}
       {connectInfo && (

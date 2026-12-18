@@ -154,6 +154,53 @@ class QuickNoteRequest(BaseModel):
     privacy_level: str = "standard"
 
 
+class TodoCreateRequest(BaseModel):
+    title: str
+    priority: str = "normal"
+    due_date: str = ""
+    topic: str = "Задачи"
+    notes: str = ""
+    doc_id: str = ""
+    notebook_id: int = 0
+    privacy_level: str = "standard"
+
+
+class TodoUpdateRequest(BaseModel):
+    title: str | None = None
+    done: bool | None = None
+    priority: str | None = None
+    due_date: str | None = None
+    topic: str | None = None
+    notes: str | None = None
+    doc_id: str | None = None
+    privacy_level: str | None = None
+
+
+class NotebookCreateRequest(BaseModel):
+    title: str
+    topic: str = "Заметки"
+    content: str = ""
+    doc_id: str = ""
+    pinned: bool = False
+    privacy_level: str = "standard"
+
+
+class NotebookUpdateRequest(BaseModel):
+    title: str | None = None
+    topic: str | None = None
+    content: str | None = None
+    append: bool = False
+    doc_id: str | None = None
+    pinned: bool | None = None
+    privacy_level: str | None = None
+
+
+class DownloadZipRequest(BaseModel):
+    doc_ids: list[str] = Field(default_factory=list)
+    topic: str = ""
+    include_markdown: bool = True
+
+
 def _get_embedder(cfg: HarnessConfig) -> LocalEmbedder:
     key = (cfg.embedding_model_name, str(cfg.embedder_cache_dir), id(LocalEmbedder))
     emb = _EMBEDDER_CACHE.get(key)
@@ -341,6 +388,90 @@ def api_document_original(doc_id: str, inline: int = Query(default=0)) -> FileRe
     dl_name = passport.get("original_filename") or passport["filename"]
     disp = "inline" if inline else "attachment"
     return FileResponse(path=str(abs_path), filename=dl_name, content_disposition_type=disp)
+
+
+@app.get("/api/documents/{doc_id}/download")
+def api_document_download(doc_id: str, kind: str = Query(default="original")) -> Response:
+    from urllib.parse import quote
+
+    cfg, db, _ = _runtime()
+    passport = db.get_document_passport(doc_id, allow_local_only=True)
+    if not passport:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    if kind == "markdown":
+        full_md = _read_doc_markdown_text(cfg, db, passport)
+        stem = Path(passport.get("original_filename") or passport["filename"] or doc_id).stem
+        dl_name = f"{stem}.md"
+        return Response(
+            content=full_md.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(dl_name)}"},
+        )
+
+    cand_paths = (
+        [str(passport.get("archive_path") or ""), str(passport.get("original_path") or "")]
+        if kind == "archive"
+        else [str(passport.get("original_path") or ""), str(passport.get("archive_path") or "")]
+    )
+    abs_path: Path | None = None
+    for rel in cand_paths:
+        if not rel:
+            continue
+        p = resolve_path(rel, cfg.root_dir).resolve()
+        if p.is_relative_to(cfg.root_dir.resolve()) and p.is_file():
+            abs_path = p
+            break
+    if abs_path is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    dl_name = passport["filename"] if kind == "archive" else (passport.get("original_filename") or passport["filename"])
+    return FileResponse(path=str(abs_path), filename=dl_name, content_disposition_type="attachment")
+
+
+@app.post("/api/documents/download-zip")
+def api_documents_download_zip(req: DownloadZipRequest) -> Response:
+    import zipfile
+
+    cfg, db, _ = _runtime()
+    docs = db.list_documents(topic=req.topic.strip() or None, limit=500, allow_local_only=True)
+    if req.doc_ids:
+        wanted = set(req.doc_ids)
+        docs = [d for d in docs if d["doc_id"] in wanted]
+    if not docs:
+        raise HTTPException(status_code=404, detail="Нет документов для архива")
+
+    buf = io.BytesIO()
+    used_names: set[str] = set()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for d in docs:
+            did = d["doc_id"]
+            passport = db.get_document_passport(did, allow_local_only=True)
+            if not passport:
+                continue
+            src_abs: Path | None = None
+            for rel in (str(passport.get("archive_path") or ""), str(passport.get("original_path") or "")):
+                if not rel:
+                    continue
+                p = resolve_path(rel, cfg.root_dir).resolve()
+                if p.is_relative_to(cfg.root_dir.resolve()) and p.is_file():
+                    src_abs = p
+                    break
+            topic_dir = str(passport.get("topic") or "Разное").replace("/", "_")
+            if src_abs is not None:
+                arc_name = f"{topic_dir}/{src_abs.name}"
+                if arc_name in used_names:
+                    arc_name = f"{topic_dir}/{did[:8]}_{src_abs.name}"
+                used_names.add(arc_name)
+                zf.write(src_abs, arcname=arc_name)
+            if req.include_markdown:
+                md_txt = _read_doc_markdown_text(cfg, db, passport)
+                md_arc = f"{topic_dir}/markdown/{Path(passport['filename']).stem}_{did[:6]}.md"
+                zf.writestr(md_arc, md_txt.encode("utf-8"))
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="docvault_export.zip"'},
+    )
 
 
 @app.post("/api/documents/{doc_id}/metadata")
@@ -967,12 +1098,20 @@ def api_integrity() -> dict[str, Any]:
 def api_graph(
     topic: str | None = Query(default=None),
     relation_type: str | None = Query(default=None),
+    include_entities: bool = Query(default=False),
+    include_topics: bool = Query(default=False),
+    hide_semantic: bool = Query(default=False),
+    limit_nodes: int = Query(default=120),
 ) -> dict[str, Any]:
     _, db, _ = _runtime()
     return db.get_graph_data(
         topic=topic or None,
         relation_type=relation_type or None,
         allow_local_only=True,
+        limit_nodes=max(10, min(500, int(limit_nodes))),
+        include_entities=include_entities,
+        include_topics=include_topics,
+        hide_semantic=hide_semantic,
     )
 
 
@@ -1124,6 +1263,217 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
 def api_brief(days_ahead: int = Query(default=14)) -> dict[str, Any]:
     _, db, _ = _runtime()
     return db.get_daily_brief(days_ahead=days_ahead, allow_local_only=True)
+
+
+@app.get("/api/todos")
+def api_list_todos(
+    done: int | None = Query(default=None),
+    topic: str | None = Query(default=None),
+    doc_id: str | None = Query(default=None),
+    notebook_id: int | None = Query(default=None),
+    privacy: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    _, db, _ = _runtime()
+    done_flag = None if done is None else bool(done)
+    priv = privacy if privacy in {"standard", "local_only"} else None
+    return db.list_todos(
+        done=done_flag,
+        topic=topic or None,
+        doc_id=doc_id or None,
+        notebook_id=notebook_id,
+        privacy_level=priv,
+        allow_local_only=True,
+        limit=300,
+    )
+
+
+@app.post("/api/todos")
+def api_add_todo(req: TodoCreateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    priv = "local_only" if req.privacy_level == "local_only" else "standard"
+    try:
+        todo = db.add_todo(
+            title=req.title,
+            priority=req.priority,
+            due_date=req.due_date,
+            topic=req.topic,
+            notes=req.notes,
+            doc_id=req.doc_id,
+            notebook_id=req.notebook_id,
+            privacy_level=priv,
+            created_by="web_ui_user",
+            allow_local_only=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
+    _seal(cfg)
+    return {"ok": True, "todo": todo}
+
+
+@app.post("/api/todos/{todo_id}")
+def api_update_todo(todo_id: int, req: TodoUpdateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    try:
+        res = db.update_todo(
+            todo_id,
+            title=req.title,
+            done=req.done,
+            priority=req.priority,
+            due_date=req.due_date,
+            topic=req.topic,
+            notes=req.notes,
+            doc_id=req.doc_id,
+            privacy_level=req.privacy_level,
+            actor="web_ui_user",
+            allow_local_only=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Todo not found"))
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
+    _seal(cfg)
+    return res
+
+
+@app.delete("/api/todos/{todo_id}")
+def api_delete_todo(todo_id: int) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.delete_todo(todo_id, actor="web_ui_user", allow_local_only=True)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Todo not found"))
+    _seal(cfg)
+    return res
+
+
+@app.get("/api/notebooks")
+def api_list_notebooks(
+    topic: str | None = Query(default=None),
+    doc_id: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    privacy: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    _, db, _ = _runtime()
+    priv = privacy if privacy in {"standard", "local_only"} else None
+    return db.list_notebooks(
+        topic=topic or None,
+        doc_id=doc_id or None,
+        query=q or None,
+        privacy_level=priv,
+        allow_local_only=True,
+        limit=200,
+    )
+
+
+@app.post("/api/notebooks")
+def api_create_notebook(req: NotebookCreateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    priv = "local_only" if req.privacy_level == "local_only" else "standard"
+    try:
+        res = db.save_notebook(
+            title=req.title,
+            topic=req.topic,
+            content=req.content,
+            doc_id=req.doc_id,
+            pinned=req.pinned,
+            privacy_level=priv,
+            created_by="web_ui_user",
+            allow_local_only=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
+    _seal(cfg)
+    return res
+
+
+@app.post("/api/notebooks/{notebook_id}")
+def api_update_notebook(notebook_id: int, req: NotebookUpdateRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    try:
+        res = db.save_notebook(
+            notebook_id=notebook_id,
+            title=req.title or "",
+            topic=req.topic or "Заметки",
+            content=req.content if req.content is not None else "",
+            append=req.append,
+            doc_id=req.doc_id if req.doc_id is not None else "",
+            pinned=req.pinned,
+            privacy_level=req.privacy_level or "standard",
+            created_by="web_ui_user",
+            allow_local_only=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Notebook not found"))
+    if cfg.auto_export_obsidian:
+        try:
+            run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            pass
+    _seal(cfg)
+    return res
+
+
+@app.delete("/api/notebooks/{notebook_id}")
+def api_delete_notebook(notebook_id: int) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.delete_notebook(notebook_id, actor="web_ui_user", allow_local_only=True)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Notebook not found"))
+    _seal(cfg)
+    return res
+
+
+@app.get("/api/system/update-check")
+def api_system_update_check(fetch: int = Query(default=0)) -> dict[str, Any]:
+    cfg, _, _ = _runtime()
+    import setup as harness_setup
+
+    return harness_setup.check_github_updates(cfg, fetch=bool(fetch))
+
+
+@app.post("/api/system/update-apply")
+def api_system_update_apply() -> dict[str, Any]:
+    cfg, _, _ = _runtime()
+    import setup as harness_setup
+
+    res = harness_setup.apply_safe_github_update(cfg)
+    log_event(cfg.logs_dir, "web_ui", "system_update_apply", {"ok": res.get("ok"), "updated": res.get("updated")})
+    return res
+
+
+@app.post("/api/system/reanalyze")
+def api_system_reanalyze() -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    tags_res = db.recheck_tags(mark_stale_needs_review=False, actor="web_ui_user", allow_local_only=True)
+    rel_res = db.rebuild_all_semantic_relations(
+        threshold=cfg.semantic_link_threshold,
+        top_k=cfg.semantic_link_top_k,
+    )
+    obs_res: dict[str, Any] = {}
+    if cfg.auto_export_obsidian:
+        try:
+            obs_res = run_export_obsidian_vault(cfg, db, allow_local_only=cfg.export_local_only_to_obsidian)
+        except Exception:
+            obs_res = {}
+    _seal(cfg)
+    log_event(cfg.logs_dir, "web_ui", "system_reanalyze", {"tags": tags_res, "relations": rel_res})
+    return {"ok": True, "tags": tags_res, "relations": rel_res, "obsidian": obs_res}
 
 
 
