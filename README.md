@@ -47,3 +47,12 @@ start.bat
 - Перегенерация MCP-конфигов: `.venv-mac/bin/python setup.py --mcp-configs`
 - Ручной бэкап: `.venv-mac/bin/python -m src.ingest --backup`
 - Тесты: `.venv-mac/bin/pytest -v tests/test_harness.py`
+
+## Используемые open-source проекты, модели и лицензии
+
+Проект распространяется по лицензии **MIT** ([LICENSE](./LICENSE)). Полный перечень сторонних компонентов и их лицензий — в [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+
+- **Парсинг и OCR:** [LiteParse](https://pypi.org/project/liteparse/) (`OCRia-nano`), `pypdfium2`, `python-docx`, `openpyxl`, `xlrd`, `striprtf`
+- **Поиск и база данных:** SQLite FTS5 + `trigram`, [sqlite-vec](https://github.com/asg017/sqlite-vec), [FastEmbed](https://github.com/qdrant/fastembed) (`intfloat/multilingual-e5-small`, `BAAI/bge-reranker-v2-m3`)
+- **MCP и Web UI:** [FastMCP](https://github.com/jlowin/fastmcp), [FastAPI](https://fastapi.tiangolo.com/), React, [Cytoscape.js](https://js.cytoscape.org/), Tailwind CSS, Lucide Icons
+- **Криптография:** `cryptography` (AES-256-GCM + PBKDF2-HMAC-SHA256) и системный `keyring`
