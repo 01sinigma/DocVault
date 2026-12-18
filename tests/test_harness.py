@@ -2113,9 +2113,12 @@ def test_batch_mcp_recovery_downgrade_guard_updater_and_model_manager(env, monke
     with pytest.raises(RuntimeError, match="newer than DocVault"):
         HarnessDB(future_db, embedding_dim=384)
 
-    # 4. Updater non-git check returns structured dict safely
+    # 4. Updater non-git check verifies both configured release_zip slug and disabled ('none') mode
     upd = check_github_updates(env.cfg, fetch=False)
-    assert upd["ok"] is True and upd["mode"] == "none"
+    assert upd["ok"] is True and upd["mode"] == "release_zip" and upd["github_repo"] == "01sinigma/DocVault"
+    env.cfg.raw.setdefault("server", {})["github_repo"] = ""
+    upd_none = check_github_updates(env.cfg, fetch=False)
+    assert upd_none["ok"] is True and upd_none["mode"] == "none"
 
     # 5. ModelManager singletons do not accumulate duplicate registry entries
     mm = get_model_manager()

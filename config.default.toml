@@ -150,7 +150,7 @@ web_host = "127.0.0.1"
 web_port = 8765
 watch_interval_sec = 2
 backup_keep_count = 3
-github_repo = ""
+github_repo = "01sinigma/DocVault"
 
 [reranker]
 enabled = true
