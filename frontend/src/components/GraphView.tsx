@@ -19,13 +19,16 @@ export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Prop
   const [topicFilter, setTopicFilter] = useState('');
   const [layoutName, setLayoutName] = useState<'cose' | 'circle'>('cose');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusDocId);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   async function loadGraph() {
     try {
+      setLoadError(null);
       const qs = topicFilter ? `?topic=${encodeURIComponent(topicFilter)}` : '';
       const data = await apiGet<GraphData>(`/api/graph${qs}`);
       setGraph(data);
     } catch (e) {
+      setLoadError(String(e));
       notify(String(e), true);
     }
   }
@@ -216,10 +219,20 @@ export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Prop
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-[480px]">
         <div
-          ref={containerRef}
-          className="lg:col-span-8 rounded-xl border min-h-[460px]"
+          className="lg:col-span-8 rounded-xl border min-h-[460px] relative overflow-hidden"
           style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
-        />
+        >
+          <div ref={containerRef} className="w-full h-full min-h-[460px]" />
+          {loadError ? (
+            <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm" style={{ color: 'var(--danger)' }}>
+              Ошибка загрузки графа: {loadError}
+            </div>
+          ) : graph.nodes.length === 0 ? (
+            <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
+              Граф пока пуст — загрузите документы во вкладке «Документы», чтобы увидеть связи.
+            </div>
+          ) : null}
+        </div>
 
         <div
           className="lg:col-span-4 rounded-xl border p-4 flex flex-col justify-between"

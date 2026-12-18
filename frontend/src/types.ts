@@ -71,7 +71,8 @@ export interface DocTable {
 }
 
 export interface DocRelation {
-  related_doc_id: string;
+  doc_id: string;
+  related_doc_id?: string;
   filename: string;
   topic: string;
   relation_type: string;

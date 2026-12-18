@@ -643,19 +643,22 @@ export function DocumentsView({
                       {(detail.relations || []).length === 0 ? (
                         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Связей не найдено.</p>
                       ) : (
-                        detail.relations.map((rel, idx) => (
-                          <button
-                            key={`${rel.related_doc_id}-${idx}`}
-                            onClick={() => onSelectDoc(rel.related_doc_id)}
-                            className="w-full text-left p-3 rounded-lg border flex items-center justify-between text-sm cursor-pointer"
-                            style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
-                          >
-                            <span className="font-medium truncate">{rel.filename}</span>
-                            <span className="text-xs shrink-0 ml-2" style={{ color: 'var(--text-muted)' }}>
-                              {rel.relation_type}{rel.shared_value ? `: ${rel.shared_value}` : ''}
-                            </span>
-                          </button>
-                        ))
+                        detail.relations.map((rel, idx) => {
+                          const targetId = rel.doc_id || rel.related_doc_id || '';
+                          return (
+                            <button
+                              key={`${targetId}-${idx}`}
+                              onClick={() => targetId && onSelectDoc(targetId)}
+                              className="w-full text-left p-3 rounded-lg border flex items-center justify-between text-sm cursor-pointer"
+                              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                            >
+                              <span className="font-medium truncate">{rel.filename}</span>
+                              <span className="text-xs shrink-0 ml-2" style={{ color: 'var(--text-muted)' }}>
+                                {rel.relation_type}{rel.shared_value ? `: ${rel.shared_value}` : ''}
+                              </span>
+                            </button>
+                          );
+                        })
                       )}
                     </section>
                   </div>

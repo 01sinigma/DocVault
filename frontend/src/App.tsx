@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from 'react';
 import {
   Brain,
   FileText,
@@ -17,6 +17,35 @@ import { SystemMcpView } from './components/SystemMcpView';
 import type { DocumentSummary, EventItem, MemoryItem, StatusResponse } from './types';
 
 type NavTab = 'docs' | 'graph' | 'memory' | 'private' | 'system';
+
+class TabErrorBoundary extends Component<{ children: ReactNode }, { err: string | null }> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { err: null };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { err: error.message || String(error) };
+  }
+  componentDidCatch(_err: Error, _info: ErrorInfo) {}
+  render() {
+    if (this.state.err) {
+      return (
+        <div className="rounded-xl border p-6 space-y-3" style={{ background: 'var(--danger-bg)', borderColor: 'var(--border)' }}>
+          <div className="text-sm font-semibold" style={{ color: 'var(--danger)' }}>Ошибка отображения вкладки</div>
+          <div className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>{this.state.err}</div>
+          <button
+            onClick={() => this.setState({ err: null })}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer"
+            style={{ background: 'var(--accent)' }}
+          >
+            Повторить
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export function App() {
   const [tab, setTab] = useState<NavTab>('docs');
@@ -37,6 +66,7 @@ export function App() {
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
   const [focusPage, setFocusPage] = useState<number | null>(null);
   const [graphFocusDocId, setGraphFocusDocId] = useState<string | null>(null);
+  const [connError, setConnError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; isErr: boolean } | null>(null);
 
   useEffect(() => {
@@ -65,7 +95,9 @@ export function App() {
       setDocuments(docs);
       setMemories(mems);
       setEvents(evs);
+      setConnError(null);
     } catch (err) {
+      setConnError('Нет связи с сервером DocVault. Запустите ./start.sh и откройте http://127.0.0.1:8765');
       notify(String(err), true);
     }
   }, [notify]);
@@ -169,7 +201,20 @@ export function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 p-4 md:p-6 overflow-y-auto">
+      <main className="flex-1 min-w-0 p-4 md:p-6 overflow-y-auto space-y-4">
+        {connError && (
+          <div className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-2 text-sm" style={{ background: 'var(--danger-bg)', borderColor: 'var(--border)' }}>
+            <span style={{ color: 'var(--danger)' }}>{connError}</span>
+            <button
+              onClick={refreshAll}
+              className="px-3 py-1 rounded-lg text-xs font-medium text-white cursor-pointer"
+              style={{ background: 'var(--accent)' }}
+            >
+              Повторить
+            </button>
+          </div>
+        )}
+        <TabErrorBoundary key={tab}>
         {tab === 'docs' && (
           <DocumentsView
             status={status}
@@ -216,6 +261,7 @@ export function App() {
         {tab === 'system' && (
           <SystemMcpView status={status} onRefresh={refreshAll} notify={notify} />
         )}
+        </TabErrorBoundary>
       </main>
 
       {toast && (
