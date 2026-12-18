@@ -17,7 +17,7 @@ export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Prop
   const cyRef = useRef<cytoscape.Core | null>(null);
   const [graph, setGraph] = useState<GraphData>({ nodes: [], edges: [] });
   const [topicFilter, setTopicFilter] = useState('');
-  const [layoutName, setLayoutName] = useState<'cose' | 'circle'>('cose');
+  const [layoutName, setLayoutName] = useState<'cose' | 'circle'>('circle');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusDocId);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -117,10 +117,21 @@ export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Prop
           },
         },
       ],
-      layout: {
-        name: layoutName,
-        animate: false,
-      } as cytoscape.LayoutOptions,
+      layout: (
+        layoutName === 'cose'
+          ? {
+              name: 'cose',
+              animate: false,
+              idealEdgeLength: 130,
+              nodeRepulsion: 8000,
+              padding: 36,
+            }
+          : {
+              name: 'circle',
+              animate: false,
+              padding: 36,
+            }
+      ) as cytoscape.LayoutOptions,
     });
 
     cy.on('tap', 'node', (evt) => {
@@ -243,9 +254,9 @@ export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Prop
               Нажмите на узел графа, чтобы увидеть сводку документа, счётчики памяти и событий.
             </div>
           ) : (
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <h3 className="text-sm font-semibold break-words">{selectedNode.label || selectedNode.filename || selectedNode.id}</h3>
+            <div className="space-y-3 overflow-y-auto overflow-x-hidden max-h-[460px] min-w-0">
+              <div className="flex items-start justify-between gap-2 min-w-0">
+                <h3 className="text-sm font-semibold break-all min-w-0">{selectedNode.label || selectedNode.filename || selectedNode.id}</h3>
                 {selectedNode.privacy_level === 'local_only' && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
                     <Lock className="w-3 h-3" />
@@ -271,6 +282,33 @@ export function GraphView({ status, focusDocId, theme, onOpenDoc, notify }: Prop
                 <ExternalLink className="w-4 h-4" />
                 Открыть документ
               </button>
+              <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
+                  Связи узла ({graph.edges.filter((e) => e.source === selectedNode.id || e.target === selectedNode.id).length})
+                </div>
+                <div className="space-y-1.5">
+                  {graph.edges
+                    .filter((e) => e.source === selectedNode.id || e.target === selectedNode.id)
+                    .map((e, idx) => {
+                      const otherId = e.source === selectedNode.id ? e.target : e.source;
+                      const otherNode = graph.nodes.find((n) => n.id === otherId);
+                      const otherName = otherNode?.label || otherNode?.filename || (e.source === selectedNode.id ? e.target_filename : e.source_filename) || otherId.slice(0, 12);
+                      return (
+                        <button
+                          key={`${otherId}-${e.relation_type}-${idx}`}
+                          onClick={() => setSelectedNodeId(otherId)}
+                          className="w-full text-left p-2 rounded-lg border text-xs cursor-pointer"
+                          style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                        >
+                          <div className="font-medium truncate">{otherName}</div>
+                          <div className="truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                            {e.relation_type}{e.shared_value ? `: ${e.shared_value}` : ''}
+                          </div>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
             </div>
           )}
         </div>

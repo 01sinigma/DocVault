@@ -30,7 +30,7 @@ interface Props {
   notify: (msg: string, isErr?: boolean) => void;
 }
 
-type DetailTab = 'markdown' | 'pages' | 'tables' | 'links';
+type DetailTab = 'markdown' | 'pages' | 'tables' | 'entities' | 'links';
 
 export function DocumentsView({
   status,
@@ -432,6 +432,11 @@ export function DocumentsView({
                       <span>·</span>
                       <span>{detail.quality_tier}</span>
                     </div>
+                    {detail.summary && (
+                      <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        {detail.summary}
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <a
@@ -472,6 +477,7 @@ export function DocumentsView({
                     ['markdown', 'Markdown'],
                     ['pages', `Страницы (${detail.pages?.length || 0})`],
                     ['tables', `Таблицы (${detail.tables?.length || 0})`],
+                    ['entities', `Сущности и теги (${(detail.entities?.length || 0) + (detail.tags?.length || 0)})`],
                     ['links', `Память и связи (${(detail.memories?.length || 0) + (detail.events?.length || 0) + (detail.relations?.length || 0)})`],
                   ] as const).map(([key, label]) => (
                     <button
@@ -596,6 +602,73 @@ export function DocumentsView({
                         </div>
                       ))
                     )}
+                  </div>
+                )}
+
+                {detailTab === 'entities' && (
+                  <div className="space-y-5">
+                    <section className="space-y-2">
+                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
+                        Извлечённые сущности ({detail.entities?.length || 0})
+                      </h3>
+                      {(detail.entities || []).length === 0 ? (
+                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Сущности не найдены.</p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {(detail.entities || []).map((ent, idx) => (
+                            <div
+                              key={`${ent.entity_type}-${ent.value}-${idx}`}
+                              className="p-2.5 rounded-lg border text-xs flex items-center justify-between gap-2"
+                              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold">{ent.entity_type}</span>
+                                <div className="truncate font-mono mt-0.5">{ent.value}</div>
+                              </div>
+                              {ent.page_num && (
+                                <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>стр. {ent.page_num}</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+
+                    <section className="space-y-2">
+                      <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
+                        Теги документа ({detail.tags?.length || 0})
+                      </h3>
+                      {(detail.tags || []).length === 0 ? (
+                        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Теги не найдены.</p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {(detail.tags || []).map((t) => (
+                            <div
+                              key={t.id}
+                              className="p-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2"
+                              style={{ background: 'var(--surface-alt)', borderColor: 'var(--border)' }}
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold">{t.label || t.tag_type}</span>
+                                <span className="mx-1.5" style={{ color: 'var(--text-muted)' }}>·</span>
+                                <span className="font-mono">{t.value}</span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                <span>{t.status}</span>
+                                {t.page_num && <span>стр. {t.page_num}</span>}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+
+                    <section className="space-y-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
+                      <h3 className="font-semibold">Файлы на диске</h3>
+                      {detail.archive_path && <div>Архив: <code>{detail.archive_path}</code></div>}
+                      {detail.original_path && <div>Оригинал: <code>{detail.original_path}</code></div>}
+                      {detail.md_path && <div>Markdown: <code>{detail.md_path}</code></div>}
+                    </section>
                   </div>
                 )}
 

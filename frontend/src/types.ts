@@ -119,7 +119,7 @@ export interface DocumentDetail extends DocumentSummary {
   memories: MemoryItem[];
   events: EventItem[];
   entities?: Array<{ entity_type: string; value: string; normalized_value?: string; page_num?: number }>;
-  tags?: Array<{ id: number; tag_type: string; value: string; status: string; page_num?: number }>;
+  tags?: Array<{ id: number; tag_type: string; label?: string; value: string; status: string; source?: string; table_idx?: number; page_num?: number }>;
 }
 
 export interface GraphData {
@@ -137,6 +137,8 @@ export interface GraphData {
   edges: Array<{
     source: string;
     target: string;
+    source_filename?: string;
+    target_filename?: string;
     relation_type: string;
     shared_value?: string;
     confidence?: number;
