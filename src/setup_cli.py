@@ -19,6 +19,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 from .config import ROOT_DIR as _CFG_ROOT, HarnessConfig, detect_cloud_sync_path
 from .crypto_vault import VaultKeyError, ensure_or_init_master_key, resolve_runtime_db_path, seal_active_vault_session
+from .desktop_integration import create_desktop_shortcut, get_desktop_shortcut_status
 from .i18n import SUPPORTED_LOCALES
 from .i18n import t as i18n_t
 from .updater import apply_safe_github_update, check_github_updates
@@ -428,7 +429,8 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f"OS: {platform.system()} ({platform.machine()}) | Workspace: {root_str}\n"
         f"1. Read instructions: {cfg.root_dir / 'AGENTS.md'} (or CLAUDE.md / GEMINI.md / .agents/skills/docvault-mcp/SKILL.md)\n"
         f'2. Verify setup: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
-        f"3. Call get_harness_status(), scan_inboxes_now(), get_daily_brief(detail='compact'), get_review_queue().\n",
+        f"3. Call get_harness_status() (auto-opens the Web UI when auto_open_ui=true), scan_inboxes_now(), get_daily_brief(detail='compact'), get_review_queue().\n"
+        f"4. Use open_web_ui(doc_id=..., page_num=...) to jump to any cited document page.\n",
         encoding="utf-8",
     )
     (out_dir / "CONNECT_HERE.md").write_text(
@@ -445,6 +447,9 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f'"{py_bin}" setup.py --register-mcp codex\n'
         f'"{py_bin}" setup.py --register-mcp windsurf\n'
         f"```\n\n"
+        f"## Desktop Shortcut & Auto-Open UI\n\n"
+        f"- **Auto-open UI on first chat message:** Enabled by default (`[ui].auto_open_ui = true` in `config.toml` with 30-min cooldown); also callable anytime via `open_web_ui()`.\n"
+        f'- **Desktop Shortcut:** Create/update branded Desktop shortcut via `"{py_bin}" setup.py --create-shortcut` (or in `MCP & System` tab).\n\n'
         f"## Two Storage Zones\n\n"
         f"- **Open User Files (unencrypted):** `data/archive/` and `data/originals/`\n"
         f"- **Encrypted Analytical Core (AES-256-GCM):** `data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`\n"
@@ -583,6 +588,9 @@ def run_doctor(cfg: HarnessConfig) -> dict[str, Any]:
         **ver,
         "global_mcp_registered": global_registered,
         "mcp_clients": mcp_clients,
+        "auto_open_ui": bool(cfg.auto_open_ui),
+        "auto_open_ui_cooldown_sec": int(cfg.auto_open_ui_cooldown_sec),
+        "desktop_shortcut": get_desktop_shortcut_status(cfg),
         "latest_backup": str(backups[0]) if backups else None,
         "missing": ver["errors"],
         "recommendations": ver["warnings"],
@@ -681,6 +689,9 @@ def main() -> None:
     ap.add_argument("--check-update", action="store_true")
     ap.add_argument("--apply-update", action="store_true")
     ap.add_argument("--prune-screenshots", action="store_true")
+    ap.add_argument("--create-shortcut", action="store_true", help="Create branded DocVault Desktop shortcut")
+    ap.add_argument("--shortcut-mode", choices=("smart", "url"), default="smart", help="Desktop shortcut launch mode")
+    ap.add_argument("--no-shortcut", action="store_true", help="Skip creating Desktop shortcut during install")
     ap.add_argument("--lang", choices=sorted([*SUPPORTED_LOCALES, "auto"]), default="", help="UI/CLI language")
     args = ap.parse_args()
 
@@ -743,6 +754,13 @@ def main() -> None:
         entry = _build_mcp_server_entry(cfg, include_cwd=(args.register_mcp in {"cursor", "windsurf", "codex"}))
         register_mcp_in_file(target, entry)
         _print(f"OK: MCP зарегистрирован в {target}")
+        return
+
+    if args.create_shortcut:
+        res = create_desktop_shortcut(cfg, mode=args.shortcut_mode)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
         return
 
     if args.doctor:

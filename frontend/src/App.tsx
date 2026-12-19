@@ -12,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiGet, apiPost, VaultLockedError } from './api';
+import { DocVaultLogo } from './components/DocVaultLogo';
 import { GraphView } from './components/GraphView';
 import { DocumentsView } from './components/DocumentsView';
 import { MemoryEventsView } from './components/MemoryEventsView';
@@ -284,12 +285,7 @@ export function App() {
       >
         <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5">
-            <div
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-xs font-bold text-white"
-              style={{ background: 'var(--accent)' }}
-            >
-              DV
-            </div>
+            <DocVaultLogo className="h-8 w-8 shrink-0" />
             <div>
               <div className="flex items-center gap-2 text-sm font-semibold leading-tight">
                 DocVault

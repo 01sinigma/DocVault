@@ -17,6 +17,7 @@ import {
 import { apiDelete, apiGet, apiPatch, apiPost } from '../api';
 import { useI18n } from '../i18n';
 import type { BackupItem, ConnectInfo, StatusInfo, SystemUpdateInfo, VaultStatus, WatchedFolderRule } from '../types';
+import { DocVaultLogo } from './DocVaultLogo';
 
 interface DoctorReport {
   ok: boolean;
@@ -69,6 +70,7 @@ export function SystemMcpView({ status, vaultStatus, onRefresh, notify }: Props)
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetBackupFirst, setResetBackupFirst] = useState(true);
+  const [shortcutMode, setShortcutMode] = useState<'smart' | 'url'>('smart');
 
   async function loadAll() {
     try {
@@ -572,6 +574,99 @@ export function SystemMcpView({ status, vaultStatus, onRefresh, notify }: Props)
               {t('watchedEmpty')}
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Row 3.5: Desktop Shortcut & Auto-Open UI */}
+      <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+        <div className="mb-3 flex flex-wrap items-center gap-3">
+          <DocVaultLogo className="h-10 w-10 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <h3 className="text-sm font-semibold">{t('desktopAutoOpenSectionTitle')}</h3>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {t('desktopAutoOpenSectionDesc')}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div className="rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+            <label className="flex cursor-pointer items-center gap-2 font-semibold">
+              <input
+                type="checkbox"
+                checked={status?.auto_open_ui !== false}
+                disabled={busy}
+                onChange={(e) =>
+                  void handleAction(
+                    () => apiPatch('/api/system/preferences', { auto_open_ui: e.target.checked }),
+                    t('autoOpenSavedOk'),
+                  )
+                }
+              />
+              <span>{t('autoOpenUiLabel')}</span>
+            </label>
+            <p className="mt-1.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {t('autoOpenUiDesc', {
+                minutes: Math.max(1, Math.round((status?.auto_open_ui_cooldown_sec ?? 1800) / 60)),
+              })}
+            </p>
+          </div>
+
+          <div className="flex flex-col justify-between gap-2.5 rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <span>{t('shortcutTitle')}</span>
+                <span
+                  className="rounded px-1.5 py-0.5 text-[10px]"
+                  style={{
+                    background: status?.desktop_shortcut?.exists ? 'var(--ok-bg)' : 'var(--surface-alt)',
+                    color: status?.desktop_shortcut?.exists ? 'var(--ok)' : 'var(--text-muted)',
+                  }}
+                >
+                  {status?.desktop_shortcut?.exists ? t('shortcutStatusCreated') : t('shortcutStatusMissing')}
+                </span>
+              </div>
+              <p className="mt-1 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                {t('shortcutDesc')}
+              </p>
+              {status?.desktop_shortcut?.path && (
+                <div className="mt-1.5 truncate font-mono text-[11px]" style={{ color: 'var(--text-muted)' }} title={status.desktop_shortcut.path}>
+                  {status.desktop_shortcut.path}
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={shortcutMode}
+                onChange={(e) => setShortcutMode(e.target.value as 'smart' | 'url')}
+                className="rounded-lg border px-2 py-1.5 text-xs"
+                style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+              >
+                <option value="smart">{t('shortcutModeSmart')}</option>
+                <option value="url">{t('shortcutModeUrl')}</option>
+              </select>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await apiPost<{ ok: boolean; path?: string }>('/api/system/create-shortcut', { mode: shortcutMode });
+                    notify(t('shortcutCreatedOk', { path: res.path || 'Desktop' }), 'ok');
+                    await onRefresh();
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : String(err), 'err');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
+                style={{ background: 'var(--accent)' }}
+              >
+                {t('shortcutCreateBtn')}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

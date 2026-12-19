@@ -1,10 +1,11 @@
-"""FastMCP server exposing 28 compact & batch-capable tools for DocVault external AI agents."""
+"""FastMCP server exposing 29 compact & batch-capable tools for DocVault external AI agents."""
 
 from __future__ import annotations
 
 import os
 import platform
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,12 @@ from .crypto_vault import (
     write_protected_text,
 )
 from .db import HarnessDB
+from .desktop_integration import (
+    get_desktop_shortcut_status,
+    is_headless_or_test_env,
+    open_docvault_ui,
+    ui_base_url,
+)
 from .embedder import LocalEmbedder
 from .evidence import attach_evidence_to_items, build_compact_evidence, build_evidence
 from .ingest import (
@@ -62,7 +69,7 @@ def _build_mcp_instructions() -> str:
         f"- Encrypted core (AES-256-GCM): {ROOT_DIR / 'data' / 'db'}, {ROOT_DIR / 'data' / 'parsed'}, {ROOT_DIR / 'data' / 'obsidian_vault'}, {ROOT_DIR / 'data' / 'backups'}.\n"
         f"- Drop/inbox folders: {ROOT_DIR / 'INBOX_DROP_HERE'} & {ROOT_DIR / 'data' / 'inbox'}.\n"
         "Mandatory Workflow (read AGENTS.md for full protocol):\n"
-        "1. Start sessions with get_harness_status(), scan_inboxes_now(), and get_daily_brief(detail='compact').\n"
+        "1. First-Message Auto-Open UI & Startup: on the user's first message about documents in a new chat, call get_harness_status() (automatically starts/opens the local Web UI once per session when auto_open_ui=true, with cooldown), scan_inboxes_now(), and get_daily_brief(detail='compact'). Use open_web_ui(doc_id=..., page_num=...) when explicitly opening the UI or jumping to a cited document page.\n"
         "2. Process queue via get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis().\n"
         "3. Audit graph edges with get_graph_context() and review_graph_relations(); verify complex scans/charts via get_page_image() + update_page_markdown().\n"
         "4. Always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
@@ -78,6 +85,33 @@ _CFG_MTIME: float = 0.0
 _DB: HarnessDB | None = None
 _EMBEDDER: LocalEmbedder | None = None
 _RERANKER: LocalReranker | None = None
+_SESSION_AUTO_OPEN_DONE = False
+_SESSION_AUTO_OPEN_LOCK = threading.Lock()
+
+
+def _trigger_session_auto_open(cfg: HarnessConfig) -> None:
+    """Open the DocVault Web UI asynchronously at most once per MCP server process."""
+    global _SESSION_AUTO_OPEN_DONE
+    if _SESSION_AUTO_OPEN_DONE or not cfg.auto_open_ui or is_headless_or_test_env():
+        return
+    with _SESSION_AUTO_OPEN_LOCK:
+        if _SESSION_AUTO_OPEN_DONE:
+            return
+        _SESSION_AUTO_OPEN_DONE = True
+
+    def _runner() -> None:
+        try:
+            res = open_docvault_ui(cfg, force=False, respect_cooldown=True, start_server=True)
+            log_event(
+                cfg.logs_dir,
+                "mcp",
+                "auto_open_ui",
+                {"opened": bool(res.get("opened")), "reason": str(res.get("reason") or "")},
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_runner, name="dv-mcp-auto-open", daemon=True).start()
 
 
 def _is_sensitive_system_path(path: Path, cfg: HarnessConfig | None = None) -> str | None:
@@ -114,6 +148,7 @@ def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
             _CFG.embedder_cache_dir,
             ttl_seconds=_CFG.model_idle_ttl_sec,
         )
+    _trigger_session_auto_open(_CFG)
     return _CFG, _DB, _EMBEDDER
 
 
@@ -219,7 +254,10 @@ def get_harness_status() -> dict[str, Any]:
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
+        if _CFG is not None:
+            _trigger_session_auto_open(_CFG)
         return _vault_locked_error(exc)
+    _trigger_session_auto_open(cfg)
     folders = db.list_folders_tree()
     return {
         "name": "DocVault",
@@ -230,6 +268,10 @@ def get_harness_status() -> dict[str, Any]:
         "archive_dir": str(cfg.archive_dir),
         "originals_dir": str(cfg.originals_dir),
         "instructions_file": str(cfg.root_dir / "AGENTS.md"),
+        "ui_url": ui_base_url(cfg),
+        "auto_open_ui": bool(cfg.auto_open_ui),
+        "auto_open_ui_cooldown_sec": int(cfg.auto_open_ui_cooldown_sec),
+        "desktop_shortcut": get_desktop_shortcut_status(cfg),
         "default_quality_tier": "raw:no_llm",
         "ocr_backend": cfg.ocr_backend,
         "max_pages": cfg.max_pages,
@@ -1535,6 +1577,31 @@ def manage_notebooks(
         _seal_vault_if_needed(cfg)
         return res
     return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+@mcp.tool()
+def open_web_ui(doc_id: str = "", page_num: int = 0) -> dict[str, Any]:
+    """Start DocVault server if needed and open the local Web UI (optionally focused on doc_id and page_num)."""
+    try:
+        cfg = _CFG or HarnessConfig.load()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    cfg.ensure_directories()
+    res = open_docvault_ui(
+        cfg,
+        doc_id=doc_id,
+        page_num=page_num,
+        force=True,
+        respect_cooldown=False,
+        start_server=True,
+    )
+    log_event(
+        cfg.logs_dir,
+        "mcp",
+        "open_web_ui",
+        {"doc_id": (doc_id or "")[:12], "page_num": int(page_num or 0), "opened": bool(res.get("opened"))},
+    )
+    return res
 
 
 def main() -> None:

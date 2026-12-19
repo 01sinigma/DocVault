@@ -555,6 +555,7 @@ def test_rules_mcp_configs_and_tool_inventory(env):
         "export_obsidian_vault",
         "manage_todos",
         "manage_notebooks",
+        "open_web_ui",
     }
     assert tool_names == expected_tools
 
@@ -577,6 +578,7 @@ def test_rules_mcp_configs_and_tool_inventory(env):
 
     assert mcp_server.mcp.instructions and "Two Storage Zones" in mcp_server.mcp.instructions
     assert "get_harness_status" in mcp_server.mcp.instructions
+    assert "open_web_ui" in mcp_server.mcp.instructions
 
     for rule_rel in (
         "AGENTS.md",
@@ -2415,6 +2417,87 @@ def test_bulk_actions_watched_folders_and_vault_reset(env):
     assert good_reset["previous_documents"] >= 3
     assert good_reset["backup_path"] and Path(good_reset["backup_path"]).is_file()
     assert client.get("/api/documents").json() == []
+
+
+def test_brand_icons_desktop_shortcut_and_auto_open_ui(env, monkeypatch):
+    from PIL import Image
+    from src import desktop_integration as di
+
+    # 1. Unified SVG matches committed asset and generates PNG/ICO/ICNS formats cleanly
+    asset_svg = (REPO_ROOT / "assets" / "docvault-icon.svg").read_text(encoding="utf-8").strip()
+    assert asset_svg == di.DOCVAULT_ICON_SVG
+
+    icons = di.ensure_brand_icons(env.cfg, force=True)
+    with Image.open(icons["png"]) as im:
+        assert im.size == (512, 512)
+    assert icons["ico"].read_bytes()[:4] == b"\x00\x00\x01\x00"
+    assert icons["icns"].read_bytes()[:4] == b"icns"
+
+    # 2. Cross-platform Desktop shortcuts into isolated tmp Desktop (never real ~/Desktop)
+    fake_desktop = env.tmp_path / "Desktop"
+    mac_smart = di.create_desktop_shortcut(env.cfg, desktop_dir=fake_desktop, mode="smart", system_name="Darwin")
+    assert mac_smart["ok"] is True and Path(mac_smart["path"]).name == "DocVault.app"
+    assert (fake_desktop / "DocVault.app" / "Contents" / "Resources" / "DocVault.icns").is_file()
+    assert (fake_desktop / "DocVault.app" / "Contents" / "MacOS" / "DocVault").is_file()
+
+    mac_url = di.create_desktop_shortcut(env.cfg, desktop_dir=fake_desktop, mode="url", system_name="Darwin")
+    assert mac_url["ok"] is True and (fake_desktop / "DocVault.webloc").is_file()
+    assert not (fake_desktop / "DocVault.app").exists()
+
+    lin_smart = di.create_desktop_shortcut(env.cfg, desktop_dir=fake_desktop, mode="smart", system_name="Linux")
+    assert lin_smart["ok"] is True
+    lin_txt = (fake_desktop / "DocVault.desktop").read_text(encoding="utf-8")
+    assert "--launch" in lin_txt and str(icons["png"]) in lin_txt
+
+    win_url = di.create_desktop_shortcut(env.cfg, desktop_dir=fake_desktop, mode="url", system_name="Windows")
+    assert win_url["ok"] is True
+    win_txt = (fake_desktop / "DocVault.url").read_text(encoding="utf-8")
+    assert "http://127.0.0.1:" in win_txt and str(icons["ico"]) in win_txt
+
+    # 3. Auto-open UI respects pytest headless guard, cooldown, force deep-link, and config toggle
+    blocked = di.open_docvault_ui(env.cfg, force=False)
+    assert blocked["opened"] is False and blocked["reason"] == "headless_or_test"
+
+    opened_urls: list[str] = []
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("DOCVAULT_NO_BROWSER", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setattr(di, "is_ui_server_running", lambda cfg, timeout=0.5: True)
+    monkeypatch.setattr(di, "open_url_in_browser", lambda u: (opened_urls.append(u), True)[1])
+
+    r1 = di.open_docvault_ui(env.cfg, force=False, respect_cooldown=True, start_server=False)
+    assert r1["opened"] is True and r1["reason"] == "opened" and len(opened_urls) == 1
+
+    r2 = di.open_docvault_ui(env.cfg, force=False, respect_cooldown=True, start_server=False)
+    assert r2["opened"] is False and r2["reason"] == "cooldown_active" and len(opened_urls) == 1
+
+    r3 = di.open_docvault_ui(env.cfg, doc_id="abc123", page_num=2, force=True, start_server=False)
+    assert r3["opened"] is True and "doc=abc123" in opened_urls[-1] and "page=2" in opened_urls[-1]
+
+    env.cfg.set_ui_behavior(auto_open_ui=False, cooldown_sec=600)
+    r4 = di.open_docvault_ui(env.cfg, force=False, respect_cooldown=False, start_server=False)
+    assert r4["opened"] is False and r4["reason"] == "disabled_in_config"
+    env.cfg.set_ui_behavior(auto_open_ui=True, cooldown_sec=1800)
+
+    # 4. Web UI endpoints (/favicon.ico, /api/icon.svg, /api/status, preferences, create-shortcut)
+    monkeypatch.setattr(di, "resolve_desktop_dir", lambda override=None: (env.tmp_path / "WebDesktop").resolve())
+    client = TestClient(web_ui.app)
+    fav = client.get("/favicon.ico")
+    ico = client.get("/api/icon.svg")
+    assert fav.status_code == 200 and ico.status_code == 200
+    assert fav.text == di.DOCVAULT_ICON_SVG and ico.text == di.DOCVAULT_ICON_SVG
+
+    st = client.get("/api/status").json()
+    assert "ui_url" in st and "auto_open_ui" in st and "desktop_shortcut" in st
+
+    pref = client.patch("/api/system/preferences", json={"auto_open_ui": False, "auto_open_ui_cooldown_sec": 300}).json()
+    assert pref["ok"] is True and pref["auto_open_ui"] is False and pref["auto_open_ui_cooldown_sec"] == 300
+    client.patch("/api/system/preferences", json={"auto_open_ui": True, "auto_open_ui_cooldown_sec": 1800})
+
+    sc = client.post("/api/system/create-shortcut", json={"mode": "smart"}).json()
+    assert sc["ok"] is True and Path(sc["path"]).exists()
+
 
 
 

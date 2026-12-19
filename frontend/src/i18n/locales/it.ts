@@ -455,4 +455,20 @@ export const it: TranslationDict = {
   topic_references: 'Riferimenti',
   topic_uncategorized: 'Senza categoria',
   topic_medical: 'Medicina',
+
+  desktopAutoOpenSectionTitle: 'Collegamento sul desktop e apertura automatica UI',
+  desktopAutoOpenSectionDesc: 'Icona unificata documento DV per interfaccia web, favicon e avvio da desktop.',
+  autoOpenUiLabel: 'Apri automaticamente la Web UI al primo messaggio nella chat IA',
+  autoOpenUiDesc:
+    'Quando un agente IA esterno gestisce la prima richiesta documentale via MCP, DocVault avvia il server locale se necessario e apre la UI. Un cooldown di {minutes} min evita schede duplicate; è disponibile anche open_web_ui().',
+  autoOpenSavedOk: 'Impostazione di apertura automatica salvata',
+  shortcutTitle: 'Collegamento sul desktop',
+  shortcutDesc:
+    'Smart Launcher controlla la porta 8765, avvia DocVault in background se fermo e apre la UI. Link URL crea un collegamento diretto con l’icona DocVault.',
+  shortcutStatusCreated: 'Creato sul desktop',
+  shortcutStatusMissing: 'Non ancora creato',
+  shortcutModeSmart: 'Avvio intelligente (auto-avvio + UI)',
+  shortcutModeUrl: 'Link URL diretto',
+  shortcutCreateBtn: 'Crea / aggiorna collegamento',
+  shortcutCreatedOk: 'Collegamento creato sul desktop: {path}',
 };

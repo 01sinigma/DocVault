@@ -469,4 +469,21 @@ export const en = {
   topic_references: 'References',
   topic_uncategorized: 'Uncategorized',
   topic_medical: 'Medical',
+
+  // Desktop Shortcut & Auto-Open UI
+  desktopAutoOpenSectionTitle: 'Desktop Shortcut & Auto-Open UI',
+  desktopAutoOpenSectionDesc: 'Synchronized DV document brand icon for the Web UI, favicon, and OS Desktop launcher.',
+  autoOpenUiLabel: 'Auto-open Web UI on first AI chat message',
+  autoOpenUiDesc:
+    'When an external AI agent handles your first document request via MCP, DocVault starts the local server if needed and opens the UI automatically. A {minutes} min cooldown avoids duplicate browser tabs, and agents can also call open_web_ui().',
+  autoOpenSavedOk: 'Auto-open UI setting saved',
+  shortcutTitle: 'Desktop Shortcut',
+  shortcutDesc:
+    'Smart Launcher checks port 8765, starts DocVault quietly in the background if stopped, and opens the UI. URL Link creates a direct browser bookmark with the DocVault icon.',
+  shortcutStatusCreated: 'Created on Desktop',
+  shortcutStatusMissing: 'Not created yet',
+  shortcutModeSmart: 'Smart Launcher (auto-start + UI)',
+  shortcutModeUrl: 'Direct URL Link',
+  shortcutCreateBtn: 'Create / Update Shortcut',
+  shortcutCreatedOk: 'Desktop shortcut created: {path}',
 } as const;

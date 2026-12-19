@@ -455,4 +455,20 @@ export const ko: TranslationDict = {
   topic_references: '참고 자료',
   topic_uncategorized: '미분류',
   topic_medical: '의료',
+
+  desktopAutoOpenSectionTitle: '바탕화면 바로가기 및 UI 자동 열기',
+  desktopAutoOpenSectionDesc: '웹 UI, 파비콘, OS 바탕화면 실행기에 동일한 DV 문서 브랜드 아이콘을 적용합니다.',
+  autoOpenUiLabel: 'AI 채팅의 첫 메시지 시 웹 UI 자동으로 열기',
+  autoOpenUiDesc:
+    '외부 AI 에이전트가 MCP로 첫 문서 요청을 처리할 때 필요 시 로컬 서버를 시작하고 브라우저에서 UI를 엽니다. {minutes}분 쿨다운으로 중복 탭을 방지하며 open_web_ui()도 호출할 수 있습니다.',
+  autoOpenSavedOk: 'UI 자동 열기 설정이 저장되었습니다',
+  shortcutTitle: '바탕화면 바로가기',
+  shortcutDesc:
+    '스마트 실행기는 8765 포트를 확인해 중지 상태면 백그라운드에서 DocVault를 시작한 뒤 UI를 엽니다. URL 링크는 브랜드 아이콘이 포함된 직접 북마크를 생성합니다.',
+  shortcutStatusCreated: '바탕화면에 생성됨',
+  shortcutStatusMissing: '아직 없음',
+  shortcutModeSmart: '스마트 실행기 (자동 시작 + UI)',
+  shortcutModeUrl: '직접 URL 링크',
+  shortcutCreateBtn: '바로가기 생성 / 업데이트',
+  shortcutCreatedOk: '바탕화면 바로가기 생성 완료: {path}',
 };

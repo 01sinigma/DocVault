@@ -99,6 +99,16 @@ export interface StatusInfo {
   vault_locked: boolean;
   key_source?: string;
   reranker_enabled: boolean;
+  ui_url?: string;
+  auto_open_ui?: boolean;
+  auto_open_ui_cooldown_sec?: number;
+  desktop_shortcut?: {
+    exists: boolean;
+    path: string;
+    platform: string;
+    mode: string;
+    icon_path: string;
+  };
   stats: HarnessStats;
 }
 

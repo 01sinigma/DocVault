@@ -458,4 +458,20 @@ export const ru: TranslationDict = {
   topic_references: 'Справочники',
   topic_uncategorized: 'Без темы',
   topic_medical: 'Медицина',
+
+  desktopAutoOpenSectionTitle: 'Ярлык на рабочем столе и автооткрытие UI',
+  desktopAutoOpenSectionDesc: 'Единая фирменная иконка листа DV для шапки интерфейса, favicon браузера и ярлыка ОС.',
+  autoOpenUiLabel: 'Автоматически открывать Web UI при первом сообщении в чате ИИ',
+  autoOpenUiDesc:
+    'Когда внешний ИИ-агент впервые обращается к DocVault по MCP в новом чате, сервис сам поднимает локальный сервер (если он выключен) и открывает страницу в браузере. Пауза {minutes} мин. защищает от лишних вкладок; для ручного перехода агент вызывает open_web_ui().',
+  autoOpenSavedOk: 'Настройка автооткрытия UI сохранена',
+  shortcutTitle: 'Ярлык запуска на рабочем столе',
+  shortcutDesc:
+    '«Умный ярлык» проверяет порт 8765, при необходимости сам тихо запускает DocVault в фоне и открывает страницу. «Прямая ссылка» создаёт веб-ярлык с логотипом.',
+  shortcutStatusCreated: 'Создан на рабочем столе',
+  shortcutStatusMissing: 'Ещё не создан',
+  shortcutModeSmart: 'Умный ярлык (автозапуск + UI)',
+  shortcutModeUrl: 'Прямая URL-ссылка',
+  shortcutCreateBtn: 'Создать / обновить ярлык',
+  shortcutCreatedOk: 'Ярлык создан на рабочем столе: {path}',
 };

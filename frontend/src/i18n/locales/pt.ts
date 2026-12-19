@@ -455,4 +455,20 @@ export const pt: TranslationDict = {
   topic_references: 'Referências',
   topic_uncategorized: 'Sem categoria',
   topic_medical: 'Saúde',
+
+  desktopAutoOpenSectionTitle: 'Atalho na área de trabalho e abertura automática da UI',
+  desktopAutoOpenSectionDesc: 'Ícone unificado DV de documento para interface web, favicon e inicializador do sistema.',
+  autoOpenUiLabel: 'Abrir a Web UI automaticamente na primeira mensagem do chat de IA',
+  autoOpenUiDesc:
+    'Quando um agente de IA externo processa sua primeira solicitação de documentos via MCP, o DocVault inicia o servidor local se preciso e abre a interface. Uma pausa de {minutes} min evita abas duplicadas; também há open_web_ui().',
+  autoOpenSavedOk: 'Configuração de abertura automática salva',
+  shortcutTitle: 'Atalho na área de trabalho',
+  shortcutDesc:
+    'O iniciador inteligente verifica a porta 8765, inicia o DocVault silenciosamente em segundo plano se estiver parado e abre a UI. Link URL cria um atalho direto com o ícone.',
+  shortcutStatusCreated: 'Criado na área de trabalho',
+  shortcutStatusMissing: 'Ainda não criado',
+  shortcutModeSmart: 'Iniciador inteligente (início auto + UI)',
+  shortcutModeUrl: 'Link URL direto',
+  shortcutCreateBtn: 'Criar / atualizar atalho',
+  shortcutCreatedOk: 'Atalho criado na área de trabalho: {path}',
 };

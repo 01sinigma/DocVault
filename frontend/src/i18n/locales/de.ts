@@ -455,4 +455,20 @@ export const de: TranslationDict = {
   topic_references: 'Nachschlagewerke',
   topic_uncategorized: 'Ohne Thema',
   topic_medical: 'Medizin',
+
+  desktopAutoOpenSectionTitle: 'Desktop-Verknüpfung & Auto-Start der UI',
+  desktopAutoOpenSectionDesc: 'Einheitliches DV-Dokumentensymbol für Weboberfläche, Favicon und Betriebssystem-Verknüpfung.',
+  autoOpenUiLabel: 'Web-UI bei der ersten KI-Chatnachricht automatisch öffnen',
+  autoOpenUiDesc:
+    'Bei der ersten Dokumentanfrage eines externen KI-Agenten über MCP startet DocVault bei Bedarf den lokalen Server und öffnet die Weboberfläche. Eine Abkühlzeit von {minutes} Min. verhindert doppelte Tabs; Agenten können zudem open_web_ui() aufrufen.',
+  autoOpenSavedOk: 'Einstellung zum automatischen Öffnen gespeichert',
+  shortcutTitle: 'Desktop-Verknüpfung',
+  shortcutDesc:
+    'Der Smart-Starter prüft Port 8765, startet DocVault bei Bedarf leise im Hintergrund und öffnet die UI. URL-Link legt ein direktes Lesezeichen mit DocVault-Symbol an.',
+  shortcutStatusCreated: 'Auf dem Desktop erstellt',
+  shortcutStatusMissing: 'Noch nicht erstellt',
+  shortcutModeSmart: 'Smart-Starter (Auto-Start + UI)',
+  shortcutModeUrl: 'Direkter URL-Link',
+  shortcutCreateBtn: 'Verknüpfung erstellen / aktualisieren',
+  shortcutCreatedOk: 'Desktop-Verknüpfung erstellt: {path}',
 };

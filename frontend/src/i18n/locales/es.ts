@@ -455,4 +455,20 @@ export const es: TranslationDict = {
   topic_references: 'Referencias',
   topic_uncategorized: 'Sin categoría',
   topic_medical: 'Medicina',
+
+  desktopAutoOpenSectionTitle: 'Acceso directo en el escritorio y apertura automática',
+  desktopAutoOpenSectionDesc: 'Icono unificado DV de documento para la interfaz web, favicon y lanzador del sistema.',
+  autoOpenUiLabel: 'Abrir la interfaz web automáticamente con el primer mensaje del chat de IA',
+  autoOpenUiDesc:
+    'Cuando un agente de IA externo atiende tu primera consulta documental por MCP, DocVault inicia el servidor local si hace falta y abre la web. Una espera de {minutes} min evita pestañas duplicadas; también puede usar open_web_ui().',
+  autoOpenSavedOk: 'Preferencia de apertura automática guardada',
+  shortcutTitle: 'Acceso directo en el escritorio',
+  shortcutDesc:
+    'El iniciador inteligente comprueba el puerto 8765, arranca DocVault en segundo plano si está detenido y abre la UI. Enlace URL crea un marcador directo con el icono.',
+  shortcutStatusCreated: 'Creado en el escritorio',
+  shortcutStatusMissing: 'Aún no creado',
+  shortcutModeSmart: 'Iniciador inteligente (autoarranque + UI)',
+  shortcutModeUrl: 'Enlace URL directo',
+  shortcutCreateBtn: 'Crear / actualizar acceso directo',
+  shortcutCreatedOk: 'Acceso directo creado en el escritorio: {path}',
 };

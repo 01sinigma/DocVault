@@ -453,4 +453,20 @@ export const zh: TranslationDict = {
   topic_references: '参考手册',
   topic_uncategorized: '未分类',
   topic_medical: '医疗健康',
+
+  desktopAutoOpenSectionTitle: '桌面快捷方式与界面自动打开',
+  desktopAutoOpenSectionDesc: '为网页界面、浏览器图标和桌面启动器提供统一的 DV 文档品牌图标。',
+  autoOpenUiLabel: '在 AI 聊天发送首条消息时自动打开 Web UI',
+  autoOpenUiDesc:
+    '当外部 AI 代理通过 MCP 处理您的首次文档请求时，DocVault 会在需要时自动启动本地服务并打开浏览器界面。{minutes} 分钟冷却时间可避免重复标签页；代理也可随时调用 open_web_ui()。',
+  autoOpenSavedOk: '界面自动打开设置已保存',
+  shortcutTitle: '桌面快捷方式',
+  shortcutDesc:
+    '智能启动器会检查 8765 端口，若服务未运行则在后台静默启动 DocVault 并打开界面；URL 链接会创建带品牌图标的直接网页书签。',
+  shortcutStatusCreated: '已在桌面创建',
+  shortcutStatusMissing: '尚未创建',
+  shortcutModeSmart: '智能启动器（自动启动 + UI）',
+  shortcutModeUrl: '直接 URL 链接',
+  shortcutCreateBtn: '创建 / 更新桌面快捷方式',
+  shortcutCreatedOk: '桌面快捷方式已创建: {path}',
 };

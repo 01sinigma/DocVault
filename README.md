@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](./pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
-DocVault is a portable, local-first document archive, hybrid search engine, entity/table extractor, and knowledge graph built on **SQLite** (`FTS5` + `trigram` + `sqlite-vec` + `bge-reranker`), CPU OCR (`LiteParse OCRia-nano`), a **React 19 + FastAPI Web UI**, and a **FastMCP server (28 tools)** for external AI agents.
+DocVault is a portable, local-first document archive, hybrid search engine, entity/table extractor, and knowledge graph built on **SQLite** (`FTS5` + `trigram` + `sqlite-vec` + `bge-reranker`), CPU OCR (`LiteParse OCRia-nano`), a **React 19 + FastAPI Web UI**, and a **FastMCP server (29 tools)** for external AI agents.
 
 There is **no built-in local LLM or chat sidebar** inside the Web UI: deep reasoning, nested-folder classification, multi-document synthesis, and graph verification are performed directly by the external AI agent you connect over MCP (Antigravity, Claude Code, Cursor, Codex, Claude Desktop, Windsurf).
 
@@ -37,6 +37,7 @@ DocVault splits storage cleanly so your personal files remain normal OS document
 - **Watched Local Folders Sync:** Subscribe external local folders (`copy` mode by default or `move`), recursively map subfolders, track file `mtime_ns` / `size_bytes` / `sha256` incrementally in SQLite, refresh live `watchdog` observers automatically, and enforce strict path security (blocks system credential dirs, symlinks, `data/`, and ancestors of `root_dir`).
 - **Evidence-First Hybrid Search & Reranking:** Combines exact regex/entity matching (`find_exact` for IBANs, tax IDs, phone numbers, contract numbers), date lookup (`find_by_date`), semantic KNN (`intfloat/multilingual-e5-small`), and `BAAI/bge-reranker-v2-m3`. Every MCP response uses compact schemas (`detail="compact"`) and attaches compact evidence citations (`ev`: `doc_id`, `page`, `quote`, deep-link URL).
 - **Audited Knowledge Graph (`Cytoscape.js`):** Connected subgraphs explorer, explicit separation of `verified` / `auto` links vs. `proposed` drafts, and batch auditing via `review_graph_relations()`.
+- **Auto-Open UI & Branded Desktop Shortcut:** Unified `DV` folded-document icon across the Web UI navbar, browser favicon, and OS desktop launchers (`DocVault.app` on macOS, `DocVault.lnk` / `.url` on Windows, `DocVault.desktop` on Linux). On a user's first document message in a new AI chat, MCP tools automatically start the local server if needed and open the Web UI with configurable cooldown (`[ui].auto_open_ui`, toggleable in `MCP & System`).
 
 ---
 
@@ -72,7 +73,14 @@ Double-click **`install.bat`** (or run in PowerShell):
 .\start.ps1
 ```
 
-Then open **`http://127.0.0.1:8765/`** in your browser.
+Then open **`http://127.0.0.1:8765/`** in your browser (or double-click the **DocVault** Desktop shortcut created during setup — **Smart Launcher** starts the background server automatically if needed).
+
+To create or refresh the Desktop shortcut anytime (or toggle automatic Web UI opening in the **MCP & System** tab):
+
+```bash
+python setup.py --create-shortcut          # smart launcher (auto-start + UI)
+python setup.py --create-shortcut --shortcut-mode url  # direct URL bookmark
+```
 
 Platform virtual environments stay isolated side-by-side in the same portable directory:
 - macOS: `.venv-mac/`
@@ -83,7 +91,7 @@ Platform virtual environments stay isolated side-by-side in the same portable di
 
 ## Connecting Your AI Agent (Universal MCP & All IDEs)
 
-DocVault is built to work identically with **any external AI agent or IDE** on **macOS, Windows, and Linux**. Every client receives the same 28 MCP tools, unified protocol, and OS/path discovery (`FastMCP` handshake instructions + `get_harness_status()`):
+DocVault is built to work identically with **any external AI agent or IDE** on **macOS, Windows, and Linux**. Every client receives the same 29 MCP tools, unified protocol, and OS/path discovery (`FastMCP` handshake instructions + `get_harness_status()`):
 
 1. **Zero-config workspace configs** generated automatically by `setup.py` / `install.*`:
    - `.mcp.json` (Claude Code, Codex, generic MCP clients)
@@ -105,11 +113,11 @@ python setup.py --doctor
 python setup.py --doctor --lang en
 ```
 
-### 28 MCP Tools Overview
+### 29 MCP Tools Overview
 
 | Category | MCP Tools |
 | --- | --- |
-| **Session & Ingest** | `get_harness_status`, `scan_inboxes_now`, `ingest_file_now`, `get_daily_brief` |
+| **Session & Ingest** | `get_harness_status`, `open_web_ui`, `scan_inboxes_now`, `ingest_file_now`, `get_daily_brief` |
 | **Review Queue & Batch** | `get_review_queue`, `batch_get_passports`, `batch_update_document_analysis`, `request_recheck` |
 | **Documents & OCR** | `list_documents`, `get_document_passport`, `get_document_markdown`, `get_document_tables`, `get_page_image`, `update_page_markdown`, `update_document_analysis`, `mark_document_superseded` |
 | **Hybrid Search** | `find_exact`, `find_by_date`, `search_documents` |

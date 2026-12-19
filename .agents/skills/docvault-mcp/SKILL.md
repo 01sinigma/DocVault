@@ -5,18 +5,17 @@ description: Operate DocVault via MCP across macOS, Windows, and Linux: inspect 
 
 # DocVault MCP Agent Skill
 
-Use this skill whenever interacting with the local **DocVault** archive (`portable-doc-harness`, 28 MCP tools). Canonical protocol: [AGENTS.md](../../../AGENTS.md).
+Use this skill whenever interacting with the local **DocVault** archive (`portable-doc-harness`, 29 MCP tools). Canonical protocol: [AGENTS.md](../../../AGENTS.md).
 
 ## 1. Environment & Cross-Platform Topology
-- Call `get_harness_status()` first to learn `os`, `machine`, `root_dir`, `archive_dir`, `originals_dir`, `inbox_dirs`, `topic_categories`, and live `stats`.
-- Do NOT try to read encrypted `.enc` files directly on disk (`data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`) — always access them through the 28 MCP tools.
+- Call `get_harness_status()` first to learn `os`, `machine`, `root_dir`, `archive_dir`, `originals_dir`, `inbox_dirs`, `topic_categories`, `ui_url`, `auto_open_ui`, `desktop_shortcut`, and live `stats`.
+- Do NOT try to read encrypted `.enc` files directly on disk (`data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`) — always access them through the 29 MCP tools.
 - Open user files live in `data/archive/` and `data/originals/` for native double-click opening.
 
 ## 2. Standard Operating Procedure
-1. **Session Startup:**
-   - `get_harness_status()`
-   - `scan_inboxes_now()`
-   - `get_daily_brief(detail="compact")`
+1. **First-Message Auto-Open UI & Session Startup:**
+   - Calling `get_harness_status()` on the user's first document message automatically starts the local Web UI server if stopped and opens the browser UI once per session (respecting `[ui].auto_open_ui_cooldown_sec`).
+   - Run `scan_inboxes_now()` and `get_daily_brief(detail="compact")`. Use `open_web_ui(doc_id=..., page_num=...)` whenever the user asks to open the archive or view a cited page visually.
 2. **Batch Document Analysis (`detail="compact"`):**
    - Pull unreviewed or recheck-flagged documents via `get_review_queue(limit=20, detail="compact")`.
    - Fetch passports in bulk via `batch_get_passports(doc_ids=[...], detail="compact")`.

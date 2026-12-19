@@ -49,3 +49,13 @@ fi
 
 export PYTHONUTF8=1
 "$VENV_DIR/bin/python" "$ROOT_DIR/setup.py" --non-interactive "$@"
+
+NO_SHORTCUT=0
+for arg in "$@"; do
+  if [ "$arg" = "--no-shortcut" ]; then
+    NO_SHORTCUT=1
+  fi
+done
+if [ "$NO_SHORTCUT" -eq 0 ] && [ -z "${CI:-}" ]; then
+  "$VENV_DIR/bin/python" "$ROOT_DIR/setup.py" --create-shortcut >/dev/null 2>&1 || echo "[WARN] Could not create Desktop shortcut automatically."
+fi

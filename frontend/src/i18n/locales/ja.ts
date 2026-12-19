@@ -455,4 +455,20 @@ export const ja: TranslationDict = {
   topic_references: 'リファレンス',
   topic_uncategorized: '未分類',
   topic_medical: '医療',
+
+  desktopAutoOpenSectionTitle: 'デスクトップショートカットとUI自動起動',
+  desktopAutoOpenSectionDesc: 'Web UI・ファビコン・デスクトップランチャーで統一されたDVドキュメントアイコンを使用します。',
+  autoOpenUiLabel: 'AIチャットの最初のメッセージでWeb UIを自動的に開く',
+  autoOpenUiDesc:
+    '外部AIエージェントがMCP経由で最初の文書リクエストを行うと、必要に応じてローカルサーバーを起動してWeb UIを開きます。{minutes}分のクールダウンで重複タブを防ぎ、open_web_ui()でも開けます。',
+  autoOpenSavedOk: 'UI自動起動の設定を保存しました',
+  shortcutTitle: 'デスクトップショートカット',
+  shortcutDesc:
+    'スマートランチャーは8765番ポートを確認し、停止中ならバックグラウンドで起動してからUIを開きます。URLリンクはアイコン付きブックマークを作成します。',
+  shortcutStatusCreated: 'デスクトップに作成済み',
+  shortcutStatusMissing: '未作成',
+  shortcutModeSmart: 'スマートランチャー（自動起動 + UI）',
+  shortcutModeUrl: '直接URLリンク',
+  shortcutCreateBtn: 'ショートカットを作成 / 更新',
+  shortcutCreatedOk: 'デスクトップショートカットを作成しました: {path}',
 };

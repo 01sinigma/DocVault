@@ -455,4 +455,20 @@ export const fr: TranslationDict = {
   topic_references: 'Références',
   topic_uncategorized: 'Sans catégorie',
   topic_medical: 'Santé',
+
+  desktopAutoOpenSectionTitle: 'Raccourci Bureau & Ouverture auto de l’UI',
+  desktopAutoOpenSectionDesc: 'Icône unifiée document DV pour l’interface web, le favicon et le lanceur système.',
+  autoOpenUiLabel: 'Ouvrir automatiquement l’interface web au premier message du chat IA',
+  autoOpenUiDesc:
+    'Lors de la première requête documentaire d’un agent IA via MCP, DocVault démarre le serveur local si nécessaire et ouvre l’UI. Un délai de {minutes} min évite les onglets en double ; l’agent peut aussi appeler open_web_ui().',
+  autoOpenSavedOk: 'Préférence d’ouverture automatique enregistrée',
+  shortcutTitle: 'Raccourci sur le Bureau',
+  shortcutDesc:
+    'Le lanceur intelligent vérifie le port 8765, démarre DocVault en arrière-plan si besoin et ouvre l’UI. Lien URL crée un signet direct avec l’icône DocVault.',
+  shortcutStatusCreated: 'Créé sur le Bureau',
+  shortcutStatusMissing: 'Pas encore créé',
+  shortcutModeSmart: 'Lanceur intelligent (démarrage auto + UI)',
+  shortcutModeUrl: 'Lien URL direct',
+  shortcutCreateBtn: 'Créer / mettre à jour le raccourci',
+  shortcutCreatedOk: 'Raccourci créé sur le Bureau : {path}',
 };

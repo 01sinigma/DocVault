@@ -6,11 +6,11 @@ This file defines the architecture, security boundaries, and MCP operational pro
 
 - **Open User Files (NOT encrypted):** documents sorted into nested folders inside `data/archive/` and unmodified copies in `data/originals/`. Users open these files directly or on double-click in the Web UI.
 - **Encrypted Analytical Core (`encrypt_vault = true` by default, AES-256-GCM):** SQLite index `data/db/harness.db.enc` (FTS5 + trigram + sqlite-vec + bge-reranker, `relations` graph, memory, notebooks, todos, events), parsed files `data/parsed/` (`*.md.enc`, `*.json.enc`, `*.png.enc`), encrypted Obsidian graph bundle `data/obsidian_vault/vault_bundle.enc`, and encrypted backups `data/backups/`. The master key is stored in the OS `keyring` / `HARNESS_MASTER_KEY` and is **never** written to `.mcp.json`.
-- **Local Harness:** runs CPU extraction (`LiteParse OCRia-nano`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.rtf`, `.eml`, `.zip`), table parsing, and Regex/entity extraction. There is **no built-in LLM**: deep analysis, nested-folder classification, synthesis, and graph auditing are performed by the **external AI agent via MCP** (`src/mcp_server.py`, 28 tools).
+- **Local Harness:** runs CPU extraction (`LiteParse OCRia-nano`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.rtf`, `.eml`, `.zip`), table parsing, and Regex/entity extraction. There is **no built-in LLM**: deep analysis, nested-folder classification, synthesis, and graph auditing are performed by the **external AI agent via MCP** (`src/mcp_server.py`, 29 tools).
 
-## 2. Mandatory MCP Protocol (28 Tools)
+## 2. Mandatory MCP Protocol (29 Tools)
 
-1. **Session Startup:** call `get_harness_status()`, `scan_inboxes_now()`, and `get_daily_brief(detail="compact")`.
+1. **First-Message Auto-Open UI & Session Startup:** when a user sends their first message about documents in a new chat context, immediately call `get_harness_status()` (which starts the local Web UI server if needed and opens `http://127.0.0.1:8765/` once per session when `[ui].auto_open_ui = true`, respecting the cooldown so tabs do not duplicate), followed by `scan_inboxes_now()` and `get_daily_brief(detail="compact")`. Call `open_web_ui(doc_id=..., page_num=...)` when explicitly opening the Web UI or jumping to a cited page.
 2. **Review Queue (Token-Efficient + Batch API):**
    - Fetch unreviewed or recheck-flagged documents via `get_review_queue(limit=20, detail="compact")` (or `list_documents(needs_review_only=True)`).
    - Fetch metadata batches via `batch_get_passports(doc_ids=[...], detail="compact")`; read text with `get_document_markdown(doc_id, start_page=1, end_page=5, max_chars=8000)` and tables via `get_document_tables(doc_id)` as needed.
@@ -32,7 +32,7 @@ This file defines the architecture, security boundaries, and MCP operational pro
 
 ## 3. Cross-Platform Workspace Map & Universal Agent Discovery
 
-Every AI IDE and CLI agent shares the exact same rules, MCP server (`portable-doc-harness`, 28 tools), and storage layout across operating systems:
+Every AI IDE and CLI agent shares the exact same rules, MCP server (`portable-doc-harness`, 29 tools), and storage layout across operating systems:
 
 | OS | Setup / Launch | Platform Python Venv | Native Open / Reveal |
 | --- | --- | --- | --- |
@@ -43,7 +43,8 @@ Every AI IDE and CLI agent shares the exact same rules, MCP server (`portable-do
 - **Agent Instruction Entrypoints:** `AGENTS.md` (canonical), `CLAUDE.md` (Claude Code), `GEMINI.md` (Gemini CLI / Antigravity), `.cursor/rules/docvault.mdc` (Cursor), `.github/copilot-instructions.md` (Copilot / VS Code), `.agents/rules/mcp-agent-protocol.md`, and project skill `.agents/skills/docvault-mcp/SKILL.md`.
 - **Generated MCP Snippets:** `setup.py --mcp-configs` updates workspace files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) and client snippets in `generated_mcp_configs/` (`antigravity_mcp.json`, `cursor_mcp.json`, `claude_desktop_mcp.json`, `claude_code_command.txt`, `codex_config.toml`, `windsurf_mcp.json`).
 - **Auto-Registration:** run `python setup.py --register-mcp <antigravity|cursor|claude-desktop|claude-code|codex|windsurf>` to register DocVault globally (never writes secrets/master keys).
-- **MCP Handshake Instructions:** `src/mcp_server.py` also injects OS, workspace path, storage zones, and the 28-tool workflow directly via `FastMCP(..., instructions=...)` and `get_harness_status()`.
+- **MCP Handshake Instructions:** `src/mcp_server.py` also injects OS, workspace path, storage zones, and the 29-tool workflow directly via `FastMCP(..., instructions=...)` and `get_harness_status()`.
+- **Unified Brand Icon & Desktop Shortcut:** the `DV` folded-sheet icon (`assets/docvault-icon.svg`) stays identical across the Web UI header, `/favicon.ico`, OS icon assets (`data/icons/`), and Desktop shortcuts (`~/Desktop/DocVault.app`, `DocVault.lnk`/`.url`, `DocVault.desktop`). Installers and `setup.py --create-shortcut` (or the `MCP & System` tab) create/update the Desktop shortcut.
 
 ## 4. Security & Engineering Discipline
 

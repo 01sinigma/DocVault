@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import HarnessConfig, check_sensitive_system_path, normalize_folder_path, resolve_path, to_portable_relpath
+from .desktop_integration import DOCVAULT_ICON_SVG, create_desktop_shortcut, get_desktop_shortcut_status, ui_base_url
 from .i18n import list_supported_locales, resolve_locale, topic_display_name
 from .i18n import t as i18n_t
 from .crypto_vault import (
@@ -315,7 +316,13 @@ class BulkDocActionRequest(BaseModel):
 
 
 class SystemPreferencesRequest(BaseModel):
-    language: str = "auto"
+    language: str | None = None
+    auto_open_ui: bool | None = None
+    auto_open_ui_cooldown_sec: int | None = None
+
+
+class CreateShortcutRequest(BaseModel):
+    mode: str = "smart"
 
 
 class ResetVaultRequest(BaseModel):
@@ -471,6 +478,10 @@ def api_status(request: Request, lang: str | None = Query(default=None)) -> dict
         "vault_locked": False,
         "key_source": key_src,
         "reranker_enabled": cfg.reranker_enabled,
+        "ui_url": ui_base_url(cfg),
+        "auto_open_ui": bool(cfg.auto_open_ui),
+        "auto_open_ui_cooldown_sec": int(cfg.auto_open_ui_cooldown_sec),
+        "desktop_shortcut": get_desktop_shortcut_status(cfg),
         "stats": db.get_stats(),
     }
 
@@ -1958,16 +1969,44 @@ def api_system_update_apply(request: Request) -> dict[str, Any]:
 @app.patch("/api/system/preferences")
 def api_system_preferences(req: SystemPreferencesRequest, request: Request) -> dict[str, Any]:
     cfg = HarnessConfig.load()
-    saved_lang = cfg.set_ui_language(req.language)
+    if req.language is not None:
+        cfg.set_ui_language(req.language)
+    if req.auto_open_ui is not None or req.auto_open_ui_cooldown_sec is not None:
+        cfg.set_ui_behavior(
+            auto_open_ui=req.auto_open_ui,
+            cooldown_sec=req.auto_open_ui_cooldown_sec,
+        )
     cfg.ensure_directories()
+    saved_lang = cfg.ui_language
     loc = _req_locale(request, cfg, None if saved_lang == "auto" else saved_lang)
-    log_event(cfg.logs_dir, "web_ui", "preferences_updated", {"language": saved_lang})
+    log_event(
+        cfg.logs_dir,
+        "web_ui",
+        "preferences_updated",
+        {"language": saved_lang, "auto_open_ui": cfg.auto_open_ui},
+    )
     return {
         "ok": True,
         "ui_language": saved_lang,
         "effective_language": loc,
         "supported_locales": list_supported_locales(),
+        "auto_open_ui": cfg.auto_open_ui,
+        "auto_open_ui_cooldown_sec": cfg.auto_open_ui_cooldown_sec,
     }
+
+
+@app.post("/api/system/create-shortcut")
+def api_system_create_shortcut(req: CreateShortcutRequest) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
+    res = create_desktop_shortcut(cfg, mode=req.mode)
+    log_event(
+        cfg.logs_dir,
+        "web_ui",
+        "desktop_shortcut_created",
+        {"mode": res.get("mode", ""), "platform": res.get("platform", ""), "ok": bool(res.get("ok"))},
+    )
+    return res
 
 
 @app.post("/api/system/reset-vault")
@@ -2098,16 +2137,12 @@ def api_system_reanalyze() -> dict[str, Any]:
 
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon() -> Response:
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-        '<rect width="64" height="64" rx="14" fill="#2563eb"/>'
-        '<path d="M18 16h18l10 10v22a2 2 0 0 1-2 2H18a2 2 0 0 1-2-2V18a2 2 0 0 1 2-2z" fill="#fff"/>'
-        '<path d="M36 16v10h10" fill="none" stroke="#93c5fd" stroke-width="2"/>'
-        '<rect x="22" y="32" width="20" height="3" rx="1.5" fill="#2563eb"/>'
-        '<rect x="22" y="39" width="14" height="3" rx="1.5" fill="#60a5fa"/>'
-        "</svg>"
-    )
-    return Response(content=svg, media_type="image/svg+xml")
+    return Response(content=DOCVAULT_ICON_SVG, media_type="image/svg+xml")
+
+
+@app.get("/api/icon.svg", include_in_schema=False)
+def api_icon_svg() -> Response:
+    return Response(content=DOCVAULT_ICON_SVG, media_type="image/svg+xml")
 
 
 _FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"

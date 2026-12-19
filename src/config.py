@@ -648,6 +648,17 @@ class HarnessConfig:
             return "auto"
         return normalize_locale(raw_lang) or "auto"
 
+    @property
+    def auto_open_ui(self) -> bool:
+        return bool(self.raw.get("ui", {}).get("auto_open_ui", True))
+
+    @property
+    def auto_open_ui_cooldown_sec(self) -> int:
+        try:
+            return max(0, min(86400, int(self.raw.get("ui", {}).get("auto_open_ui_cooldown_sec", 1800))))
+        except Exception:
+            return 1800
+
     def effective_locale(self, preferred: str | None = None, accept_language: str | None = None) -> str:
         return resolve_locale(preferred=preferred, accept_language=accept_language, cfg=self)
 
@@ -657,6 +668,23 @@ class HarnessConfig:
         self.raw.setdefault("ui", {})["language"] = target
         self.save()
         return target
+
+    def set_ui_behavior(
+        self,
+        *,
+        auto_open_ui: bool | None = None,
+        cooldown_sec: int | None = None,
+    ) -> dict[str, Any]:
+        ui_tbl = self.raw.setdefault("ui", {})
+        if auto_open_ui is not None:
+            ui_tbl["auto_open_ui"] = bool(auto_open_ui)
+        if cooldown_sec is not None:
+            ui_tbl["auto_open_ui_cooldown_sec"] = max(0, min(86400, int(cooldown_sec)))
+        self.save()
+        return {
+            "auto_open_ui": self.auto_open_ui,
+            "auto_open_ui_cooldown_sec": self.auto_open_ui_cooldown_sec,
+        }
 
     @property
     def watched_folders(self) -> list[dict[str, Any]]:

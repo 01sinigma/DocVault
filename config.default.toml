@@ -1,7 +1,9 @@
-config_version = 4
+config_version = 5
 
 [ui]
 language = "auto"
+auto_open_ui = true
+auto_open_ui_cooldown_sec = 1800
 
 [watched]
 rules = []

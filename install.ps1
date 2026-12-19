@@ -69,3 +69,11 @@ if ((-not (Test-Path $DistIndex)) -and (Test-Path $PkgJson) -and $npmCmd) {
 
 & $PyBin (Join-Path $RootDir "setup.py") --non-interactive @args
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+if (-not $env:CI -and -not ($args -contains "--no-shortcut")) {
+    try {
+        & $PyBin (Join-Path $RootDir "setup.py") --create-shortcut | Out-Null
+    } catch {
+        Write-Warning "Could not create Desktop shortcut automatically."
+    }
+}
