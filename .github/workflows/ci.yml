@@ -87,8 +87,7 @@ jobs:
           import shutil, tempfile
           from pathlib import Path
           from src.config import HarnessConfig
-          from src.crypto_vault import resolve_runtime_db_path, seal_active_vault_session
-          from src.db import HarnessDB
+          from src.crypto_vault import close_vault_sessions, seal_active_vault_session
           from src.ingest import build_pipeline, ingest_file
 
           with tempfile.TemporaryDirectory() as tmp:
@@ -99,13 +98,12 @@ jobs:
               cfg.raw["paths"]["ocria_cache_dir"] = str(Path("models/ocria-nano").resolve())
               cfg.raw["paths"]["embedder_cache_dir"] = str(Path("models/embedder").resolve())
               cfg.save()
-              cfg.ensure_directories()
 
-              db = HarnessDB(resolve_runtime_db_path(cfg), embedding_dim=cfg.embedding_dimensions)
-              parser, embedder = build_pipeline(cfg)
+              cfg, db, parser, embedder = build_pipeline(cfg)
               sample = work / "письмо от 15.05.2026.txt"
               sample.write_text("Счёт №42 от ООО Тест ИНН 7707083893", encoding="utf-8")
               res = ingest_file(sample, cfg, db, parser, embedder, move_from_inbox=False)
               assert res["status"] == "ingested", res
               seal_active_vault_session(cfg)
+              close_vault_sessions(seal=False)
               print("Unicode+spaces smoke OK:", res["archive_path"])
