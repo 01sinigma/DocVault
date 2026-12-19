@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
-import resource
+import os
 import shutil
 import sys
 import tempfile
@@ -14,6 +15,11 @@ import zipfile
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 
 import docx
 import openpyxl
@@ -25,10 +31,46 @@ if str(REPO_ROOT) not in sys.path:
 
 from src import mcp_server  # noqa: E402
 from src.config import HarnessConfig  # noqa: E402
+from src.crypto_vault import close_vault_sessions, resolve_runtime_db_path, seal_active_vault_session  # noqa: E402
 from src.db import HarnessDB  # noqa: E402
 from src.embedder import LocalEmbedder  # noqa: E402
 from src.ingest import ingest_file  # noqa: E402
 from src.parser import DocumentParser  # noqa: E402
+from src.runtime import get_model_manager  # noqa: E402
+
+
+def _peak_rss_mb() -> float:
+    """Return process peak RSS in MiB across macOS (bytes), Linux (KiB), and Windows."""
+    if resource is not None:
+        rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return round(rss / divisor, 1)
+    if sys.platform == "win32":
+        try:
+            from ctypes import wintypes
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _ProcessMemoryCounters()
+            pmc.cb = ctypes.sizeof(pmc)
+            proc = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
+            if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb):  # type: ignore[attr-defined]
+                return round(float(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0), 1)
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 def _make_image_or_pdf(path: Path, text_lines: list[str], *, as_pdf: bool = False) -> None:
@@ -199,8 +241,18 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
     return gt
 
 
-def run_benchmark(count: int) -> dict[str, Any]:
+def run_benchmark(count: int, *, encrypted: bool = False) -> dict[str, Any]:
     tmp_root = Path(tempfile.mkdtemp(prefix="docvault_bench_")).resolve()
+    prev_disable_keyring = os.environ.get("HARNESS_DISABLE_KEYRING")
+    prev_master_key = os.environ.get("HARNESS_MASTER_KEY")
+    prev_mcp = (
+        mcp_server._CFG,
+        mcp_server._CFG_MTIME,
+        mcp_server._DB,
+        mcp_server._EMBEDDER,
+        mcp_server._RERANKER,
+    )
+    cfg: HarnessConfig | None = None
     try:
         cfg_path = tmp_root / "config.toml"
         src_cfg = (REPO_ROOT / "config.toml") if (REPO_ROOT / "config.toml").is_file() else (REPO_ROOT / "config.default.toml")
@@ -211,12 +263,19 @@ def run_benchmark(count: int) -> dict[str, Any]:
         raw_cfg["paths"]["ocria_cache_dir"] = str(REPO_ROOT / "models" / "ocria-nano")
         raw_cfg["paths"]["embedder_cache_dir"] = str(REPO_ROOT / "models" / "embedder")
         raw_cfg["paths"]["reranker_cache_dir"] = str(REPO_ROOT / "models" / "reranker")
-        raw_cfg.setdefault("security", {})["encrypt_vault"] = False
+        sec_cfg = raw_cfg.setdefault("security", {})
+        sec_cfg["encrypt_vault"] = bool(encrypted)
+        if encrypted:
+            os.environ["HARNESS_DISABLE_KEYRING"] = "1"
+            if not os.environ.get("HARNESS_MASTER_KEY", "").strip():
+                os.environ["HARNESS_MASTER_KEY"] = "docvault-benchmark-key-2026"
+            sec_cfg["use_system_keyring"] = False
         cfg = HarnessConfig(raw=raw_cfg, config_path=cfg_path, root_dir=tmp_root)
         cfg.save()
         cfg.ensure_directories()
 
-        db = HarnessDB(cfg.db_path, embedding_dim=cfg.embedding_dimensions)
+        db_path = resolve_runtime_db_path(cfg) if encrypted else cfg.db_path
+        db = HarnessDB(db_path, embedding_dim=cfg.embedding_dimensions)
         parser = DocumentParser(
             backend=cfg.ocr_backend,
             cache_dir=cfg.ocria_cache_dir,
@@ -338,10 +397,13 @@ def run_benchmark(count: int) -> dict[str, Any]:
                 visual_exact_hits += 1
 
         query_sec = round(time.perf_counter() - t1, 2)
-        integrity = db.check_integrity(tmp_root)
-        max_rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024), 1)
+        if encrypted:
+            seal_active_vault_session(cfg, force=True)
+        integrity = db.check_integrity(tmp_root, encrypt_vault=bool(encrypted))
+        max_rss_mb = _peak_rss_mb()
 
         report = {
+            "encrypted": bool(encrypted),
             "count_requested": count,
             "indexed_documents": db.get_stats()["documents"],
             "ingest_seconds": ingest_sec,
@@ -365,6 +427,22 @@ def run_benchmark(count: int) -> dict[str, Any]:
             "db_integrity_ok": bool(integrity["ok"]),
         }
     finally:
+        if encrypted and cfg is not None:
+            try:
+                seal_active_vault_session(cfg, force=False)
+            except Exception:
+                pass
+        close_vault_sessions(seal=False)
+        get_model_manager().clear()
+        mcp_server._CFG, mcp_server._CFG_MTIME, mcp_server._DB, mcp_server._EMBEDDER, mcp_server._RERANKER = prev_mcp
+        if prev_disable_keyring is None:
+            os.environ.pop("HARNESS_DISABLE_KEYRING", None)
+        else:
+            os.environ["HARNESS_DISABLE_KEYRING"] = prev_disable_keyring
+        if prev_master_key is None:
+            os.environ.pop("HARNESS_MASTER_KEY", None)
+        else:
+            os.environ["HARNESS_MASTER_KEY"] = prev_master_key
         shutil.rmtree(tmp_root, ignore_errors=True)
 
     assert not tmp_root.exists(), f"Temp benchmark dir was not cleaned up: {tmp_root}"
@@ -375,8 +453,9 @@ def run_benchmark(count: int) -> dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser(description="DocVault blind stress benchmark")
     ap.add_argument("--count", type=int, default=200, help="Number of multi-format files to generate (default: 200)")
+    ap.add_argument("--encrypted", action="store_true", help="Run benchmark with AES-256-GCM vault encryption enabled")
     args = ap.parse_args()
-    rep = run_benchmark(max(20, int(args.count)))
+    rep = run_benchmark(max(20, int(args.count)), encrypted=bool(args.encrypted))
     print(json.dumps(rep, ensure_ascii=False, indent=2))
     if (
         rep["exact_recall_pct"] < 100.0

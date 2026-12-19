@@ -18,11 +18,12 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install frontend dependencies & verify build
+      - name: Install frontend dependencies, build & test
         working-directory: frontend
         run: |
           npm ci
           npm run build
+          npm test
           test -f dist/index.html
 
   test:
@@ -78,9 +79,28 @@ jobs:
         run: |
           python -c "from pathlib import Path; assert Path('frontend/dist/index.html').is_file()"
 
+      - name: Verify POSIX launcher & installer syntax
+        if: runner.os != 'Windows'
+        run: |
+          bash -n start.sh install.sh
+
+      - name: Verify Windows launcher & installer PowerShell syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($f in @("start.ps1", "install.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+          }
+
       - name: Run pytest suite
         run: |
-          pytest -v tests/test_harness.py
+          pytest -v tests/
 
       - name: Unicode + spaces root path smoke check
         shell: python

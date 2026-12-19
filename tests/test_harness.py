@@ -527,37 +527,53 @@ def test_rules_mcp_configs_and_tool_inventory(env):
     tools = asyncio.run(mcp_server.mcp.list_tools())
     tool_names = {t.name for t in tools}
     expected_tools = {
+        "add_event",
+        "batch_get_passports",
+        "batch_update_document_analysis",
+        "compare_documents",
+        "export_obsidian_vault",
+        "find_by_date",
+        "find_exact",
+        "get_daily_brief",
+        "get_document_markdown",
+        "get_document_passport",
+        "get_document_tables",
+        "get_graph_context",
         "get_harness_status",
-        "scan_inboxes_now",
+        "get_page_image",
+        "get_review_queue",
+        "get_upgrade_plan",
         "ingest_file_now",
         "list_documents",
-        "get_review_queue",
-        "get_document_passport",
-        "batch_get_passports",
-        "get_document_markdown",
-        "get_document_tables",
-        "get_page_image",
-        "find_exact",
-        "find_by_date",
-        "search_documents",
-        "get_graph_context",
-        "update_document_analysis",
-        "batch_update_document_analysis",
+        "list_quarantine",
+        "manage_events",
         "manage_folders",
-        "review_graph_relations",
-        "request_recheck",
-        "update_page_markdown",
+        "manage_memory",
+        "manage_notebooks",
+        "manage_todos",
         "mark_document_superseded",
         "memory_save",
         "memory_search",
-        "add_event",
-        "get_daily_brief",
-        "export_obsidian_vault",
-        "manage_todos",
-        "manage_notebooks",
         "open_web_ui",
+        "request_recheck",
+        "review_document_tags",
+        "review_graph_relations",
+        "run_archive_upgrade",
+        "scan_inboxes_now",
+        "search_documents",
+        "update_document_analysis",
+        "update_page_markdown",
     }
     assert tool_names == expected_tools
+
+    resources = asyncio.run(mcp_server.mcp.list_resources())
+    assert {str(r.uri) for r in resources} == {"docvault://status", "docvault://folders"}
+
+    templates = asyncio.run(mcp_server.mcp.list_resource_templates())
+    assert {str(t.uri_template) for t in templates} == {"docvault://doc/{doc_id}/passport"}
+
+    prompts = asyncio.run(mcp_server.mcp.list_prompts())
+    assert {p.name for p in prompts} == {"triage_inbox", "audit_graph", "vlm_ocr_queue"}
 
     out_dir = harness_setup.generate_mcp_configs(env.cfg)
     agy_cfg = json.loads((out_dir / "antigravity_mcp.json").read_text(encoding="utf-8"))
@@ -1777,9 +1793,9 @@ def test_migrations_multilayer_graph_todos_notebooks_downloads_and_legacy_docs(e
     import io
     import zipfile as _zf
 
-    # 1. Verify PRAGMA user_version == 3 & folders/todos/notebooks tables exist
+    # 1. Verify PRAGMA user_version == 5 & folders/todos/notebooks tables exist
     with env.db._connect() as conn:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 3
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 5
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"todo_items", "notebooks", "folders"} <= tables
 
@@ -2183,8 +2199,8 @@ def test_ui_polish_upload_format_guard_md_images_and_extraction_stats(env):
     )
     sanitized = _sanitize_broken_md_images(sample_md)
     assert "![](img_p1_1.png)" not in sanitized
-    assert "*[Иллюстрация в оригинале: img_p1_1.png]*" in sanitized
-    assert "*[Иллюстрация: Monetary Chart]*" in sanitized
+    assert "*[Image in original: img_p1_1.png]*" in sanitized
+    assert "*[Image: Monetary Chart]*" in sanitized
     assert "![Rendered](/api/documents/abc/pages/1/render)" in sanitized
     assert "![Remote](https://example.com/chart.png)" in sanitized
 
