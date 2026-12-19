@@ -32,12 +32,16 @@ _FALLBACK_ICON_SVG = (
     '<stop offset="100%" stop-color="#2563eb"/>'
     "</linearGradient></defs>"
     '<rect width="64" height="64" rx="14" fill="url(#dvBg)"/>'
-    '<path d="M17 12h20l11 11v27a3 3 0 0 1-3 3H17a3 3 0 0 1-3-3V15a3 3 0 0 1 3-3z" fill="#ffffff"/>'
-    '<path d="M37 12v9a2 2 0 0 0 2 2h9z" fill="#dbeafe"/>'
-    '<path d="M37 12v9a2 2 0 0 0 2 2h9" fill="none" stroke="#93c5fd" stroke-width="1.5" stroke-linejoin="round"/>'
-    '<path fill="#1d4ed8" fill-rule="evenodd" d="M19.5 25h4.3a6.2 7.5 0 0 1 0 15h-4.3V25zm2.7 2.4v10.2h1.6a3.4 5.1 0 0 0 0-10.2h-1.6z"/>'
-    '<path fill="#1d4ed8" d="M32 25h2.9l2.6 10.8L40.1 25H43l-4 15h-3L32 25z"/>'
-    '<rect x="19.5" y="44.5" width="23" height="3.2" rx="1.6" fill="#60a5fa"/>'
+    '<path d="M10 17a3 3 0 0 1 3-3h12l4 5h22a3 3 0 0 1 3 3v24a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4V17z" fill="#93c5fd"/>'
+    '<rect x="17" y="13" width="28" height="14" rx="2" fill="#eff6ff"/>'
+    '<rect x="10" y="21" width="44" height="29" rx="4" fill="#ffffff"/>'
+    '<path fill="#1d4ed8" fill-rule="evenodd" d="M14.5 27h3.6a5.4 6.5 0 0 1 0 13h-3.6V27zm2.3 2.1v8.8h1.3a3 4.4 0 0 0 0-8.8h-1.3z"/>'
+    '<path fill="#1d4ed8" d="M25.2 27h2.5l2.1 9.2L32 27h2.5l-3.4 13h-2.5l-3.4-13z"/>'
+    '<rect x="14.5" y="42.8" width="18" height="2.8" rx="1.4" fill="#60a5fa"/>'
+    '<circle cx="47" cy="46" r="10.5" fill="#1e3a8a" stroke="#ffffff" stroke-width="2.2"/>'
+    '<path d="M43.8 45v-2a3.2 3.2 0 0 1 6.4 0v2" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>'
+    '<rect x="42.2" y="45" width="9.6" height="6.8" rx="1.6" fill="#ffffff"/>'
+    '<circle cx="47" cy="48.3" r="1.2" fill="#1e3a8a"/>'
     "</svg>"
 )
 DOCVAULT_ICON_SVG = (
@@ -54,7 +58,7 @@ _ICNS_ENTRIES: tuple[tuple[bytes, int], ...] = (
 
 
 def _draw_brand_image(size: int) -> Image.Image:
-    """Render the hybrid DocVault icon cleanly without relying on system fonts."""
+    """Render Variant 1 (Vault Folder + Peeking Sheet + DV + Padlock) without system fonts."""
     work = max(64, int(size) * 2)
     s = work / 64.0
     img = Image.new("RGBA", (work, work), (0, 0, 0, 0))
@@ -76,76 +80,105 @@ def _draw_brand_image(size: int) -> Image.Image:
     mdraw.rounded_rectangle([(0, 0), (work - 1, work - 1)], radius=max(2, round(14 * s)), fill=255)
     img.paste(grad, (0, 0), mask)
 
-    # White folded document sheet matching SVG M17 12h20l11 11v27a3 3 0 0 1-3 3H17a3 3 0 0 1-3-3V15a3 3 0 0 1 3-3z
     white = (255, 255, 255, 255)
-    fold_fill = (219, 234, 254, 255)  # #dbeafe
-    fold_line = (147, 197, 253, 255)  # #93c5fd
-    accent_dark = (29, 78, 216, 255)  # #1d4ed8
+    folder_back = (147, 197, 253, 255)  # #93c5fd
+    sheet_peek = (239, 246, 255, 255)   # #eff6ff
+    accent_dark = (29, 78, 216, 255)    # #1d4ed8
     accent_light = (96, 165, 250, 255)  # #60a5fa
+    navy_badge = (30, 58, 138, 255)     # #1e3a8a
 
-    sheet_mask = Image.new("L", (work, work), 0)
-    smdraw = ImageDraw.Draw(sheet_mask)
-    smdraw.rounded_rectangle(
-        [(round(14 * s), round(12 * s)), (round(48 * s), round(53 * s))],
+    # 1. Back archive folder silhouette + tab (#93c5fd)
+    draw.rounded_rectangle(
+        [(10 * s, 14 * s), (26.5 * s, 23 * s)],
         radius=max(1, round(3 * s)),
-        fill=255,
+        fill=folder_back,
     )
-    # Cut off the top-right triangle along the exact diagonal (37,12) -> (48,23)
-    smdraw.polygon(
-        [(round(36 * s), round(11 * s)), (round(49 * s), round(11 * s)), (round(49 * s), round(24 * s))],
-        fill=0,
-    )
-    white_layer = Image.new("RGBA", (work, work), white)
-    img.paste(white_layer, (0, 0), sheet_mask)
-
-    # Folded corner triangle + crease (exact flush against sheet edge)
     draw.polygon(
-        [(round(37 * s), round(12 * s)), (round(37 * s), round(23 * s)), (round(48 * s), round(23 * s))],
-        fill=fold_fill,
+        [(23 * s, 14 * s), (25 * s, 14 * s), (29.2 * s, 19 * s), (23 * s, 19 * s)],
+        fill=folder_back,
     )
-    lw = max(1, round(1.4 * s))
-    draw.line(
-        [(round(37 * s), round(12.3 * s)), (round(37 * s), round(23 * s)), (round(47.7 * s), round(23 * s))],
-        fill=fold_line,
-        width=lw,
+    draw.rounded_rectangle(
+        [(10 * s, 19 * s), (54 * s, 50 * s)],
+        radius=max(1, round(3.5 * s)),
+        fill=folder_back,
     )
 
-    # Vector monogram "D" matching SVG arc bounds (x=19.5..30.0, y=25..40)
-    draw.rectangle([(19.5 * s, 25 * s), (23.8 * s, 40 * s)], fill=accent_dark)
+    # 2. Peeking white document sheet inside folder (#eff6ff)
+    draw.rounded_rectangle(
+        [(17 * s, 13 * s), (45 * s, 27 * s)],
+        radius=max(1, round(2 * s)),
+        fill=sheet_peek,
+    )
+
+    # 3. Front white folder pocket (#ffffff)
+    draw.rounded_rectangle(
+        [(10 * s, 21 * s), (54 * s, 50 * s)],
+        radius=max(1, round(4 * s)),
+        fill=white,
+    )
+
+    # 4. Crisp vector monogram "D" (x=14.5..23.5, y=27..40)
+    draw.rectangle([(14.5 * s, 27 * s), (18.2 * s, 40 * s)], fill=accent_dark)
     draw.chord(
-        [(17.6 * s, 25 * s), (30.0 * s, 40 * s)],
+        [(12.6 * s, 27 * s), (23.5 * s, 40 * s)],
         start=270,
         end=90,
         fill=accent_dark,
     )
-    draw.rectangle([(22.2 * s, 27.4 * s), (23.8 * s, 37.6 * s)], fill=white)
+    draw.rectangle([(16.8 * s, 29.1 * s), (18.2 * s, 37.9 * s)], fill=white)
     draw.chord(
-        [(20.4 * s, 27.4 * s), (27.2 * s, 37.6 * s)],
+        [(15.0 * s, 29.1 * s), (21.1 * s, 37.9 * s)],
         start=270,
         end=90,
         fill=white,
     )
-    # Restore clean vertical inner spine edge
-    draw.rectangle([(19.5 * s, 25 * s), (22.2 * s, 40 * s)], fill=accent_dark)
+    draw.rectangle([(14.5 * s, 27 * s), (16.8 * s, 40 * s)], fill=accent_dark)
 
-    # Vector monogram "V" matching SVG polygon
+    # 5. Crisp vector monogram "V" (x=25.2..34.5, y=27..40)
     v_poly = [
-        (32.0 * s, 25.0 * s),
-        (34.9 * s, 25.0 * s),
-        (37.5 * s, 35.8 * s),
-        (40.1 * s, 25.0 * s),
-        (43.0 * s, 25.0 * s),
-        (39.0 * s, 40.0 * s),
-        (36.0 * s, 40.0 * s),
+        (25.2 * s, 27.0 * s),
+        (27.7 * s, 27.0 * s),
+        (29.85 * s, 36.2 * s),
+        (32.0 * s, 27.0 * s),
+        (34.5 * s, 27.0 * s),
+        (31.1 * s, 40.0 * s),
+        (28.6 * s, 40.0 * s),
     ]
     draw.polygon(v_poly, fill=accent_dark)
 
-    # Bottom accent bar
+    # 6. Accent bar below DV (#60a5fa)
     draw.rounded_rectangle(
-        [(19.5 * s, 44.5 * s), (42.5 * s, 47.7 * s)],
-        radius=max(1, round(1.6 * s)),
+        [(14.5 * s, 42.8 * s), (32.5 * s, 45.6 * s)],
+        radius=max(1, round(1.4 * s)),
         fill=accent_light,
     )
+
+    # 7. Circular padlock vault badge at bottom-right (cx=47, cy=46, r=10.5 + 2.2 white border)
+    cx, cy = 47.0 * s, 46.0 * s
+    outer_r = 11.6 * s
+    inner_r = 9.4 * s
+    draw.ellipse([(cx - outer_r, cy - outer_r), (cx + outer_r, cy + outer_r)], fill=white)
+    draw.ellipse([(cx - inner_r, cy - inner_r), (cx + inner_r, cy + inner_r)], fill=navy_badge)
+
+    # Padlock U-shackle (x=43.8..50.2, arch top y=39.8, legs down to y=45)
+    draw.rounded_rectangle(
+        [(42.8 * s, 38.8 * s), (51.2 * s, 47.0 * s)],
+        radius=max(2, round(4.2 * s)),
+        fill=white,
+    )
+    draw.rounded_rectangle(
+        [(44.8 * s, 40.8 * s), (49.2 * s, 46.5 * s)],
+        radius=max(1, round(2.2 * s)),
+        fill=navy_badge,
+    )
+    # Padlock body + keyhole dot
+    draw.rounded_rectangle(
+        [(42.2 * s, 45.0 * s), (51.8 * s, 51.8 * s)],
+        radius=max(1, round(1.6 * s)),
+        fill=white,
+    )
+    draw.ellipse([(45.8 * s, 47.1 * s), (48.2 * s, 49.5 * s)], fill=navy_badge)
+
     return img.resize((size, size), Image.Resampling.LANCZOS)
 
 
