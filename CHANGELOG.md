@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] — 2026-12-20
+
+### Added
+- **Non-Destructive Updates, Schema v5 & Incremental Archive Upgrade:** Added `src/upgrade_engine.py` (`compute_upgrade_plan`, `run_archive_upgrade`), forward-only `SCHEMA_VERSION = 5` migration (`documents.{parse_version,chunk_version,tag_version,embed_signature}`, `pages.text_source`), `config_version = 7` with `[updates]` section, `.pending_restart.json` persistence, graceful one-click restart (`POST /api/system/restart` + `start.sh`/`start.ps1` exit-code `42` supervised loop with POSIX `os.execv` and Windows detached spawn fallback), header update indicator pill, persistent restart banner with auto-reload, post-update upgrade banner (`missing_only` / `all` / `later`), 36 MCP tools (`get_upgrade_plan`, `run_archive_upgrade`, enriched `get_harness_status`), and updated IDE/agent rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/docvault.mdc`, `.github/copilot-instructions.md`, `.agents/`).
+- **Hardware-Aware Compute Engine & Recursive Archive Auto-Watch:** Added `src/hardware.py` (GPU/RAM/VRAM profiling, OOM batch halving & CPU fallback circuit breaker, RAM pressure and large-file guards), `auto_watch_archive` (indexing direct drops in `data/archive/` without self-trigger loops), recursive `watched` folder subfolder preservation, and `GET /api/system/hardware` + Diagnostics Compute UI.
+- **Web UI Overhaul, Security Hardening & Live SSE Jobs:** Added `src/web_events.py` and `src/web_jobs.py` (SSE live sync + cancellable background jobs), `GlobalSearchModal` (`Ctrl/Cmd+K`), accessible `<Modal>` dialogs replacing native `window.confirm`/`alert`, lazy-split Vite vendor/locale/tab chunks, 10-locale & security smoke tests (`frontend/tests/frontend_smoke.test.mjs`), ASGI security headers/CSP/CSRF session token, vault lock `423` + unlock rate-limiting `429` + vault rekey, expanded MCP surface (36 tools, 3 resources, 3 prompts), and 53 automated pytest + 3 frontend smoke tests.
+
 ## [1.2.0] — 2026-12-19
 
 ### Added
