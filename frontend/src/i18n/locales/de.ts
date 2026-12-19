@@ -578,4 +578,13 @@ export const de: TranslationDict = {
   upgradeConfirmAllSubmit: 'Sicheren Scan starten',
   upgradeCancelJobBtn: 'Abbrechen',
   suggestReanalyzeHint: 'Dieses Update verbessert Parsing oder Indexierung — führe nach dem Neustart ein inkrementelles Archiv-Upgrade aus.',
+  checkIntervalHoursLabel: 'Prüfintervall (Stunden)',
+  autoLightweightUpgradeLabel: 'Leichte Cache- und Tag-Upgrades beim Start automatisch anwenden',
+  copyDiagnosticsBtn: 'Diagnose kopieren',
+  copyDiagnosticsOk: 'Bereinigte Diagnose in Zwischenablage kopiert',
+  upgradeHistoryTitle: 'Letzte Archiv-Upgrades',
+  upgradeHistoryEmpty: 'Noch keine Archiv-Upgrades erfasst.',
+  upgradeHistorySummary: '{updated} aktualisiert · {reparsed} neu geparst · {vlm} VLM erhalten',
+  upgradeFormatBreakdown: 'Formate: {formats}',
+  upgradeHistoryLightweight: 'Auto (leicht)',
 };

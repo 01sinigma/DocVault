@@ -25,6 +25,7 @@ from .ingest import (
 from .logging_utils import log_event
 from .parser import (
     CHUNK_PIPELINE_VERSION,
+    PARSE_FORMAT_VERSIONS,
     PARSE_PIPELINE_VERSION,
     SUPPORTED_EXTENSIONS,
     TAG_RULES_VERSION,
@@ -33,6 +34,7 @@ from .parser import (
     build_parent_child_chunks,
     extract_entities,
     extract_markdown_headings,
+    get_parse_version_for_ext,
 )
 
 _SEAL_EVERY_DOCS = 20
@@ -190,6 +192,82 @@ def _write_parsed_cache(
     return new_md_rel, new_json_rel
 
 
+def _load_doc_artifacts(conn: Any, doc_id: str) -> tuple[list[Any], list[Any], list[Any]]:
+    """Load persisted page, table, and entity rows for one document."""
+    page_rows = conn.execute(
+        """
+        SELECT page_num, text, blocks_json, embedding_blob,
+               needs_vlm_ocr, screenshot_path, text_source
+        FROM pages
+        WHERE doc_id = ?
+        ORDER BY page_num ASC
+        """,
+        (doc_id,),
+    ).fetchall()
+    table_rows = conn.execute(
+        """
+        SELECT page_num, table_idx, markdown, csv_text, row_count, col_count
+        FROM tables_data
+        WHERE doc_id = ?
+        ORDER BY page_num ASC, table_idx ASC
+        """,
+        (doc_id,),
+    ).fetchall()
+    entity_rows = conn.execute(
+        """
+        SELECT page_num, entity_type, value, normalized_value
+        FROM entities
+        WHERE doc_id = ?
+        ORDER BY page_num ASC, id ASC
+        """,
+        (doc_id,),
+    ).fetchall()
+    return page_rows, table_rows, entity_rows
+
+
+def _rows_to_cache_payload(
+    page_rows: list[Any],
+    table_rows: list[Any],
+    entity_rows: list[Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert SQLite rows into the dict structures expected by _write_parsed_cache."""
+    db_pages: list[dict[str, Any]] = [
+        {
+            "page_num": int(pr["page_num"]),
+            "text": str(pr["text"] or ""),
+            "blocks": _parse_json_safe(pr["blocks_json"], []),
+            "needs_vlm_ocr": bool(pr["needs_vlm_ocr"]),
+            "screenshot_path": str(pr["screenshot_path"] or ""),
+            "text_source": str(pr["text_source"] or "parser"),
+        }
+        for pr in page_rows
+    ]
+    return db_pages, [dict(tr) for tr in table_rows], [dict(er) for er in entity_rows]
+
+
+def _update_parsed_cache_paths(
+    db: HarnessDB,
+    doc_id: str,
+    new_md_rel: str | None,
+    new_json_rel: str | None,
+) -> None:
+    """Update md_path/json_path columns when fallback cache paths were used."""
+    if new_md_rel is None and new_json_rel is None:
+        return
+    with db._connect() as conn:
+        updates: list[str] = []
+        u_params: list[Any] = []
+        if new_md_rel is not None:
+            updates.append("md_path = ?")
+            u_params.append(new_md_rel)
+        if new_json_rel is not None:
+            updates.append("json_path = ?")
+            u_params.append(new_json_rel)
+        u_params.append(doc_id)
+        conn.execute(f"UPDATE documents SET {', '.join(updates)} WHERE doc_id = ?", u_params)
+        conn.commit()
+
+
 def _merge_protected_pages(
     parsed_pages: list[dict[str, Any]],
     parsed_tables: list[dict[str, Any]],
@@ -271,6 +349,7 @@ def get_pipeline_versions(cfg: HarnessConfig) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "parse_version": PARSE_PIPELINE_VERSION,
+        "parse_format_versions": dict(PARSE_FORMAT_VERSIONS),
         "chunk_version": CHUNK_PIPELINE_VERSION,
         "tag_version": TAG_RULES_VERSION,
         "embed_signature": cfg.embed_signature,
@@ -294,7 +373,7 @@ def compute_upgrade_plan(
     with db._connect() as conn:
         docs_rows = conn.execute(
             """
-            SELECT doc_id, filename, topic, status, md_path, json_path,
+            SELECT doc_id, filename, original_filename, topic, status, md_path, json_path,
                    parse_version, chunk_version, tag_version, embed_signature,
                    centroid_blob, page_count, original_path, archive_path
             FROM documents
@@ -324,6 +403,7 @@ def compute_upgrade_plan(
         }
 
     stale_parse: list[str] = []
+    stale_parse_by_format_raw: dict[str, int] = {}
     missing_chunks: list[str] = []
     stale_tags: list[str] = []
     stale_embeddings: list[str] = []
@@ -345,10 +425,13 @@ def compute_upgrade_plan(
         tag_ver = int(row["tag_version"] or 0)
         doc_embed_sig = str(row["embed_signature"] or "")
         centroid_blob = row["centroid_blob"]
+        doc_ext = Path(str(row["original_filename"] or row["filename"] or row["archive_path"] or "")).suffix.lower() or "unknown"
+        expected_parse_ver = get_parse_version_for_ext("" if doc_ext == "unknown" else doc_ext)
 
-        if parse_ver < PARSE_PIPELINE_VERSION:
+        if parse_ver < expected_parse_ver:
             stale_parse.append(did)
             reasons.append("stale_parse")
+            stale_parse_by_format_raw[doc_ext] = stale_parse_by_format_raw.get(doc_ext, 0) + 1
         if page_total > 0 and (chunk_ver < CHUNK_PIPELINE_VERSION or (nonempty_pages > 0 and chunk_count == 0)):
             missing_chunks.append(did)
             reasons.append("missing_chunks")
@@ -384,6 +467,15 @@ def compute_upgrade_plan(
                     }
                 )
 
+    stale_parse_by_format = {k: stale_parse_by_format_raw[k] for k in sorted(stale_parse_by_format_raw)}
+    quarantine_retryable_by_format_raw: dict[str, int] = {}
+    for fn in quarantine_retryable_files:
+        q_ext = Path(fn).suffix.lower() or "unknown"
+        quarantine_retryable_by_format_raw[q_ext] = quarantine_retryable_by_format_raw.get(q_ext, 0) + 1
+    quarantine_retryable_by_format = {
+        k: quarantine_retryable_by_format_raw[k] for k in sorted(quarantine_retryable_by_format_raw)
+    }
+
     total_affected_docs = len(affected_union)
     quarantine_retryable = len(quarantine_retryable_files)
     needs_upgrade = total_affected_docs > 0 or quarantine_retryable > 0
@@ -404,6 +496,8 @@ def compute_upgrade_plan(
             "truncated_docs": truncated_docs,
             "quarantine_retryable": quarantine_retryable,
         },
+        "stale_parse_by_format": stale_parse_by_format,
+        "quarantine_retryable_by_format": quarantine_retryable_by_format,
         "affected_doc_ids": {
             "stale_parse": stale_parse,
             "missing_chunks": missing_chunks,
@@ -494,7 +588,7 @@ def run_archive_upgrade(
         with db._connect() as conn:
             row = conn.execute(
                 """
-                SELECT doc_id, filename, topic, archive_path, original_path,
+                SELECT doc_id, filename, original_filename, topic, archive_path, original_path,
                        md_path, json_path, doc_date, doc_type, subject,
                        sender, recipient, outline_json, locked_fields_json,
                        status, parse_version, chunk_version, tag_version,
@@ -506,36 +600,10 @@ def run_archive_upgrade(
             ).fetchone()
             if row is None:
                 continue
-            existing_page_rows = conn.execute(
-                """
-                SELECT page_num, text, blocks_json, embedding_blob,
-                       needs_vlm_ocr, screenshot_path, text_source
-                FROM pages
-                WHERE doc_id = ?
-                ORDER BY page_num ASC
-                """,
-                (doc_id,),
-            ).fetchall()
-            existing_table_rows = conn.execute(
-                """
-                SELECT page_num, table_idx, markdown, csv_text, row_count, col_count
-                FROM tables_data
-                WHERE doc_id = ?
-                ORDER BY page_num ASC, table_idx ASC
-                """,
-                (doc_id,),
-            ).fetchall()
-            existing_entity_rows = conn.execute(
-                """
-                SELECT page_num, entity_type, value, normalized_value
-                FROM entities
-                WHERE doc_id = ?
-                ORDER BY page_num ASC, id ASC
-                """,
-                (doc_id,),
-            ).fetchall()
+            existing_page_rows, existing_table_rows, existing_entity_rows = _load_doc_artifacts(conn, doc_id)
 
         filename = str(row["filename"] or "")
+        doc_ext = Path(str(row["original_filename"] or row["filename"] or row["archive_path"] or "")).suffix.lower()
         topic = str(row["topic"] or "")
         doc_date = str(row["doc_date"] or "")
         doc_type = str(row["doc_type"] or "document")
@@ -707,7 +775,7 @@ def run_archive_upgrade(
                         db.add_entities_and_build_relations(doc_id, merged_entities)
                         db.stamp_document_pipeline_versions(
                             doc_id,
-                            parse_version=PARSE_PIPELINE_VERSION,
+                            parse_version=get_parse_version_for_ext(doc_ext),
                             chunk_version=CHUNK_PIPELINE_VERSION if chunks_ok else None,
                             embed_signature=cfg.embed_signature if embedded_all_now else None,
                         )
@@ -724,19 +792,7 @@ def run_archive_upgrade(
                             outline=eff_outline,
                             truncated=bool(parsed.truncated),
                         )
-                        if new_md_rel is not None or new_json_rel is not None:
-                            with db._connect() as conn:
-                                updates: list[str] = []
-                                u_params: list[Any] = []
-                                if new_md_rel is not None:
-                                    updates.append("md_path = ?")
-                                    u_params.append(new_md_rel)
-                                if new_json_rel is not None:
-                                    updates.append("json_path = ?")
-                                    u_params.append(new_json_rel)
-                                u_params.append(doc_id)
-                                conn.execute(f"UPDATE documents SET {', '.join(updates)} WHERE doc_id = ?", u_params)
-                                conn.commit()
+                        _update_parsed_cache_paths(db, doc_id, new_md_rel, new_json_rel)
 
                 reparsed += 1
                 if embedded_all_now or pages_to_embed_idx:
@@ -757,19 +813,11 @@ def run_archive_upgrade(
                         }
                     )
 
-                db_pages: list[dict[str, Any]] = [
-                    {
-                        "page_num": int(pr["page_num"]),
-                        "text": str(pr["text"] or ""),
-                        "blocks": _parse_json_safe(pr["blocks_json"], []),
-                        "needs_vlm_ocr": bool(pr["needs_vlm_ocr"]),
-                        "screenshot_path": str(pr["screenshot_path"] or ""),
-                        "text_source": str(pr["text_source"] or "parser"),
-                    }
-                    for pr in existing_page_rows
-                ]
-                db_tables = [dict(tr) for tr in existing_table_rows]
-                db_entities = [dict(er) for er in existing_entity_rows]
+                db_pages, db_tables, db_entities = _rows_to_cache_payload(
+                    existing_page_rows,
+                    existing_table_rows,
+                    existing_entity_rows,
+                )
 
                 counterparty = sender or next(
                     (e["value"] for e in db_entities if e.get("entity_type") in {"email", "inn", "iban"}),
@@ -868,19 +916,7 @@ def run_archive_upgrade(
                                     outline=eff_outline,
                                     truncated=(str(row["status"] or "") == "truncated"),
                                 )
-                                if new_md_rel is not None or new_json_rel is not None:
-                                    with db._connect() as conn:
-                                        updates = []
-                                        u_params = []
-                                        if new_md_rel is not None:
-                                            updates.append("md_path = ?")
-                                            u_params.append(new_md_rel)
-                                        if new_json_rel is not None:
-                                            updates.append("json_path = ?")
-                                            u_params.append(new_json_rel)
-                                        u_params.append(doc_id)
-                                        conn.execute(f"UPDATE documents SET {', '.join(updates)} WHERE doc_id = ?", u_params)
-                                        conn.commit()
+                                _update_parsed_cache_paths(db, doc_id, new_md_rel, new_json_rel)
                                 parsed_cache_rebuilt += 1
                                 doc_changed = True
         except Exception as exc:
@@ -1018,4 +1054,95 @@ def run_archive_upgrade(
         "relations": rel_res,
         "errors": errors,
         "plan_after": compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=True),
+    }
+
+
+def run_lightweight_upgrade_if_enabled(
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    *,
+    actor: str = "auto_lightweight",
+) -> dict[str, Any]:
+    """Rebuild missing parsed caches and recheck stale tags without running OCR, ML embeddings, or quarantine retries."""
+    if not cfg.updates_auto_apply_lightweight:
+        return {"ok": True, "ran": False, "reason": "disabled"}
+
+    plan = compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=True)
+    missing_cache_ids = list(plan.get("affected_doc_ids", {}).get("missing_parsed_files") or [])
+    stale_tags_count = int(plan.get("counts", {}).get("stale_tags") or 0)
+    if not missing_cache_ids and stale_tags_count == 0:
+        return {"ok": True, "ran": False, "reason": "up_to_date"}
+
+    root_res = cfg.root_dir.resolve()
+    parsed_cache_rebuilt = 0
+    tags_res: dict[str, Any] = {}
+
+    with _INGEST_THREAD_LOCK:
+        sess = get_active_vault_session(cfg) if cfg.encrypt_vault else None
+        batch_ctx = sess.batch_write() if sess is not None else nullcontext()
+        with batch_ctx:
+            for did in missing_cache_ids:
+                with db._connect() as conn:
+                    row = conn.execute(
+                        """
+                        SELECT doc_id, filename, md_path, json_path, outline_json, status
+                        FROM documents
+                        WHERE doc_id = ?
+                        """,
+                        (did,),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    page_rows, table_rows, entity_rows = _load_doc_artifacts(conn, did)
+
+                db_pages, db_tables, db_entities = _rows_to_cache_payload(page_rows, table_rows, entity_rows)
+                existing_outline = _parse_json_safe(row["outline_json"], [])
+                if not isinstance(existing_outline, list):
+                    existing_outline = []
+                eff_outline = existing_outline or _extract_outline_from_pages(db_pages)
+                new_md_rel, new_json_rel = _write_parsed_cache(
+                    cfg,
+                    root_res,
+                    doc_id=did,
+                    filename=str(row["filename"] or ""),
+                    md_path_raw=row["md_path"],
+                    json_path_raw=row["json_path"],
+                    pages=db_pages,
+                    tables=db_tables,
+                    entities=db_entities,
+                    outline=eff_outline,
+                    truncated=(str(row["status"] or "") == "truncated"),
+                )
+                _update_parsed_cache_paths(db, did, new_md_rel, new_json_rel)
+                parsed_cache_rebuilt += 1
+
+            if stale_tags_count > 0:
+                tags_res = db.recheck_tags(mark_stale_needs_review=False, actor=actor)
+                with db._connect() as conn:
+                    conn.execute("UPDATE documents SET tag_version = ?", (int(TAG_RULES_VERSION),))
+                    conn.commit()
+
+    summary = {
+        "parsed_cache_rebuilt": parsed_cache_rebuilt,
+        "tags_checked": int(tags_res.get("documents_checked", 0)),
+        "tags_added": int(tags_res.get("added", 0)),
+    }
+    try:
+        db.log_history(event_type="lightweight_auto_upgrade", actor=actor, details=summary)
+    except Exception:
+        pass
+    log_event(cfg.logs_dir, "upgrade", "lightweight_auto_upgrade", summary)
+
+    if cfg.encrypt_vault:
+        try:
+            seal_active_vault_session(cfg, force=False)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "ran": True,
+        "parsed_cache_rebuilt": parsed_cache_rebuilt,
+        "tags_checked": int(tags_res.get("documents_checked", 0)),
+        "tags": tags_res,
     }

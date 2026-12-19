@@ -581,4 +581,13 @@ export const ru: TranslationDict = {
   upgradeConfirmAllSubmit: 'Начать безопасное сканирование',
   upgradeCancelJobBtn: 'Отмена',
   suggestReanalyzeHint: 'Это обновление улучшает разбор или индексацию — после перезапуска выполните инкрементальное улучшение архива.',
+  checkIntervalHoursLabel: 'Интервал проверки (часы)',
+  autoLightweightUpgradeLabel: 'Автоматически применять лёгкие обновления кэша и тегов при запуске',
+  copyDiagnosticsBtn: 'Копировать диагностику',
+  copyDiagnosticsOk: 'Очищенная диагностика скопирована в буфер обмена',
+  upgradeHistoryTitle: 'Недавние улучшения архива',
+  upgradeHistoryEmpty: 'Улучшения архива пока не выполнялись.',
+  upgradeHistorySummary: '{updated} обновлено · {reparsed} переразобрано · {vlm} VLM сохранено',
+  upgradeFormatBreakdown: 'Форматы: {formats}',
+  upgradeHistoryLightweight: 'Авто (лёгкое)',
 };

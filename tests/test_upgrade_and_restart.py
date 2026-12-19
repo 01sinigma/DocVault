@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+import src.parser
 from src import mcp_server, updater, web_ui
 from src.config import HarnessConfig
 from src.db import HarnessDB
@@ -23,7 +26,11 @@ from src.parser import (
     TAG_RULES_VERSION,
     DocumentParser,
 )
-from src.upgrade_engine import compute_upgrade_plan, run_archive_upgrade
+from src.upgrade_engine import (
+    compute_upgrade_plan,
+    run_archive_upgrade,
+    run_lightweight_upgrade_if_enabled,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -567,3 +574,235 @@ def test_mcp_upgrade_tools_and_status(env):
     assert res["ok"] is True
     assert res["reparsed"] == 1
     assert res["plan_after"]["needs_upgrade"] is False
+
+
+def test_per_format_parser_versioning_targets_only_affected_extension(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f_txt = env.tmp_path / "format_target.txt"
+    f_txt.write_text("Текстовый документ для точечного обновления парсера.", encoding="utf-8")
+    f_md = env.tmp_path / "format_untouched.md"
+    f_md.write_text("# Заголовок\n\nMarkdown документ, который не должен перепарсиваться.", encoding="utf-8")
+
+    doc_txt = ingest_file(f_txt, env.cfg, env.db, env.parser, env.embedder)["doc_id"]
+    doc_md = ingest_file(f_md, env.cfg, env.db, env.parser, env.embedder)["doc_id"]
+
+    monkeypatch.setitem(src.parser.PARSE_FORMAT_VERSIONS, ".txt", 2)
+
+    plan = compute_upgrade_plan(env.cfg, env.db)
+    assert plan["counts"]["stale_parse"] == 1
+    assert plan["stale_parse_by_format"] == {".txt": 1}
+
+    res = run_archive_upgrade(env.cfg, env.db, env.parser, env.embedder, scope="missing_only")
+    assert res["ok"] is True
+    assert res["reparsed"] == 1
+
+    with env.db._connect() as conn:
+        parse_versions = {
+            str(r["doc_id"]): int(r["parse_version"])
+            for r in conn.execute(
+                "SELECT doc_id, parse_version FROM documents WHERE doc_id IN (?, ?)",
+                (doc_txt, doc_md),
+            ).fetchall()
+        }
+    assert parse_versions[doc_txt] == 2
+    assert parse_versions[doc_md] == 1
+    assert res["plan_after"]["needs_upgrade"] is False
+    assert res["plan_after"]["stale_parse_by_format"] == {}
+
+
+def test_lightweight_auto_upgrade_skips_ocr_and_embeddings(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f1 = env.tmp_path / "lightweight_sample.txt"
+    f1.write_text("Документ для проверки лёгкого авто-обновления без OCR и эмбеддингов.", encoding="utf-8")
+    doc1 = ingest_file(f1, env.cfg, env.db, env.parser, env.embedder)["doc_id"]
+
+    res_disabled = run_lightweight_upgrade_if_enabled(env.cfg, env.db)
+    assert res_disabled["ok"] is True
+    assert res_disabled["ran"] is False
+    assert res_disabled["reason"] == "disabled"
+
+    env.cfg.set_update_settings(auto_apply_lightweight_upgrades=True)
+
+    with env.db._connect() as conn:
+        paths_row = conn.execute("SELECT md_path, json_path FROM documents WHERE doc_id = ?", (doc1,)).fetchone()
+        conn.execute("UPDATE documents SET tag_version = 0 WHERE doc_id = ?", (doc1,))
+        conn.commit()
+    md_rel, json_rel = str(paths_row["md_path"]), str(paths_row["json_path"])
+    for rel in (md_rel, json_rel):
+        base = (env.cfg.root_dir / rel).resolve()
+        base.unlink(missing_ok=True)
+        base.with_name(base.name + ".enc").unlink(missing_ok=True)
+
+    def _forbid_heavy(*_args, **_kwargs):
+        raise AssertionError("heavy step must not run")
+
+    monkeypatch.setattr(DocumentParser, "parse", _forbid_heavy)
+    monkeypatch.setattr(LocalEmbedder, "embed_passages", _forbid_heavy)
+
+    res = run_lightweight_upgrade_if_enabled(env.cfg, env.db)
+    assert res["ok"] is True
+    assert res["ran"] is True
+    assert res["parsed_cache_rebuilt"] == 1
+
+    for rel in (md_rel, json_rel):
+        base = (env.cfg.root_dir / rel).resolve()
+        assert env.db._artifact_exists(base, may_be_encrypted=True)
+
+    with env.db._connect() as conn:
+        tag_ver = int(
+            conn.execute("SELECT tag_version FROM documents WHERE doc_id = ?", (doc1,)).fetchone()["tag_version"]
+        )
+    assert tag_ver == TAG_RULES_VERSION
+    assert len(env.db.get_history(event_type="lightweight_auto_upgrade")) >= 1
+
+    res2 = run_lightweight_upgrade_if_enabled(env.cfg, env.db)
+    assert res2["ok"] is True
+    assert res2["ran"] is False
+    assert res2["reason"] == "up_to_date"
+
+
+def test_upgrade_history_diagnostics_bundle_masking_and_preferences(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = TestClient(web_ui.app)
+
+    r_pref = client.patch(
+        "/api/system/preferences",
+        json={"updates_check_interval_hours": 12, "updates_auto_apply_lightweight": True},
+    )
+    assert r_pref.status_code == 200
+    pref_data = r_pref.json()
+    assert pref_data["updates_check_interval_hours"] == 12
+    assert pref_data["updates_auto_apply_lightweight"] is True
+
+    r_status = client.get("/api/status")
+    assert r_status.status_code == 200
+    st_data = r_status.json()
+    assert st_data["updates_check_interval_hours"] == 12
+    assert st_data["updates_auto_apply_lightweight"] is True
+
+    env.db.log_history(
+        event_type="ingest",
+        actor="test",
+        details={"source": "/Users/alice_secret/private.txt", "secret_token": "tok_123"},
+    )
+    env.db.log_history(
+        event_type="archive_upgrade",
+        actor="test",
+        details={"source": "/Users/alice_secret/private.txt", "secret_token": "tok_123", "reparsed": 1},
+    )
+    env.db.log_history(
+        event_type="lightweight_auto_upgrade",
+        actor="auto_lightweight",
+        details={"parsed_cache_rebuilt": 1, "note": "/home/carol_secret/docs"},
+    )
+
+    env.cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    with (env.cfg.logs_dir / "harness.log").open("a", encoding="utf-8") as fh:
+        fh.write(
+            "2026-12-20 00:00:00 UTC | INFO | test | raw_probe | path=/Users/alice_secret/private.txt\n"
+        )
+
+    setup_mod = web_ui._harness_setup()
+    orig_run_doctor = setup_mod.run_doctor
+
+    def _patched_run_doctor(cfg: HarnessConfig) -> dict[str, object]:
+        data = orig_run_doctor(cfg)
+        data["probe_paths"] = [
+            "/Users/alice_secret/bin",
+            r"C:\Users\bob_secret\cfg",
+            "/home/carol_secret/docs",
+        ]
+        data["credentials"] = {"auth_token": "tok-raw-999"}
+        return data
+
+    monkeypatch.setattr(setup_mod, "run_doctor", _patched_run_doctor)
+
+    r_hist = client.get("/api/system/upgrade-history?limit=10")
+    assert r_hist.status_code == 200
+    hist_types = {item["event_type"] for item in r_hist.json()}
+    assert "archive_upgrade" in hist_types
+    assert "lightweight_auto_upgrade" in hist_types
+    assert "ingest" not in hist_types
+
+    r_diag = client.get("/api/system/diagnostics-bundle")
+    assert r_diag.status_code == 200
+    bundle = r_diag.json()
+    for key in (
+        "app_version",
+        "schema_version",
+        "pipeline_versions",
+        "doctor",
+        "hardware",
+        "compute_plan",
+        "guard_status",
+        "upgrade_plan",
+        "upgrade_history",
+        "recent_logs",
+    ):
+        assert key in bundle
+
+    raw = json.dumps(bundle, ensure_ascii=False)
+    assert "alice_secret" not in raw
+    assert "bob_secret" not in raw
+    assert "carol_secret" not in raw
+    assert "tok-raw-999" not in raw
+    assert "tok_123" not in raw
+    assert "/Users/***" in raw
+
+    home_name = Path.home().name
+    if len(home_name) > 2:
+        assert f"/Users/{home_name}" not in raw
+        assert f"/home/{home_name}" not in raw
+
+    monkeypatch.delenv("HARNESS_MASTER_KEY", raising=False)
+    r_lock = client.post("/api/vault/lock")
+    assert r_lock.status_code == 200
+    assert r_lock.json()["vault_locked"] is True
+
+    assert client.get("/api/system/upgrade-history").status_code == 423
+    assert client.get("/api/system/diagnostics-bundle").status_code == 423
+
+
+def test_launcher_restart_handoff_supervised_and_windows_spawn(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.launcher as launcher_mod
+
+    monkeypatch.setenv("DOCVAULT_SUPERVISED", "1")
+    with pytest.raises(SystemExit) as exc_info:
+        launcher_mod._perform_restart_handoff(env.cfg)
+    assert exc_info.value.code == launcher_mod.RESTART_EXIT_CODE
+    assert launcher_mod.RESTART_EXIT_CODE == 42
+
+    monkeypatch.delenv("DOCVAULT_SUPERVISED", raising=False)
+    monkeypatch.setattr(launcher_mod.sys, "argv", ["docvault", "--check-flag"])
+    monkeypatch.setattr(launcher_mod.os, "name", "posix")
+    execv_calls: list[tuple[str, list[str]]] = []
+
+    def _fake_execv(path: str, argv: list[str]) -> None:
+        execv_calls.append((path, list(argv)))
+
+    monkeypatch.setattr(launcher_mod.os, "execv", _fake_execv)
+    launcher_mod._perform_restart_handoff(env.cfg)
+    assert execv_calls == [
+        (sys.executable, [sys.executable, "-m", "src.launcher", "--check-flag"])
+    ]
+
+    monkeypatch.setattr(launcher_mod.os, "name", "nt")
+    popen_calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        popen_calls.append((list(cmd), dict(kwargs)))
+        return SimpleNamespace(pid=99999)
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen)
+    launcher_mod._perform_restart_handoff(env.cfg)
+    assert len(popen_calls) == 1
+    win_cmd, win_kwargs = popen_calls[0]
+    assert win_cmd == [sys.executable, "-m", "src.launcher", "--check-flag"]
+    assert win_kwargs["close_fds"] is True
+    assert win_kwargs["stdin"] is subprocess.DEVNULL
+    assert win_kwargs["cwd"] == str(env.cfg.root_dir)

@@ -578,4 +578,13 @@ export const pt: TranslationDict = {
   upgradeConfirmAllSubmit: 'Iniciar reescaneamento seguro',
   upgradeCancelJobBtn: 'Cancelar',
   suggestReanalyzeHint: 'Esta atualização melhora o parsing ou a indexação — após reiniciar, execute uma atualização incremental do arquivo.',
+  checkIntervalHoursLabel: 'Intervalo de verificação (horas)',
+  autoLightweightUpgradeLabel: 'Aplicar automaticamente atualizações leves de cache e tags na inicialização',
+  copyDiagnosticsBtn: 'Copiar diagnóstico',
+  copyDiagnosticsOk: 'Diagnóstico sanitizado copiado para a área de transferência',
+  upgradeHistoryTitle: 'Atualizações recentes do arquivo',
+  upgradeHistoryEmpty: 'Nenhuma atualização do arquivo registrada ainda.',
+  upgradeHistorySummary: '{updated} atualizados · {reparsed} reprocessados · {vlm} VLM preservadas',
+  upgradeFormatBreakdown: 'Formatos: {formats}',
+  upgradeHistoryLightweight: 'Auto leve',
 };

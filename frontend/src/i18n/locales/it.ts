@@ -578,4 +578,13 @@ export const it: TranslationDict = {
   upgradeConfirmAllSubmit: 'Avvia riscansione sicura',
   upgradeCancelJobBtn: 'Annulla',
   suggestReanalyzeHint: 'Questo aggiornamento migliora parsing o indicizzazione — dopo il riavvio, esegui un aggiornamento incrementale dell’archivio.',
+  checkIntervalHoursLabel: 'Intervallo di controllo (ore)',
+  autoLightweightUpgradeLabel: 'Applica automaticamente aggiornamenti leggeri di cache e tag all’avvio',
+  copyDiagnosticsBtn: 'Copia diagnostica',
+  copyDiagnosticsOk: 'Diagnostica sanificata copiata negli appunti',
+  upgradeHistoryTitle: 'Aggiornamenti recenti dell’archivio',
+  upgradeHistoryEmpty: 'Nessun aggiornamento dell’archivio ancora registrato.',
+  upgradeHistorySummary: '{updated} aggiornati · {reparsed} rianalizzati · {vlm} VLM preservate',
+  upgradeFormatBreakdown: 'Formati: {formats}',
+  upgradeHistoryLightweight: 'Auto leggero',
 };

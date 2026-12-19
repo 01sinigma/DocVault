@@ -3783,7 +3783,14 @@ class HarnessDB:
             )
             conn.commit()
 
-    def get_history(self, doc_id: str | None = None, limit: int = 50, allow_local_only: bool = True) -> list[dict[str, Any]]:
+    def get_history(
+        self,
+        doc_id: str | None = None,
+        limit: int = 50,
+        allow_local_only: bool = True,
+        event_type: str | None = None,
+        event_types: tuple[str, ...] | list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         _ = allow_local_only
         with self._connect() as conn:
             sql = "SELECT id, event_type, doc_id, actor, details_json, created_at FROM history_log WHERE 1=1"
@@ -3791,6 +3798,16 @@ class HarnessDB:
             if doc_id:
                 sql += " AND doc_id = ?"
                 params.append(doc_id)
+            event_type_clean = str(event_type).strip() if event_type is not None else ""
+            if event_type_clean:
+                sql += " AND event_type = ?"
+                params.append(event_type_clean)
+            elif event_types:
+                types_list = [str(t).strip() for t in event_types if t is not None and str(t).strip()]
+                if types_list:
+                    placeholders = ",".join("?" for _ in types_list)
+                    sql += f" AND event_type IN ({placeholders})"
+                    params.extend(types_list)
             sql += " ORDER BY id DESC LIMIT ?"
             params.append(limit)
             return [

@@ -576,4 +576,13 @@ export const zh: TranslationDict = {
   upgradeConfirmAllSubmit: '开始安全重扫',
   upgradeCancelJobBtn: '取消',
   suggestReanalyzeHint: '此更新改进了解析或索引 — 重启后请运行增量归档升级。',
+  checkIntervalHoursLabel: '检查间隔（小时）',
+  autoLightweightUpgradeLabel: '启动时自动应用轻量缓存与标签升级',
+  copyDiagnosticsBtn: '复制诊断信息',
+  copyDiagnosticsOk: '已将脱敏诊断信息复制到剪贴板',
+  upgradeHistoryTitle: '近期归档升级',
+  upgradeHistoryEmpty: '尚无归档升级记录。',
+  upgradeHistorySummary: '已更新 {updated} · 已重解析 {reparsed} · 保留 VLM {vlm}',
+  upgradeFormatBreakdown: '格式：{formats}',
+  upgradeHistoryLightweight: '自动轻量',
 };

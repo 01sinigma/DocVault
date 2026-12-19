@@ -47,23 +47,54 @@ def _mask_string(val: str) -> str:
     return s
 
 
-def _sanitize_details(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            kl = str(k).lower()
-            if any(tok in kl for tok in _SENSITIVE_KEY_TOKENS):
-                out[k] = "[REDACTED]"
-            elif kl in _TEXT_LEN_FIELDS and isinstance(v, str):
-                out[k] = f"[len:{len(v)}]"
-            else:
-                out[k] = _sanitize_details(v)
-        return out
-    if isinstance(obj, list):
-        return [_sanitize_details(x) for x in obj[:50]]
+def _sanitize_value(
+    obj: Any,
+    *,
+    collapse_text_fields: bool,
+    max_list_items: int,
+) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, Path):
+        return _mask_string(str(obj))
     if isinstance(obj, str):
         return _mask_string(obj)
-    return obj
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            out_k = _mask_string(str(k)) if isinstance(k, Path) else k
+            if any(tok in kl for tok in _SENSITIVE_KEY_TOKENS):
+                out[out_k] = "[REDACTED]"
+            elif collapse_text_fields and kl in _TEXT_LEN_FIELDS and isinstance(v, str):
+                out[out_k] = f"[len:{len(v)}]"
+            else:
+                out[out_k] = _sanitize_value(
+                    v,
+                    collapse_text_fields=collapse_text_fields,
+                    max_list_items=max_list_items,
+                )
+        return out
+    if isinstance(obj, (list, tuple)):
+        limit = max(1, int(max_list_items))
+        return [
+            _sanitize_value(
+                x,
+                collapse_text_fields=collapse_text_fields,
+                max_list_items=limit,
+            )
+            for x in obj[:limit]
+        ]
+    return _mask_string(str(obj)) if not isinstance(obj, (bytes, bytearray)) else f"[bytes:{len(obj)}]"
+
+
+def _sanitize_details(obj: Any) -> Any:
+    return _sanitize_value(obj, collapse_text_fields=True, max_list_items=50)
+
+
+def sanitize_diagnostics_payload(obj: Any, *, max_list_items: int = 100) -> Any:
+    """Recursively mask private home paths, credentials, tokens, and PII in diagnostic exports."""
+    return _sanitize_value(obj, collapse_text_fields=False, max_list_items=max_list_items)
 
 
 def log_event(

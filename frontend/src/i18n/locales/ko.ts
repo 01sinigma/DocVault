@@ -578,4 +578,13 @@ export const ko: TranslationDict = {
   upgradeConfirmAllSubmit: '안전 재스캔 시작',
   upgradeCancelJobBtn: '취소',
   suggestReanalyzeHint: '이 업데이트는 파싱 또는 색인을 개선합니다 — 다시 시작한 뒤 증분 보관함 업그레이드를 실행하세요.',
+  checkIntervalHoursLabel: '확인 간격(시간)',
+  autoLightweightUpgradeLabel: '시작 시 경량 캐시 및 태그 업그레이드 자동 적용',
+  copyDiagnosticsBtn: '진단 정보 복사',
+  copyDiagnosticsOk: '정제된 진단 정보가 클립보드에 복사되었습니다',
+  upgradeHistoryTitle: '최근 보관함 업그레이드',
+  upgradeHistoryEmpty: '아직 기록된 보관함 업그레이드가 없습니다.',
+  upgradeHistorySummary: '{updated}개 업데이트 · {reparsed}개 재파싱 · {vlm}개 VLM 보존',
+  upgradeFormatBreakdown: '형식: {formats}',
+  upgradeHistoryLightweight: '자동 경량',
 };

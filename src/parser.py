@@ -113,6 +113,20 @@ SUPPORTED_EXTENSIONS = {
     ".zip",
 }
 
+PARSE_FORMAT_VERSIONS: dict[str, int] = {
+    ext: PARSE_PIPELINE_VERSION for ext in sorted(SUPPORTED_EXTENSIONS) if ext != ".zip"
+}
+
+
+def get_parse_version_for_ext(ext_or_name: str) -> int:
+    """Return the required parse pipeline version for a file extension or filename."""
+    raw = str(ext_or_name or "").strip().lower()
+    if not raw:
+        return int(PARSE_PIPELINE_VERSION)
+    ext = raw if raw.startswith(".") else Path(raw).suffix.lower()
+    return max(int(PARSE_PIPELINE_VERSION), int(PARSE_FORMAT_VERSIONS.get(ext, PARSE_PIPELINE_VERSION)))
+
+
 VISUAL_OCR_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp"}
 _MAX_SHEET_ROWS = 5000
 _MAX_SHEET_COLS = 100
