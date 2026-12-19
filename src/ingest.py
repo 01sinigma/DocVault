@@ -46,7 +46,6 @@ from .embedder import LocalEmbedder
 from .logging_utils import log_event
 from .parser import (
     CHUNK_PIPELINE_VERSION,
-    PARSE_PIPELINE_VERSION,
     SUPPORTED_EXTENSIONS,
     TAG_RULES_VERSION,
     DocumentParser,
@@ -54,6 +53,7 @@ from .parser import (
     build_parent_child_chunks,
     compute_image_dhash,
     extract_dynamic_tags_from_page_and_tables,
+    get_parse_version_for_ext,
     normalize_multilingual_date,
     render_pdf_page_png,
     render_pdf_pages_to_bytes,
@@ -1237,7 +1237,7 @@ def ingest_file(
                         email_message_id=email_msg_id,
                         email_in_reply_to=email_in_reply_to,
                         centroid=centroid_vec,
-                        parse_version=PARSE_PIPELINE_VERSION,
+                        parse_version=get_parse_version_for_ext(ext),
                         chunk_version=CHUNK_PIPELINE_VERSION if (child_chunks and chunk_embeddings) or not any(t.strip() for t in page_texts) else 0,
                         tag_version=TAG_RULES_VERSION,
                         embed_signature=cfg.embed_signature,

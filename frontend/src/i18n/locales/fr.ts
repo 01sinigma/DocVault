@@ -578,4 +578,13 @@ export const fr: TranslationDict = {
   upgradeConfirmAllSubmit: 'Lancer la réanalyse sécurisée',
   upgradeCancelJobBtn: 'Annuler',
   suggestReanalyzeHint: 'Cette mise à jour améliore l’analyse ou l’indexation — après le redémarrage, lancez une mise à niveau incrémentielle de l’archive.',
+  checkIntervalHoursLabel: 'Intervalle de vérification (heures)',
+  autoLightweightUpgradeLabel: 'Appliquer automatiquement les mises à niveau légères de cache et de tags au démarrage',
+  copyDiagnosticsBtn: 'Copier le diagnostic',
+  copyDiagnosticsOk: 'Diagnostic assaini copié dans le presse-papiers',
+  upgradeHistoryTitle: 'Mises à niveau récentes de l’archive',
+  upgradeHistoryEmpty: 'Aucune mise à niveau de l’archive enregistrée pour le moment.',
+  upgradeHistorySummary: '{updated} mis à jour · {reparsed} réanalysés · {vlm} VLM préservées',
+  upgradeFormatBreakdown: 'Formats : {formats}',
+  upgradeHistoryLightweight: 'Auto léger',
 };

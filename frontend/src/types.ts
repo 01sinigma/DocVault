@@ -173,6 +173,7 @@ export interface StatusInfo {
   update_remote_version?: string;
   updates_auto_check?: boolean;
   updates_check_interval_hours?: number;
+  updates_auto_apply_lightweight?: boolean;
   upgrade_summary?: UpgradePlanInfo;
   desktop_shortcut?: {
     exists: boolean;
@@ -599,6 +600,7 @@ export interface UpgradePlanInfo {
   current_versions?: {
     schema_version: number;
     parse_version: number;
+    parse_format_versions?: Record<string, number>;
     chunk_version: number;
     tag_version: number;
     embed_signature: string;
@@ -606,10 +608,20 @@ export interface UpgradePlanInfo {
     embedding_dim?: number;
   };
   counts: UpgradeCounts;
+  stale_parse_by_format?: Record<string, number>;
   affected_doc_ids?: Record<string, string[]>;
   quarantine_retryable_files?: string[];
+  quarantine_retryable_by_format?: Record<string, number>;
   sample_docs?: UpgradeSampleDoc[];
   guarantees?: Record<string, boolean>;
+}
+
+export interface UpgradeHistoryItem {
+  id: number;
+  event_type: string;
+  actor: string;
+  created_at: string;
+  details: Record<string, unknown>;
 }
 
 export interface ArchiveUpgradeResult {

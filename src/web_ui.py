@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
 from urllib.parse import quote, urlsplit
@@ -65,7 +66,7 @@ from .ingest import (
     sync_watched_folders,
     validate_watched_folder_path,
 )
-from .logging_utils import log_event, read_recent_logs
+from .logging_utils import log_event, read_recent_logs, sanitize_diagnostics_payload
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
 from .os_actions import open_file_natively, pick_folder_dialog, reveal_file_in_os, resolve_safe_user_file
 from .parser import SUPPORTED_EXTENSIONS, extract_entities, extract_markdown_tables, render_pdf_pages_to_bytes
@@ -485,6 +486,7 @@ class SystemPreferencesRequest(BaseModel):
     gpu_oom_fallback: bool | None = None
     updates_auto_check: bool | None = None
     updates_check_interval_hours: int | None = None
+    updates_auto_apply_lightweight: bool | None = None
 
 
 class ArchiveUpgradeRequest(BaseModel):
@@ -816,10 +818,38 @@ def _maybe_start_bg_update_check(cfg: HarnessConfig) -> None:
     threading.Thread(target=_worker, name="dv-bg-update-check", daemon=True).start()
 
 
+_BG_LIGHTWEIGHT_LOCK = threading.Lock()
+_BG_LIGHTWEIGHT_STARTED = False
+
+
+def _maybe_start_bg_lightweight_upgrade(cfg: HarnessConfig) -> None:
+    global _BG_LIGHTWEIGHT_STARTED
+    if _is_pytest_process() or not cfg.updates_auto_apply_lightweight:
+        return
+    with _BG_LIGHTWEIGHT_LOCK:
+        if _BG_LIGHTWEIGHT_STARTED:
+            return
+        _BG_LIGHTWEIGHT_STARTED = True
+
+    def _worker() -> None:
+        try:
+            from .upgrade_engine import run_lightweight_upgrade_if_enabled
+
+            db = get_model_manager().get_db(cfg)
+            res = run_lightweight_upgrade_if_enabled(cfg, db, actor="auto_lightweight")
+            if res.get("ran"):
+                event_bus.publish_sync("state_changed", {"kind": "archive_upgrade", "lightweight": True})
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="dv-bg-lightweight-upgrade", daemon=True).start()
+
+
 @app.get("/api/status")
 def api_status(request: Request, lang: str | None = Query(default=None)) -> dict[str, Any]:
     cfg, db, _ = _runtime()
     _maybe_start_bg_update_check(cfg)
+    _maybe_start_bg_lightweight_upgrade(cfg)
     from .updater import _read_app_version, get_cached_update_status, get_pending_restart
     from .upgrade_engine import compute_upgrade_plan
 
@@ -868,6 +898,7 @@ def api_status(request: Request, lang: str | None = Query(default=None)) -> dict
         "update_remote_version": str(cached_upd.get("remote_version") or ""),
         "updates_auto_check": bool(cfg.updates_auto_check),
         "updates_check_interval_hours": int(cfg.updates_check_interval_hours),
+        "updates_auto_apply_lightweight": bool(cfg.updates_auto_apply_lightweight),
         "upgrade_summary": upgrade_summary,
         "stats": db.get_stats(),
     }
@@ -2882,6 +2913,39 @@ def api_system_upgrade_archive(
     return out
 
 
+@app.get("/api/system/upgrade-history")
+def api_system_upgrade_history(limit: int = Query(default=10, ge=1, le=50)) -> list[dict[str, Any]]:
+    _, db, _ = _runtime()
+    return db.get_history(event_types=("archive_upgrade", "lightweight_auto_upgrade"), limit=limit)
+
+
+@app.get("/api/system/diagnostics-bundle")
+def api_system_diagnostics_bundle() -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    from .updater import _read_app_version
+    from .upgrade_engine import compute_upgrade_plan, get_pipeline_versions
+
+    pipeline_versions = get_pipeline_versions(cfg)
+    doctor = _harness_setup().run_doctor(cfg)
+    bundle = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "app_version": _read_app_version(cfg.root_dir),
+        "schema_version": pipeline_versions.get("schema_version"),
+        "pipeline_versions": pipeline_versions,
+        "doctor": doctor,
+        "hardware": detect_hardware().to_dict(),
+        "compute_plan": get_compute_plan(cfg).to_dict(),
+        "guard_status": get_resource_guard().status(),
+        "upgrade_plan": compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=False),
+        "upgrade_history": db.get_history(
+            event_types=("archive_upgrade", "lightweight_auto_upgrade"),
+            limit=5,
+        ),
+        "recent_logs": read_recent_logs(cfg.logs_dir, limit=40, log_name="harness.log"),
+    }
+    return sanitize_diagnostics_payload(bundle, max_list_items=100)
+
+
 @app.post("/api/system/restart")
 def api_system_restart(req: RestartRequest) -> JSONResponse:
     cfg = _load_cfg()
@@ -2964,10 +3028,15 @@ def api_system_preferences(req: SystemPreferencesRequest, request: Request) -> d
             auto_watch_archive=req.auto_watch_archive,
             fallback_scan_interval_sec=req.fallback_scan_interval_sec,
         )
-    if req.updates_auto_check is not None or req.updates_check_interval_hours is not None:
+    if (
+        req.updates_auto_check is not None
+        or req.updates_check_interval_hours is not None
+        or req.updates_auto_apply_lightweight is not None
+    ):
         cfg.set_update_settings(
             auto_check=req.updates_auto_check,
             check_interval_hours=req.updates_check_interval_hours,
+            auto_apply_lightweight_upgrades=req.updates_auto_apply_lightweight,
         )
     perf_changed = any(
         val is not None
@@ -3022,6 +3091,7 @@ def api_system_preferences(req: SystemPreferencesRequest, request: Request) -> d
         "fallback_scan_interval_sec": cfg.fallback_scan_interval_sec,
         "updates_auto_check": bool(cfg.updates_auto_check),
         "updates_check_interval_hours": int(cfg.updates_check_interval_hours),
+        "updates_auto_apply_lightweight": bool(cfg.updates_auto_apply_lightweight),
         "compute_plan": plan.to_dict(),
     }
 

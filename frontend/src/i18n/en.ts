@@ -596,4 +596,13 @@ export const en = {
   upgradeConfirmAllSubmit: 'Start safe rescan',
   upgradeCancelJobBtn: 'Cancel',
   suggestReanalyzeHint: 'This update improves parsing or indexing — after restarting, run an incremental archive upgrade.',
+  checkIntervalHoursLabel: 'Check interval (hours)',
+  autoLightweightUpgradeLabel: 'Auto-apply lightweight cache & tag upgrades on startup',
+  copyDiagnosticsBtn: 'Copy diagnostics',
+  copyDiagnosticsOk: 'Sanitized diagnostics copied to clipboard',
+  upgradeHistoryTitle: 'Recent archive upgrades',
+  upgradeHistoryEmpty: 'No archive upgrades recorded yet.',
+  upgradeHistorySummary: '{updated} updated · {reparsed} reparsed · {vlm} VLM preserved',
+  upgradeFormatBreakdown: 'Formats: {formats}',
+  upgradeHistoryLightweight: 'Auto lightweight',
 } as const;

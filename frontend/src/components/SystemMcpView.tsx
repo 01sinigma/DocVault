@@ -10,6 +10,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  History,
   KeyRound,
   Lock,
   RefreshCw,
@@ -39,6 +40,7 @@ import type {
   JobStatus,
   StatusInfo,
   SystemUpdateInfo,
+  UpgradeHistoryItem,
   UpgradePlanInfo,
   VaultStatus,
   WatchedFolderRule,
@@ -129,6 +131,7 @@ export function SystemMcpView({
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [updateInfo, setUpdateInfo] = useState<SystemUpdateInfo | null>(null);
   const [upgradePlan, setUpgradePlan] = useState<UpgradePlanInfo | null>(null);
+  const [upgradeHistory, setUpgradeHistory] = useState<UpgradeHistoryItem[]>([]);
   const [watchedFolders, setWatchedFolders] = useState<WatchedFolderRule[]>([]);
   const [hwInfo, setHwInfo] = useState<HardwareResponse | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -160,13 +163,14 @@ export function SystemMcpView({
 
   const loadAll = useCallback(async () => {
     try {
-      const [ci, dr, rs, bk, up, uplan, wf, hw, lg] = await Promise.all([
+      const [ci, dr, rs, bk, up, uplan, uh, wf, hw, lg] = await Promise.all([
         apiGet<ConnectInfo>('/api/connect-info'),
         apiGet<DoctorReport>('/api/doctor'),
         apiGet<VaultRecoveryStatus>('/api/vault/recovery-status'),
         apiGet<BackupItem[]>('/api/backups'),
         apiGet<SystemUpdateInfo>('/api/system/update-check?fetch=0'),
         apiGet<UpgradePlanInfo>('/api/system/upgrade-plan').catch(() => null),
+        apiGet<UpgradeHistoryItem[]>('/api/system/upgrade-history?limit=8').catch(() => []),
         apiGet<WatchedFolderRule[]>('/api/watched-folders'),
         apiGet<HardwareResponse>('/api/system/hardware'),
         apiGet<{ lines: string[] }>('/api/logs?file=harness.log&limit=80'),
@@ -177,6 +181,7 @@ export function SystemMcpView({
       setBackups(bk);
       setUpdateInfo(up);
       setUpgradePlan(uplan);
+      setUpgradeHistory(uh || []);
       setWatchedFolders(wf);
       setHwInfo(hw);
       setScanIntervalInput(String(hw.fallback_scan_interval_sec ?? 30));
@@ -215,6 +220,20 @@ export function SystemMcpView({
       notify(t('copiedToast', { label }), 'ok');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }
+
+  async function handleCopyDiagnostics() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const bundle = await apiGet<Record<string, unknown>>('/api/system/diagnostics-bundle');
+      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
+      notify(t('copyDiagnosticsOk'), 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1342,7 +1361,7 @@ export function SystemMcpView({
                   <Wrench className="h-4 w-4" style={{ color: 'var(--accent)' }} />
                   <span>{t('diagnosticsTitle')}</span>
                 </div>
-                <div className="flex gap-1.5 text-xs">
+                <div className="flex flex-wrap gap-1.5 text-xs">
                   <button
                     type="button"
                     disabled={busy}
@@ -1360,6 +1379,16 @@ export function SystemMcpView({
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                   >
                     {t('reanalyzeBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleCopyDiagnostics()}
+                    className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>{t('copyDiagnosticsBtn')}</span>
                   </button>
                 </div>
               </div>
@@ -1494,6 +1523,47 @@ export function SystemMcpView({
                   />
                   <span>{t('autoCheckUpdatesLabel')}</span>
                 </label>
+                <label className="flex items-center gap-2 pt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <span>{t('checkIntervalHoursLabel')}</span>
+                  <select
+                    value={status?.updates_check_interval_hours ?? 24}
+                    disabled={busy}
+                    onChange={(e) =>
+                      void handleAction(
+                        () =>
+                          apiPatch('/api/system/preferences', {
+                            updates_check_interval_hours: Number(e.target.value),
+                          }),
+                        t('autoCheckUpdatesSavedOk'),
+                      )
+                    }
+                    className="rounded-md border px-2 py-0.5 text-[11px]"
+                    style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+                  >
+                    {[6, 12, 24, 48, 168].map((hours) => (
+                      <option key={hours} value={hours}>
+                        {hours}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <input
+                    type="checkbox"
+                    checked={status?.updates_auto_apply_lightweight ?? false}
+                    disabled={busy}
+                    onChange={(e) =>
+                      void handleAction(
+                        () =>
+                          apiPatch('/api/system/preferences', {
+                            updates_auto_apply_lightweight: e.target.checked,
+                          }),
+                        t('autoCheckUpdatesSavedOk'),
+                      )
+                    }
+                  />
+                  <span>{t('autoLightweightUpgradeLabel')}</span>
+                </label>
               </div>
             </div>
           </div>
@@ -1564,6 +1634,17 @@ export function SystemMcpView({
               </div>
             )}
 
+            {effectiveUpgradePlan?.stale_parse_by_format &&
+              Object.keys(effectiveUpgradePlan.stale_parse_by_format).length > 0 && (
+                <div className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {t('upgradeFormatBreakdown', {
+                    formats: Object.entries(effectiveUpgradePlan.stale_parse_by_format)
+                      .map(([ext, cnt]) => `${ext}: ${cnt}`)
+                      .join(', '),
+                  })}
+                </div>
+              )}
+
             {(effectiveUpgradePlan?.counts.quarantine_retryable ?? 0) > 0 && (
               <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
                 <input
@@ -1608,6 +1689,49 @@ export function SystemMcpView({
                 </div>
               </div>
             )}
+
+            <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium">
+                <History className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+                <span>{t('upgradeHistoryTitle')}</span>
+              </div>
+              {upgradeHistory.length === 0 ? (
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {t('upgradeHistoryEmpty')}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {upgradeHistory.slice(0, 5).map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px]"
+                      style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
+                          {(item.created_at || '').slice(0, 16).replace('T', ' ')}
+                        </span>
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ background: 'var(--surface-alt)', color: 'var(--text)' }}
+                        >
+                          {item.event_type === 'lightweight_auto_upgrade'
+                            ? t('upgradeHistoryLightweight')
+                            : String(item.details?.scope || 'missing_only')}
+                        </span>
+                      </div>
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        {t('upgradeHistorySummary', {
+                          updated: Number(item.details?.documents_updated ?? item.details?.parsed_cache_rebuilt ?? 0),
+                          reparsed: Number(item.details?.reparsed ?? 0),
+                          vlm: Number(item.details?.preserved_vlm_pages ?? 0),
+                        })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>

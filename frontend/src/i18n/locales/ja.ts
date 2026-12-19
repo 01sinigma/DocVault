@@ -578,4 +578,13 @@ export const ja: TranslationDict = {
   upgradeConfirmAllSubmit: '安全な再スキャンを開始',
   upgradeCancelJobBtn: 'キャンセル',
   suggestReanalyzeHint: 'この更新では解析またはインデックス作成が改善されています — 再起動後に増分アーカイブアップグレードを実行してください。',
+  checkIntervalHoursLabel: '確認間隔（時間）',
+  autoLightweightUpgradeLabel: '起動時に軽量なキャッシュとタグのアップグレードを自動適用',
+  copyDiagnosticsBtn: '診断情報をコピー',
+  copyDiagnosticsOk: 'サニタイズ済み診断情報をクリップボードにコピーしました',
+  upgradeHistoryTitle: '最近のアーカイブアップグレード',
+  upgradeHistoryEmpty: 'アーカイブアップグレードの履歴はまだありません。',
+  upgradeHistorySummary: '{updated} 件更新 · {reparsed} 件再解析 · {vlm} 件 VLM 保持',
+  upgradeFormatBreakdown: '形式: {formats}',
+  upgradeHistoryLightweight: '自動軽量',
 };

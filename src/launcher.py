@@ -118,6 +118,24 @@ def _release_launcher_lock(fh: BinaryIO | None) -> None:
         pass
 
 
+def _perform_restart_handoff(cfg: HarnessConfig) -> None:
+    """Hand off execution to a fresh launcher process after releasing the single-instance lock."""
+    if os.environ.get("DOCVAULT_SUPERVISED") == "1":
+        sys.exit(RESTART_EXIT_CODE)
+    elif os.name != "nt":
+        os.execv(sys.executable, [sys.executable, "-m", "src.launcher", *sys.argv[1:]])
+    else:
+        subprocess.Popen(
+            [sys.executable, "-m", "src.launcher", *sys.argv[1:]],
+            cwd=str(cfg.root_dir),
+            env=os.environ.copy(),
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+
+
 def main() -> None:
     global _ACTIVE_SERVER, _ACTIVE_STOP_EVENT
     _RESTART_REQUESTED.clear()
@@ -258,20 +276,7 @@ def main() -> None:
         _release_launcher_lock(lock_fh)
 
     if _RESTART_REQUESTED.is_set():
-        if os.environ.get("DOCVAULT_SUPERVISED") == "1":
-            sys.exit(RESTART_EXIT_CODE)
-        elif os.name != "nt":
-            os.execv(sys.executable, [sys.executable, "-m", "src.launcher", *sys.argv[1:]])
-        else:
-            subprocess.Popen(
-                [sys.executable, "-m", "src.launcher", *sys.argv[1:]],
-                cwd=str(cfg.root_dir),
-                env=os.environ.copy(),
-                stdin=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0),
-            )
-            return
+        _perform_restart_handoff(cfg)
 
 
 if __name__ == "__main__":
