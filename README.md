@@ -29,7 +29,7 @@ DocVault splits storage cleanly so your personal files remain normal OS document
 
 ---
 
-## Key Capabilities (`v1.1.0`)
+## Key Capabilities (`v1.2.0`)
 
 - **Full 10-Language UI, CLI & Document Parsing (`LTR`):** English, Russian, German, Spanish, French, Chinese, Japanese, Portuguese, Korean, and Italian (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`). Runtime header language selector persists to `config.toml` (`[ui] language`), built-in folders translate cleanly while preserving existing internal archive paths, and deterministic date/sorting extractors support all 10 languages.
 - **Interactive Upload Manifest & Format Guard:** Drag-and-drop multiple files or entire nested folders anywhere onto the window (`readEntries()`), paste screenshots with `Ctrl+V`, preview SHA-256 duplicate checks and format validation (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.bmp`, `.webp`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.csv`, `.txt`, `.md`, `.rtf`, `.eml`, `.zip`), and pick destination subfolders before ingesting.
@@ -37,7 +37,7 @@ DocVault splits storage cleanly so your personal files remain normal OS document
 - **Watched Local Folders Sync:** Subscribe external local folders (`copy` mode by default or `move`), recursively map subfolders, track file `mtime_ns` / `size_bytes` / `sha256` incrementally in SQLite, refresh live `watchdog` observers automatically, and enforce strict path security (blocks system credential dirs, symlinks, `data/`, and ancestors of `root_dir`).
 - **Evidence-First Hybrid Search & Reranking:** Combines exact regex/entity matching (`find_exact` for IBANs, tax IDs, phone numbers, contract numbers), date lookup (`find_by_date`), semantic KNN (`intfloat/multilingual-e5-small`), and `BAAI/bge-reranker-v2-m3`. Every MCP response uses compact schemas (`detail="compact"`) and attaches compact evidence citations (`ev`: `doc_id`, `page`, `quote`, deep-link URL).
 - **Audited Knowledge Graph (`Cytoscape.js`):** Connected subgraphs explorer, explicit separation of `verified` / `auto` links vs. `proposed` drafts, and batch auditing via `review_graph_relations()`.
-- **Auto-Open UI & Branded Desktop Shortcut:** Unified `DV` folded-document icon across the Web UI navbar, browser favicon, and OS desktop launchers (`DocVault.app` on macOS, `DocVault.lnk` / `.url` on Windows, `DocVault.desktop` on Linux). On a user's first document message in a new AI chat, MCP tools automatically start the local server if needed and open the Web UI with configurable cooldown (`[ui].auto_open_ui`, toggleable in `MCP & System`).
+- **Auto-Open UI & Branded Desktop Shortcut:** Unified `DV` Vault Folder icon across the Web UI navbar, browser favicon, and OS desktop launchers (`DocVault.app` on macOS, `DocVault.lnk` / `.url` on Windows, `DocVault.desktop` on Linux). On a user's first document message in a new AI chat, MCP tools automatically start the local server if needed and open the Web UI with configurable cooldown (`[ui].auto_open_ui`, toggleable in `MCP & System`).
 
 ---
 

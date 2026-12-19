@@ -22,6 +22,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
+from . import __version__
 from .config import HarnessConfig
 
 _ASSET_SVG_PATH = Path(__file__).resolve().parent.parent / "assets" / "docvault-icon.svg"
@@ -567,8 +568,8 @@ def create_desktop_shortcut(
                 "CFBundleName": "DocVault",
                 "CFBundleDisplayName": "DocVault",
                 "CFBundleIdentifier": "local.docvault.launcher",
-                "CFBundleVersion": "1.0.0",
-                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": __version__,
+                "CFBundleShortVersionString": __version__,
                 "CFBundleExecutable": "DocVault",
                 "CFBundleIconFile": "DocVault",
                 "CFBundlePackageType": "APPL",

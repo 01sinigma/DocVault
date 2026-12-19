@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] — 2026-12-19
+
+### Added
+- **Unified Brand Icon, Desktop Shortcut & First-Message Auto-Open UI:** Variant 1 Vault Folder `DV` logo with `#1e3a8a` padlock badge (`assets/docvault-icon.svg`, Web UI navbar, `/favicon.ico`, PNG/ICO/ICNS OS icons), smart/URL Desktop shortcut creator (`setup.py --create-shortcut`, installers, and `MCP & System` tab), `open_web_ui()` (29th MCP tool), and configurable first-message Web UI auto-open with cooldown (`[ui].auto_open_ui`).
+- **Universal Cross-IDE Compatibility & Dynamic MCP Handshake:** dynamic `_build_mcp_instructions()` injecting live workspace, OS, Web UI URL, storage zones, and 10-language folder rules; unified IDE rule entrypoints (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/docvault.mdc`, `.github/copilot-instructions.md`, `.agents/skills/docvault-mcp/SKILL.md`); and Codex TOML registration (`~/.codex/config.toml`).
+
+### Fixed & Improved
+- **Vault Reset Compaction & Cleanup:** `reset_all_vault_data()` now runs FTS5 `VALUES('rebuild')` on `pages_fts`/`pages_fts_trigram`/`chunks_fts`, SQLite `VACUUM`, and `reset_topics_to_defaults()` to reclaim disk space and remove empty custom folders.
+- **Release ZIP & Safe Updater:** packaged `assets/` in `.github/workflows/release.yml`, expanded `_safe_extract_release_zip()` to update `assets/` and IDE rules, and protected user `.cursor/mcp.json`, `.vscode/mcp.json`, `config.toml`, and `data/`.
+- **Security & Dependency Hardening:** eliminated heading regex backtracking (`src/parser.py`), sanitized zip quarantine & HTTP error summaries (`src/ingest.py`, `src/web_ui.py`), and updated frontend dependencies (`lucide-react`, `typescript`, `@types/cytoscape`).
+- **Portable Install & Reset Tests:** added clean first-run config bootstrap, Release ZIP extraction, and FTS5 `VACUUM` reset tests (`tests/test_harness.py`, 35 tests).
+
 ## [1.1.0] — 2026-12-19
 
 ### Added
@@ -12,8 +24,6 @@ All notable changes to this project will be documented in this file.
 - **Bulk Document Actions:** multi-select toolbar in the Documents tab and `POST /api/documents/bulk-action` for batch moving, queueing rechecks, marking manually verified, selective deletion (with optional open file cleanup), and batch ZIP export.
 - **Watched Local Folders Sync:** subscribe external local directories (`copy` mode by default or `move`), track unchanged files incrementally in `watched_sync_state`, refresh live filesystem watchers dynamically, and enforce security checks blocking system secret paths, symlinks, `data/`, and ancestors of `root_dir`.
 - **Safe Vault Reset:** `POST /api/system/reset-vault` and Web UI confirmation modal (`RESET DOCVAULT`) with optional encrypted backup creation before clearing the archive, SQLite `VACUUM` compaction, and topic cleanup.
-- **Unified Brand Icon, Desktop Shortcut & First-Message Auto-Open UI:** synchronized Vault Folder `DV` logo (`assets/docvault-icon.svg`, Web UI navbar, `/favicon.ico`, PNG/ICO/ICNS OS icons), smart/URL Desktop shortcut creator (`setup.py --create-shortcut`, installers, and `MCP & System` tab), `open_web_ui()` (29th MCP tool), and configurable first-message Web UI auto-open with cooldown (`[ui].auto_open_ui`).
-- **Universal Cross-IDE Compatibility & Release Packaging:** dynamic MCP handshake instructions (`_build_mcp_instructions()`), synchronized rule entrypoints (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/docvault.mdc`, `.github/copilot-instructions.md`, `.agents/skills/docvault-mcp/SKILL.md`), Codex TOML MCP registration (`~/.codex/config.toml`), and full asset/rule coverage in Release ZIP updates.
 - **GitHub Engineering & Security Tooling:** CodeQL (`python`, `javascript-typescript`), `pip-audit`, `npm audit --audit-level=high`, multi-ecosystem Dependabot, issue/PR templates, and [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ### Changed
