@@ -110,9 +110,9 @@ PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:\+?7|8)[\s\-\(\)]*(?:\d[\s\-\(\)]*){10}|\+\d{1,3}[\s\-\(\)]*(?:\d[\s\-\(\)]*){8,12})(?![A-Za-z0-9])"
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
-INN_RE = re.compile(r"(?:ИНН|INN)\s*[:№#]?\s*(\d{10}|\d{12})\b", re.IGNORECASE)
-KPP_RE = re.compile(r"(?:КПП|KPP)\s*[:№#]?\s*(\d{9})\b", re.IGNORECASE)
-OGRN_RE = re.compile(r"(?:ОГРН|ОГРНИП|OGRN)\s*[:№#]?\s*(\d{13}|\d{15})\b", re.IGNORECASE)
+INN_RE = re.compile(r"(?:ИНН|INN)(?:[ \t]{0,4}[:№#])?[ \t]{0,4}(\d{10}|\d{12})\b", re.IGNORECASE)
+KPP_RE = re.compile(r"(?:КПП|KPP)(?:[ \t]{0,4}[:№#])?[ \t]{0,4}(\d{9})\b", re.IGNORECASE)
+OGRN_RE = re.compile(r"(?:ОГРН|ОГРНИП|OGRN)(?:[ \t]{0,4}[:№#])?[ \t]{0,4}(\d{13}|\d{15})\b", re.IGNORECASE)
 _MONTH_MAP: dict[str, int] = {
     # Russian
     "января": 1, "январь": 1, "янв": 1,
@@ -215,7 +215,7 @@ def normalize_multilingual_date(raw: str) -> str:
 DOC_NUM_RE = re.compile(
     r"(?:договор|контракт|сч[её]т|акт|упд|накладная|спецификация|приложение|приказ|№"
     r"|contract|invoice|agreement|vertrag|rechnung|factura|facture|fattura|fatura|合同|发票|契約|請求書|계약|청구서)"
-    r"\s*(?:№|N°|No\.?|Nr\.?|#|:)?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{1,24})",
+    r"(?:[ \t]{0,4}(?:№|N°|No\.?|Nr\.?|#|:))?[ \t]{0,4}([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{1,24})",
     re.IGNORECASE,
 )
 _MONEY_NUM = r"\d+(?:[\s\u00a0.,]\d{3})*(?:[.,]\d{1,2})?"
@@ -229,14 +229,14 @@ MONEY_RE = re.compile(
 )
 IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]{4}){2,7}(?:[\s\-]?[A-Z0-9]{1,4})?)\b")
 CASE_NUM_RE = re.compile(
-    r"(?:BG-?Nr\.?|Aktenzeichen|Az\.|Kundennummer|Case\s*(?:No\.?|#)|Expediente|Dossier|Дело\s*№|Номер\s+дела)\s*[:№#]?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{3,32})",
+    r"(?:BG-?Nr\.?|Aktenzeichen|Az\.|Kundennummer|Case[ \t]{0,4}(?:No\.?|#)|Expediente|Dossier|Дело[ \t]{0,4}№|Номер[ \t]{1,4}дела)(?:[ \t]{0,4}[:№#])?[ \t]{0,4}([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{3,32})",
     re.IGNORECASE,
 )
 TAX_ID_EU_RE = re.compile(
-    r"(?:Steuer-?ID|Steueridentifikationsnummer|IdNr\.?|W-IdNr\.?|USt-IdNr\.?|VAT\s*ID)\s*[:№#]?\s*((?:[A-Z]{2}\s*)?\d[\d\s\-]{7,15}\d)",
+    r"(?:Steuer-?ID|Steueridentifikationsnummer|IdNr\.?|W-IdNr\.?|USt-IdNr\.?|VAT[ \t]{1,4}ID)(?:[ \t]{0,4}[:№#])?[ \t]{0,4}((?:[A-Z]{2}[ \t]{0,2})?\d[\d \t\-]{7,15}\d)",
     re.IGNORECASE,
 )
-HEADING_RE = re.compile(r"^\s{0,3}(#{1,4})\s+(.+?)\s*$", re.MULTILINE)
+HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,4})[ \t]+([^\r\n]+)$", re.MULTILINE)
 
 
 @dataclass
@@ -503,6 +503,8 @@ def validate_tag_regex(pattern: str) -> re.Pattern[str] | None:
     cleaned = (pattern or "").strip()
     if not cleaned:
         return None
+    if len(cleaned) > 512:
+        raise ValueError("Regex pattern exceeds 512 characters limit.")
     try:
         compiled = re.compile(cleaned, re.IGNORECASE)
     except re.error as exc:
