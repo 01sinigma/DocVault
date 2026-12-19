@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,16 +20,17 @@ from typing import Any
 
 import httpx
 
-if sys.version_info >= (3, 11):
+try:
     import tomllib
-else:
-    import tomli as tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # type: ignore[no-redef]
 
 from .config import HarnessConfig, normalize_folder_path
 from .i18n import resolve_locale
 from .i18n import t as i18n_t
 from .crypto_vault import (
     VaultKeyError,
+    _atomic_write_bytes,
     decrypt_bytes,
     encrypt_bytes,
     ensure_or_init_master_key,
@@ -77,6 +80,44 @@ _PROTECTED_PREFIXES = (
     ".cursor/mcp.json",
     ".vscode/mcp.json",
 )
+_ALLOWED_GITHUB_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "codeload.github.com",
+    "release-assets.githubusercontent.com",
+})
+_MAX_RELEASE_ZIP_BYTES = 100 * 1024 * 1024
+_ZIP_MAX_FILES = 5000
+_ZIP_MAX_TOTAL_BYTES = 250 * 1024 * 1024
+_ZIP_MAX_RATIO = 100
+
+
+def _file_sha256(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_github_download_url(raw_url: str) -> str:
+    clean = str(raw_url or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() != "https" or host not in _ALLOWED_GITHUB_DOWNLOAD_HOSTS:
+        raise ValueError(f"Blocked untrusted GitHub download URL: {raw_url}")
+    return clean
+
+
+def _enforce_github_redirect(resp: httpx.Response) -> None:
+    if resp.is_redirect:
+        loc = resp.headers.get("location")
+        if loc:
+            target = urllib.parse.urljoin(str(resp.request.url), loc)
+            _validate_github_download_url(target)
 
 
 def _venv_python(root: Path) -> str:
@@ -164,6 +205,7 @@ def create_pre_update_backup(cfg: HarnessConfig, *, tag: str = "pre_update") -> 
     if cfg.config_path.is_file():
         shutil.copy2(cfg.config_path, config_bak)
 
+    aad_kind = ""
     backup_file: Path | None = None
     if cfg.encrypt_vault:
         passphrase, _, locked = ensure_or_init_master_key(cfg)
@@ -186,9 +228,15 @@ def create_pre_update_backup(cfg: HarnessConfig, *, tag: str = "pre_update") -> 
             tmp = backup_file.with_suffix(backup_file.suffix + f".{os.getpid()}.part")
             tmp.write_bytes(encrypt_bytes(raw_bytes, passphrase, kind="sqlite_backup"))
             tmp.replace(backup_file)
+            aad_kind = "sqlite_backup"
         elif enc_db.is_file():
             backup_file = cfg.backups_dir / f"{prefix}_{stamp}.db.enc"
+            idx = 1
+            while backup_file.exists():
+                backup_file = cfg.backups_dir / f"{prefix}_{stamp}_{idx}.db.enc"
+                idx += 1
             shutil.copy2(enc_db, backup_file)
+            aad_kind = "sqlite_db"
     elif cfg.db_path.is_file():
         backup_file = cfg.backups_dir / f"{prefix}_{stamp}.db"
         idx = 1
@@ -203,10 +251,16 @@ def create_pre_update_backup(cfg: HarnessConfig, *, tag: str = "pre_update") -> 
             dst_conn.close()
             src_conn.close()
 
+    for pattern in (f"{prefix}_*.db.enc", f"{prefix}_*.db"):
+        existing = sorted(cfg.backups_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in existing[3:]:
+            old.unlink(missing_ok=True)
+
     meta = {
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tag": prefix,
         "version": _read_app_version(cfg.root_dir),
+        "aad_kind": aad_kind,
         "db_backup": str(backup_file) if backup_file else "",
         "config_backup": str(config_bak) if config_bak.is_file() else "",
     }
@@ -237,7 +291,7 @@ def _resolve_git_upstream(repo: Path, branch: str, detached: bool) -> str:
 def _parse_github_release(repo_slug: str) -> dict[str, Any]:
     url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "DocVault-Updater/1.0"}
-    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+    with httpx.Client(timeout=10.0, follow_redirects=True, event_hooks={"response": [_enforce_github_redirect]}) as client:
         resp = client.get(url, headers=headers)
         if resp.status_code != 200:
             raise RuntimeError(f"GitHub API HTTP {resp.status_code}: {resp.text[:200]}")
@@ -261,7 +315,10 @@ def _parse_github_release(repo_slug: str) -> dict[str, Any]:
         if zip_asset and str(zip_asset.get("digest") or "").startswith("sha256:"):
             sha256_hex = str(zip_asset["digest"]).split(":", 1)[1].strip().lower()
         elif checksum_asset and checksum_asset.get("browser_download_url"):
-            cs_resp = client.get(str(checksum_asset["browser_download_url"]), headers=headers)
+            cs_url = _validate_github_download_url(str(checksum_asset["browser_download_url"]))
+            cs_resp = client.get(cs_url, headers=headers)
+            if getattr(cs_resp, "url", None):
+                _validate_github_download_url(str(cs_resp.url))
             if cs_resp.status_code == 200:
                 for line in cs_resp.text.splitlines():
                     parts = line.strip().split()
@@ -293,11 +350,115 @@ def _relocalize_cached_update(cached: dict[str, Any], loc: str, **overrides: Any
     out = {**cached, **overrides}
     if cached.get("locale") != loc:
         out["locale"] = loc
-        if cached.get("update_available"):
+        if cached.get("status") == "not_checked":
+            out["message"] = i18n_t("updater_not_checked", loc)
+        elif cached.get("update_available"):
             out["message"] = i18n_t("updater_available", loc)
         elif cached.get("ok") and not cached.get("detached_head") and int(cached.get("commits_ahead") or 0) == 0 and cached.get("has_remote", True):
             out["message"] = i18n_t("updater_up_to_date", loc)
     return out
+
+
+def _pending_restart_path(cfg: HarnessConfig) -> Path:
+    return cfg.logs_dir / ".pending_restart.json"
+
+
+def mark_restart_required(
+    cfg: HarnessConfig,
+    *,
+    from_version: str = "",
+    to_version: str = "",
+    mode: str = "",
+    suggest_reanalyze: bool = False,
+) -> dict[str, Any]:
+    """Atomically write the pending-restart marker JSON under logs_dir."""
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "restart_required": True,
+        "pid": os.getpid(),
+        "from_version": str(from_version or ""),
+        "to_version": str(to_version or ""),
+        "mode": str(mode or ""),
+        "suggest_reanalyze": bool(suggest_reanalyze),
+        "marked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    target = _pending_restart_path(cfg)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cfg.logs_dir), prefix=".pending_restart.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+        tmp_path.replace(target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return payload
+
+
+def get_pending_restart(cfg: HarnessConfig) -> dict[str, Any] | None:
+    """Return pending-restart marker dict if present and truthy, else None."""
+    p = _pending_restart_path(cfg)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return None
+    if isinstance(data, dict) and data.get("restart_required"):
+        return data
+    return None
+
+
+def clear_pending_restart(cfg: HarnessConfig) -> None:
+    """Remove the pending-restart marker file if it exists."""
+    try:
+        _pending_restart_path(cfg).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def get_cached_update_status(cfg: HarnessConfig) -> dict[str, Any]:
+    """Fast local read of cached update_check.json without network or git calls."""
+    cache_file = cfg.logs_dir / "update_check.json"
+    cached: dict[str, Any] = {}
+    if cache_file.is_file():
+        try:
+            loaded = json.loads(cache_file.read_text(encoding="utf-8") or "{}")
+            if isinstance(loaded, dict):
+                cached = loaded
+        except Exception:
+            cached = {}
+    return {
+        "update_available": bool(cached.get("update_available")),
+        "remote_version": str(cached.get("remote_version") or ""),
+        "remote_commit": str(cached.get("remote_commit") or ""),
+        "checked_at": str(cached.get("checked_at") or ""),
+        "suggest_reanalyze": bool(cached.get("suggest_reanalyze")),
+        "can_auto_update": bool(cached.get("can_auto_update")),
+    }
+
+
+def maybe_background_update_check(cfg: HarnessConfig, *, locale: str | None = None) -> dict[str, Any]:
+    """Run check_github_updates when auto-check is enabled and cached result is stale."""
+    status = get_cached_update_status(cfg)
+    if not getattr(cfg, "updates_auto_check", True):
+        return status
+    interval_sec = max(1, int(getattr(cfg, "updates_check_interval_hours", 24))) * 3600
+    checked_at = status.get("checked_at") or ""
+    if checked_at:
+        try:
+            prev_dt = datetime.fromisoformat(checked_at)
+            if prev_dt.tzinfo is None:
+                prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - prev_dt).total_seconds() < interval_sec:
+                return {**status, "skipped": True}
+        except Exception:
+            pass
+    try:
+        return check_github_updates(cfg, fetch=True, locale=locale)
+    except Exception as exc:
+        return {**status, "error": str(exc)}
 
 
 def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str | None = None) -> dict[str, Any]:
@@ -307,6 +468,8 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
     schema_ver, vault_locked = _read_schema_version_safe(cfg)
     current_version = _read_app_version(repo)
     cache_file = cfg.logs_dir / "update_check.json"
+    interval_sec = max(1, int(getattr(cfg, "updates_check_interval_hours", 24))) * 3600
+    restart_required = bool(get_pending_restart(cfg))
 
     cached: dict[str, Any] = {}
     if cache_file.is_file():
@@ -349,6 +512,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
                 "commits_ahead": 0,
                 "changelog": [],
                 "suggest_reanalyze": False,
+                "restart_required": restart_required,
                 "schema_version": schema_ver,
                 "vault_locked": vault_locked,
                 "fetch_error": "",
@@ -375,9 +539,17 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
         elif cached.get("checked_at") and cached.get("mode") == "git":
             try:
                 prev_dt = datetime.fromisoformat(str(cached["checked_at"]))
+                if prev_dt.tzinfo is None:
+                    prev_dt = prev_dt.replace(tzinfo=timezone.utc)
                 age_sec = (datetime.now(timezone.utc) - prev_dt).total_seconds()
-                if age_sec < 86400 and cached.get("current_commit") == commit:
-                    return _relocalize_cached_update(cached, loc, schema_version=schema_ver, current_version=current_version)
+                if age_sec < interval_sec and cached.get("current_commit") == commit:
+                    return _relocalize_cached_update(
+                        cached,
+                        loc,
+                        schema_version=schema_ver,
+                        current_version=current_version,
+                        restart_required=restart_required,
+                    )
             except Exception:
                 pass
 
@@ -432,6 +604,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             "commits_ahead": commits_ahead,
             "changelog": changelog,
             "suggest_reanalyze": suggest_reanalyze,
+            "restart_required": restart_required,
             "schema_version": schema_ver,
             "vault_locked": vault_locked,
             "fetch_error": fetch_err,
@@ -459,6 +632,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             "can_auto_update": False,
             "commits_behind": 0,
             "changelog": [],
+            "restart_required": restart_required,
             "schema_version": schema_ver,
             "vault_locked": vault_locked,
             "fetch_error": "",
@@ -467,12 +641,18 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
         }
 
     if not fetch and cached.get("mode") == "release_zip" and cached.get("current_version") == current_version:
-        return _relocalize_cached_update(cached, loc, schema_version=schema_ver)
+        return _relocalize_cached_update(
+            cached,
+            loc,
+            schema_version=schema_ver,
+            restart_required=restart_required,
+        )
 
     if not fetch:
         return {
             "ok": True,
             "mode": "release_zip",
+            "status": "not_checked",
             "has_git": False,
             "has_remote": True,
             "github_repo": slug,
@@ -481,12 +661,13 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             "can_auto_update": False,
             "commits_behind": 0,
             "changelog": [],
+            "restart_required": restart_required,
             "schema_version": schema_ver,
             "vault_locked": vault_locked,
             "fetch_error": "",
             "error": "",
             "locale": loc,
-            "message": i18n_t("updater_up_to_date", loc),
+            "message": i18n_t("updater_not_checked", loc),
         }
 
     try:
@@ -504,6 +685,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             "can_auto_update": False,
             "commits_behind": 0,
             "changelog": [],
+            "restart_required": restart_required,
             "schema_version": schema_ver,
             "vault_locked": vault_locked,
             "fetch_error": err,
@@ -530,6 +712,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
         "commits_behind": 1 if is_newer else 0,
         "changelog": rel["changelog"],
         "suggest_reanalyze": is_newer,
+        "restart_required": restart_required,
         "schema_version": schema_ver,
         "vault_locked": vault_locked,
         "fetch_error": "",
@@ -550,10 +733,15 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
 
 def _snapshot_code_files(root: Path, snap_dir: Path) -> None:
     snap_dir.mkdir(parents=True, exist_ok=True)
-    for rel_dir in ("src", "frontend/dist", ".agents"):
-        src_d = root / rel_dir
-        if src_d.is_dir():
-            shutil.copytree(src_d, snap_dir / rel_dir, dirs_exist_ok=True)
+    for rel_prefix in _ALLOWED_ZIP_PREFIXES:
+        rel_clean = rel_prefix.rstrip("/")
+        src_p = root / rel_clean
+        dst_p = snap_dir / rel_clean
+        if src_p.is_dir():
+            shutil.copytree(src_p, dst_p, dirs_exist_ok=True)
+        elif src_p.is_file():
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_p, dst_p)
     for fname in _ALLOWED_ZIP_ROOT_FILES:
         f = root / fname
         if f.is_file():
@@ -561,17 +749,53 @@ def _snapshot_code_files(root: Path, snap_dir: Path) -> None:
 
 
 def _restore_code_snapshot(root: Path, snap_dir: Path) -> None:
-    for rel_dir in ("src", "frontend/dist", ".agents"):
-        snap_d = snap_dir / rel_dir
-        dst_d = root / rel_dir
-        if snap_d.is_dir():
-            if dst_d.exists():
-                shutil.rmtree(dst_d, ignore_errors=True)
-            shutil.copytree(snap_d, dst_d, dirs_exist_ok=True)
+    for rel_prefix in _ALLOWED_ZIP_PREFIXES:
+        rel_clean = rel_prefix.rstrip("/")
+        snap_p = snap_dir / rel_clean
+        dst_p = root / rel_clean
+        if snap_p.is_dir():
+            if dst_p.exists():
+                shutil.rmtree(dst_p, ignore_errors=True)
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(snap_p, dst_p, dirs_exist_ok=True)
+        elif snap_p.is_file():
+            if dst_p.is_dir():
+                shutil.rmtree(dst_p, ignore_errors=True)
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(snap_p, dst_p)
+        elif dst_p.exists():
+            if dst_p.is_dir():
+                shutil.rmtree(dst_p, ignore_errors=True)
+            else:
+                dst_p.unlink(missing_ok=True)
     for fname in _ALLOWED_ZIP_ROOT_FILES:
         sf = snap_dir / fname
+        df = root / fname
         if sf.is_file():
-            shutil.copy2(sf, root / fname)
+            shutil.copy2(sf, df)
+        elif not sf.exists() and df.is_file():
+            df.unlink(missing_ok=True)
+
+
+def _decrypt_backup_bytes(blob: bytes, passphrase: str, *, primary_kind: str) -> bytes:
+    fallback_kinds = ("sqlite_db",)
+    try:
+        sig = inspect.signature(decrypt_bytes)
+        if "fallback_kinds" in sig.parameters:
+            return decrypt_bytes(blob, passphrase, kind=primary_kind, fallback_kinds=fallback_kinds)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return decrypt_bytes(blob, passphrase, kind=primary_kind)
+    except VaultKeyError:
+        for fb in ("sqlite_db", "sqlite_backup"):
+            if fb == primary_kind:
+                continue
+            try:
+                return decrypt_bytes(blob, passphrase, kind=fb)
+            except VaultKeyError:
+                continue
+        raise
 
 
 def _restore_db_and_config_backup(cfg: HarnessConfig, backup_meta: dict[str, Any]) -> None:
@@ -588,62 +812,119 @@ def _restore_db_and_config_backup(cfg: HarnessConfig, backup_meta: dict[str, Any
     if cfg.encrypt_vault and db_bak.name.endswith(".db.enc"):
         passphrase = cfg.resolve_master_key()
         if passphrase:
-            raw_bytes = decrypt_bytes(db_bak.read_bytes(), passphrase, kind="sqlite_backup")
+            aad_kind = str(backup_meta.get("aad_kind") or "sqlite_backup")
+            raw_bytes = _decrypt_backup_bytes(db_bak.read_bytes(), passphrase, primary_kind=aad_kind)
             sess = get_active_vault_session(cfg)
             if sess is not None:
                 sess.replace_from_raw_bytes(raw_bytes)
             else:
                 enc_db = cfg.db_path.with_name(cfg.db_path.name + ".enc")
-                enc_db.write_bytes(encrypt_bytes(raw_bytes, passphrase, kind="sqlite_db"))
+                _atomic_write_bytes(enc_db, encrypt_bytes(raw_bytes, passphrase, kind="sqlite_db"))
     elif db_bak.name.endswith(".db"):
         shutil.copy2(db_bak, cfg.db_path)
 
 
 def _safe_extract_release_zip(zip_path: Path, root_dir: Path, expected_sha256: str) -> int:
-    digest = hashlib.sha256()
-    with zip_path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    actual_sha = digest.hexdigest().lower()
+    actual_sha = _file_sha256(zip_path).lower()
     if not expected_sha256 or actual_sha != expected_sha256.strip().lower():
         raise ValueError(f"SHA-256 контрольная сумма релиза не совпала (expected={expected_sha256}, actual={actual_sha})")
 
     root_res = root_dir.resolve()
     extracted = 0
     new_frontend_assets: set[str] = set()
+    staged_entries: list[tuple[str, int]] = []
+    staged_src_code_files: set[str] = set()
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        raw_names = [i.filename.replace("\\", "/").lstrip("/") for i in infos]
-        # Strip optional GitHub zipball top-level directory prefix if every entry shares it
-        common_prefix = ""
-        if raw_names and all("/" in n for n in raw_names):
-            first_seg = raw_names[0].split("/", 1)[0]
-            if all(n.startswith(first_seg + "/") for n in raw_names):
-                if first_seg not in {"src", "frontend", "tests", ".agents", "assets", ".cursor", ".github"}:
-                    common_prefix = first_seg + "/"
+    with tempfile.TemporaryDirectory(prefix="dv_zip_stage_") as stage_s:
+        stage_root = Path(stage_s).resolve()
+        total_actual = 0
 
-        for info, raw_name in zip(infos, raw_names):
-            rel = raw_name[len(common_prefix) :] if common_prefix and raw_name.startswith(common_prefix) else raw_name
-            if not rel or ".." in Path(rel).parts:
-                raise ValueError(f"Zip-Slip traversal blocked: {info.filename}")
-            if any(rel == p.rstrip("/") or rel.startswith(p) for p in _PROTECTED_PREFIXES):
-                continue
-            allowed = rel in _ALLOWED_ZIP_ROOT_FILES or any(rel.startswith(p) for p in _ALLOWED_ZIP_PREFIXES)
-            if not allowed:
-                continue
-            # Reject symlinks inside zip (external_attr >> 16 == S_IFLNK 0o120000)
-            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                continue
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if len(infos) > _ZIP_MAX_FILES:
+                raise ValueError(f"Release ZIP exceeds file count limit ({len(infos)} > {_ZIP_MAX_FILES})")
+
+            raw_names = [i.filename.replace("\\", "/").lstrip("/") for i in infos]
+            # Strip optional GitHub zipball top-level directory prefix if every entry shares it
+            common_prefix = ""
+            if raw_names and all("/" in n for n in raw_names):
+                first_seg = raw_names[0].split("/", 1)[0]
+                if all(n.startswith(first_seg + "/") for n in raw_names):
+                    if first_seg not in {"src", "frontend", "tests", ".agents", "assets", ".cursor", ".github"}:
+                        common_prefix = first_seg + "/"
+
+            for info, raw_name in zip(infos, raw_names):
+                rel = raw_name[len(common_prefix) :] if common_prefix and raw_name.startswith(common_prefix) else raw_name
+                if not rel or ".." in Path(rel).parts:
+                    raise ValueError(f"Zip-Slip traversal blocked: {info.filename}")
+                if any(rel == p.rstrip("/") or rel.startswith(p) for p in _PROTECTED_PREFIXES):
+                    continue
+                allowed = rel in _ALLOWED_ZIP_ROOT_FILES or any(rel.startswith(p) for p in _ALLOWED_ZIP_PREFIXES)
+                if not allowed:
+                    continue
+                # Reject symlinks inside zip (external_attr >> 16 == S_IFLNK 0o120000)
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
+
+                comp_sz = max(1, int(info.compress_size or 0))
+                if info.file_size > _ZIP_MAX_TOTAL_BYTES or (
+                    info.file_size > 1024 * 1024 and (info.file_size / comp_sz) > _ZIP_MAX_RATIO
+                ):
+                    raise ValueError(f"ZIP bomb blocked (declared size/ratio exceeded): {rel}")
+
+                stage_target = (stage_root / rel).resolve()
+                if not stage_target.is_relative_to(stage_root):
+                    raise ValueError(f"Zip-Slip target escaped staging root: {rel}")
+                target = (root_res / rel).resolve()
+                if not target.is_relative_to(root_res):
+                    raise ValueError(f"Zip-Slip target escaped root_dir: {rel}")
+
+                stage_target.parent.mkdir(parents=True, exist_ok=True)
+                entry_actual = 0
+                with zf.open(info, "r") as src_f, stage_target.open("wb") as dst_f:
+                    while True:
+                        chunk = src_f.read(65536)
+                        if not chunk:
+                            break
+                        entry_actual += len(chunk)
+                        total_actual += len(chunk)
+                        if total_actual > _ZIP_MAX_TOTAL_BYTES:
+                            raise ValueError(f"Release ZIP exceeds uncompressed size limit ({_ZIP_MAX_TOTAL_BYTES} bytes)")
+                        if entry_actual > 1024 * 1024 and (entry_actual / comp_sz) > _ZIP_MAX_RATIO:
+                            raise ValueError(f"ZIP bomb blocked (stream ratio > {_ZIP_MAX_RATIO}x): {rel}")
+                        dst_f.write(chunk)
+
+                staged_entries.append((rel, int(info.external_attr or 0)))
+                if rel.startswith("src/"):
+                    sub_rel = rel[len("src/") :]
+                    if Path(sub_rel).suffix.lower() in {".py", ".ts"}:
+                        staged_src_code_files.add(sub_rel)
+
+        # Staging succeeded cleanly; apply files to root_dir
+        for rel, ext_attr in staged_entries:
+            src_staged = stage_root / rel
             target = (root_res / rel).resolve()
-            if not target.is_relative_to(root_res):
-                raise ValueError(f"Zip-Slip target escaped root_dir: {rel}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src_f, target.open("wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
+            shutil.copy2(src_staged, target)
+            if os.name != "nt":
+                unix_mode = (ext_attr >> 16) & 0o777
+                if rel.endswith(".sh") or (unix_mode & 0o111):
+                    os.chmod(target, 0o755)
             if rel.startswith("frontend/dist/assets/"):
                 new_frontend_assets.add(target.name)
             extracted += 1
+
+        # Remove .py/.ts files under src/ that were deleted in this release (only when ZIP ships src/ code)
+        src_dir = root_res / "src"
+        if staged_src_code_files and src_dir.is_dir():
+            for old_code in list(src_dir.rglob("*")):
+                if not old_code.is_file() or old_code.suffix.lower() not in {".py", ".ts"}:
+                    continue
+                if "__pycache__" in old_code.parts:
+                    continue
+                rel_src = old_code.relative_to(src_dir).as_posix()
+                if rel_src not in staged_src_code_files:
+                    old_code.unlink(missing_ok=True)
 
     # Remove stale built JS/CSS chunks so old frontend assets don't linger
     assets_dir = root_res / "frontend" / "dist" / "assets"
@@ -655,13 +936,16 @@ def _safe_extract_release_zip(zip_path: Path, root_dir: Path, expected_sha256: s
     return extracted
 
 
-def _run_post_update_subprocess(cfg: HarnessConfig) -> tuple[bool, str]:
+def _run_post_update_subprocess(cfg: HarnessConfig, *, install_deps: bool = False) -> tuple[bool, str]:
     py_bin = _venv_python(cfg.root_dir)
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONPATH"] = str(cfg.root_dir)
+    cmd = [py_bin, "-m", "src.setup_cli", "--post-update", "--config", str(cfg.config_path)]
+    if install_deps:
+        cmd.append("--install-deps")
     proc = subprocess.run(
-        [py_bin, "-m", "src.setup_cli", "--post-update", "--config", str(cfg.config_path)],
+        cmd,
         cwd=str(cfg.root_dir),
         capture_output=True,
         text=True,
@@ -752,7 +1036,9 @@ def apply_safe_github_update(
                 "message": i18n_t("updater_up_to_date", loc),
             }
 
+        pyproject_before = _file_sha256(repo / "pyproject.toml")
         prev_commit = _git_run(["rev-parse", "HEAD"], repo).stdout.strip()
+        old_ver = _read_app_version(repo) or prev_commit[:7]
         branch = str(chk.get("branch") or "main")
         pull_proc = _git_run(["pull", "--ff-only", "origin", branch], repo, timeout=90)
         if pull_proc.returncode != 0:
@@ -773,7 +1059,9 @@ def apply_safe_github_update(
             shutil.copy2(cfg_bak, cfg.config_path)
         reloaded_cfg = HarnessConfig.load(cfg.config_path)
 
-        post_ok, post_out = _run_post_update_subprocess(reloaded_cfg)
+        pyproject_after = _file_sha256(repo / "pyproject.toml")
+        deps_changed = bool(pyproject_after and pyproject_after != pyproject_before)
+        post_ok, post_out = _run_post_update_subprocess(reloaded_cfg, install_deps=deps_changed)
         if not post_ok:
             if prev_commit:
                 _git_run(["reset", "--hard", prev_commit], repo)
@@ -787,6 +1075,13 @@ def apply_safe_github_update(
             }
 
         new_commit = _git_run(["rev-parse", "--short", "HEAD"], repo).stdout.strip()
+        mark_restart_required(
+            reloaded_cfg,
+            from_version=old_ver,
+            to_version=new_commit,
+            mode="git",
+            suggest_reanalyze=bool(chk.get("suggest_reanalyze")),
+        )
         return {
             "ok": True,
             "updated": True,
@@ -819,26 +1114,44 @@ def apply_safe_github_update(
             "error": "Для релиза не указан URL архива или SHA-256 контрольная сумма.",
         }
 
+    prev_ver = _read_app_version(repo)
     with tempfile.TemporaryDirectory(prefix="dv_update_") as tmp_s:
         tmp_dir = Path(tmp_s)
         snap_dir = tmp_dir / "code_snapshot"
         _snapshot_code_files(repo, snap_dir)
         zip_file = tmp_dir / "release.zip"
+        pyproject_before = _file_sha256(repo / "pyproject.toml")
 
         try:
-            with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+            _validate_github_download_url(zip_url)
+            with httpx.Client(
+                timeout=60.0,
+                follow_redirects=True,
+                event_hooks={"response": [_enforce_github_redirect]},
+            ) as client:
                 with client.stream("GET", zip_url, headers={"User-Agent": "DocVault-Updater/1.0"}) as r:
+                    if getattr(r, "url", None):
+                        _validate_github_download_url(str(r.url))
                     if r.status_code != 200:
                         raise RuntimeError(f"Download HTTP {r.status_code}")
+                    cl_header = r.headers.get("content-length") if getattr(r, "headers", None) else None
+                    if cl_header and cl_header.isdigit() and int(cl_header) > _MAX_RELEASE_ZIP_BYTES:
+                        raise ValueError(f"Release ZIP exceeds max allowed size ({_MAX_RELEASE_ZIP_BYTES} bytes)")
+                    downloaded = 0
                     with zip_file.open("wb") as out_fh:
                         for chunk in r.iter_bytes(65536):
+                            downloaded += len(chunk)
+                            if downloaded > _MAX_RELEASE_ZIP_BYTES:
+                                raise ValueError(f"Release ZIP exceeds max allowed size ({_MAX_RELEASE_ZIP_BYTES} bytes)")
                             out_fh.write(chunk)
             _safe_extract_release_zip(zip_file, repo, sha_hex)
             cfg_bak = Path(str(backup_meta.get("config_backup") or ""))
             if cfg_bak.is_file():
                 shutil.copy2(cfg_bak, cfg.config_path)
             reloaded_cfg = HarnessConfig.load(cfg.config_path)
-            post_ok, post_out = _run_post_update_subprocess(reloaded_cfg)
+            pyproject_after = _file_sha256(repo / "pyproject.toml")
+            deps_changed = bool(pyproject_after and pyproject_after != pyproject_before)
+            post_ok, post_out = _run_post_update_subprocess(reloaded_cfg, install_deps=deps_changed)
             if not post_ok:
                 raise RuntimeError(f"Post-update failed: {post_out}")
         except Exception as exc:
@@ -852,11 +1165,19 @@ def apply_safe_github_update(
                 "error": f"Ошибка обновления Release ZIP (выполнен откат): {exc}",
             }
 
+    new_version = str(chk.get("remote_version") or _read_app_version(repo))
+    mark_restart_required(
+        reloaded_cfg,
+        from_version=prev_ver,
+        to_version=new_version,
+        mode="release_zip",
+        suggest_reanalyze=True,
+    )
     return {
         "ok": True,
         "updated": True,
         "mode": "release_zip",
-        "new_version": str(chk.get("remote_version") or _read_app_version(repo)),
+        "new_version": new_version,
         "backup_path": backup_meta.get("db_backup", ""),
         "restart_required": True,
         "suggest_reanalyze": True,
@@ -868,4 +1189,10 @@ __all__ = [
     "create_pre_update_backup",
     "check_github_updates",
     "apply_safe_github_update",
+    "mark_restart_required",
+    "get_pending_restart",
+    "clear_pending_restart",
+    "get_cached_update_status",
+    "maybe_background_update_check",
+    "_read_app_version",
 ]

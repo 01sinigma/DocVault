@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
+import io
 import json
 import os
 import queue
@@ -13,20 +15,23 @@ import tempfile
 import threading
 import time
 import zipfile
-from contextlib import nullcontext
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import numpy as np
 
 from .config import (
     HarnessConfig,
     check_sensitive_system_path,
+    folder_fold_key,
     normalize_folder_path,
     sanitize_windows_filename,
     to_portable_relpath,
 )
+from .hardware import get_compute_plan, get_resource_guard
 from .i18n import t as i18n_t
 from .crypto_vault import (
     get_active_vault_session,
@@ -40,7 +45,10 @@ from .db import HarnessDB
 from .embedder import LocalEmbedder
 from .logging_utils import log_event
 from .parser import (
+    CHUNK_PIPELINE_VERSION,
+    PARSE_PIPELINE_VERSION,
     SUPPORTED_EXTENSIONS,
+    TAG_RULES_VERSION,
     DocumentParser,
     build_chunk_header,
     build_parent_child_chunks,
@@ -48,16 +56,154 @@ from .parser import (
     extract_dynamic_tags_from_page_and_tables,
     normalize_multilingual_date,
     render_pdf_page_png,
+    render_pdf_pages_to_bytes,
 )
 
 _INGEST_THREAD_LOCK = threading.RLock()
 _WATCHED_SYNC_LOCK = threading.Lock()
+_ARCHIVE_SCAN_LOCK = threading.Lock()
+_ACTIVE_ARCHIVE_WRITES_LOCK = threading.Lock()
+_ACTIVE_ARCHIVE_WRITES: dict[str, float] = {}
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_COND = threading.Condition(_INFLIGHT_LOCK)
+_INFLIGHT_DOC_IDS: set[str] = set()
+_ACTIVE_INGEST_COUNT = 0
 _ZIP_MAX_FILES = 500
 _ZIP_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _ZIP_MAX_RATIO = 100
 _ZIP_MAX_DEPTH = 3
+_MAX_RECURSION_DEPTH = 3
 _TEMP_UPLOAD_SUFFIXES = (".crdownload", ".part", ".tmp", ".download", ".partial")
-_IGNORED_FILENAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+_IGNORED_FILENAMES = {".ds_store", "thumbs.db", "desktop.ini", "_как_загружать.txt", "_how_to_upload.txt"}
+_IGNORED_SERVICE_DIRS = {
+    "_archives",
+    "_duplicates",
+    "__macosx",
+    ".uploading",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".venv-mac",
+    ".venv-win",
+    ".venv-linux",
+    "venv",
+    ".git",
+}
+
+
+def _norm_write_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+@contextmanager
+def mark_archive_write(path: Path, grace_sec: float = 2.5) -> Iterator[None]:
+    """Suppress archive watchdog re-ingestion while DocVault writes or moves a managed file."""
+    key = _norm_write_key(path)
+    with _ACTIVE_ARCHIVE_WRITES_LOCK:
+        _ACTIVE_ARCHIVE_WRITES[key] = time.monotonic() + max(1.0, float(grace_sec)) + 30.0
+    try:
+        yield
+    finally:
+        with _ACTIVE_ARCHIVE_WRITES_LOCK:
+            _ACTIVE_ARCHIVE_WRITES[key] = time.monotonic() + max(0.5, float(grace_sec))
+
+
+def _is_active_archive_write(path: Path) -> bool:
+    key = _norm_write_key(path)
+    now = time.monotonic()
+    with _ACTIVE_ARCHIVE_WRITES_LOCK:
+        stale = [k for k, exp in _ACTIVE_ARCHIVE_WRITES.items() if exp <= now]
+        for k in stale:
+            _ACTIVE_ARCHIVE_WRITES.pop(k, None)
+        exp = _ACTIVE_ARCHIVE_WRITES.get(key)
+        return exp is not None and exp > now
+
+
+def wait_for_active_ingests(timeout: float = 15.0) -> bool:
+    """Wait until all active parallel ingestion tasks complete (used on graceful shutdown)."""
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    with _INFLIGHT_COND:
+        while _ACTIVE_INGEST_COUNT > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _INFLIGHT_COND.wait(timeout=remaining)
+        return True
+
+
+def _walk_supported_files(
+    root: Path,
+    *,
+    recursive: bool = True,
+    cfg: HarnessConfig | None = None,
+    max_depth: int = 16,
+) -> list[Path]:
+    """Fast safe os.walk file discovery pruning hidden, service, build, symlink, and sensitive dirs."""
+    if not root.exists() or not root.is_dir():
+        return []
+    try:
+        root_res = root.resolve()
+    except OSError:
+        return []
+    out: list[Path] = []
+    if not recursive:
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            return []
+        for item in entries:
+            try:
+                if item.is_symlink() or not item.is_file():
+                    continue
+            except OSError:
+                continue
+            if item.suffix.lower() in SUPPORTED_EXTENSIONS and not _is_ignored_inbox_file(item, root):
+                out.append(item)
+        return out
+
+    for dirpath, dirnames, filenames in os.walk(str(root), topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        try:
+            rel_parts = cur_dir.resolve().relative_to(root_res).parts
+            depth = len(rel_parts)
+        except Exception:
+            depth = max_depth + 1
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            keep_dirs: list[str] = []
+            for d in sorted(dirnames, key=str.casefold):
+                d_low = d.lower()
+                if d.startswith(".") or d_low in _IGNORED_SERVICE_DIRS:
+                    continue
+                cand = cur_dir / d
+                try:
+                    if cand.is_symlink():
+                        continue
+                except OSError:
+                    continue
+                if cfg is not None and check_sensitive_system_path(cand, cfg=cfg, for_watched_dir=True):
+                    # Allow walking internal data/archive when root itself is archive_dir
+                    try:
+                        arch_res = cfg.archive_dir.resolve()
+                        if not root_res.is_relative_to(arch_res):
+                            continue
+                    except Exception:
+                        continue
+                keep_dirs.append(d)
+            dirnames[:] = keep_dirs
+
+        for fn in sorted(filenames, key=str.casefold):
+            item = cur_dir / fn
+            if item.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            if _is_ignored_inbox_file(item, root):
+                continue
+            out.append(item)
+    return sorted(out, key=lambda p: str(p).casefold())
 
 
 def sha256_file(path: Path) -> str:
@@ -145,6 +291,26 @@ def build_canonical_filename(
     return sanitize_windows_filename(candidate, max_len=max(40, budget_for_file))
 
 
+def _atomic_copy_to(src: Path, dest: Path) -> Path:
+    """Copy src to dest atomically using a .part staging file and os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_part = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        shutil.copy2(str(src), str(tmp_part))
+        os.replace(str(tmp_part), str(dest))
+    finally:
+        tmp_part.unlink(missing_ok=True)
+    return dest
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+        return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except Exception:
+        return False
+
+
 def preserve_original_file(src: Path, originals_dir: Path, doc_id: str, doc_date: str) -> Path:
     """Save an untouched copy of the original file under data/originals/<YYYY>/<doc_id8>_<orig>."""
     year = doc_date[:4] if len(doc_date) >= 4 and doc_date[:4].isdigit() else datetime.now(timezone.utc).strftime("%Y")
@@ -153,7 +319,7 @@ def preserve_original_file(src: Path, originals_dir: Path, doc_id: str, doc_date
     safe_name = sanitize_windows_filename(src.name, max_len=110)
     dest = dest_dir / f"{doc_id[:8]}_{safe_name}"
     if not dest.exists():
-        shutil.copy2(str(src), str(dest))
+        _atomic_copy_to(src, dest)
     return dest
 
 
@@ -163,15 +329,19 @@ def move_to_topic_folder(
     topic: str,
     doc_id: str,
     target_name: str | None = None,
+    *,
+    max_depth: int = 4,
 ) -> Path:
-    dest_dir = _safe_topic_folder(archive_dir, topic)
+    dest_dir = _safe_topic_folder(archive_dir, topic, max_depth=max_depth)
     safe_target = sanitize_windows_filename(target_name or current_path.name, max_len=130)
     dest = dest_dir / safe_target
     if dest.exists() and dest.resolve() != current_path.resolve():
         p = Path(safe_target)
         dest = dest_dir / f"{p.stem[:96]}_{doc_id[:8]}{p.suffix}"
     if current_path.resolve() != dest.resolve():
-        shutil.move(str(current_path), str(dest))
+        with mark_archive_write(dest):
+            _atomic_copy_to(current_path, dest)
+        current_path.unlink(missing_ok=True)
     return dest
 
 
@@ -185,26 +355,46 @@ def _quarantine_file(
 ) -> dict[str, Any]:
     cfg.quarantine_dir.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_windows_filename(file_path.name, max_len=120)
-    dest = cfg.quarantine_dir / safe_name
-    if dest.exists():
-        dest = cfg.quarantine_dir / f"{int(time.time())}_{safe_name}"
-    if move_from_inbox:
-        shutil.move(str(file_path), str(dest))
+    q_dir_res = cfg.quarantine_dir.resolve()
+    try:
+        src_res = file_path.resolve()
+    except OSError:
+        src_res = file_path
+
+    if src_res.parent == q_dir_res:
+        dest = file_path
     else:
-        shutil.copy2(str(file_path), str(dest))
+        dest = cfg.quarantine_dir / safe_name
+        if dest.exists():
+            try:
+                if dest.resolve() != src_res:
+                    dest = cfg.quarantine_dir / f"{int(time.time())}_{safe_name}"
+            except OSError:
+                dest = cfg.quarantine_dir / f"{int(time.time())}_{safe_name}"
+        if not file_path.exists():
+            return {"status": "skipped", "reason": "not_found", "filename": file_path.name}
+        try:
+            dest_res = dest.resolve()
+        except OSError:
+            dest_res = dest
+        if dest_res != src_res:
+            if move_from_inbox:
+                shutil.move(str(file_path), str(dest))
+            else:
+                _atomic_copy_to(file_path, dest)
     err_note = dest.with_name(f"{dest.name}.error.txt")
-    err_note.write_text(f"File: {file_path.name}\nError: {reason}\n", encoding="utf-8")
+    err_note.write_text(f"File: {dest.name}\nError: {reason}\n", encoding="utf-8")
     db.log_history(
         event_type="quarantined",
         doc_id="",
         actor="ingest",
-        details={"filename": safe_name, "quarantine_path": to_portable_relpath(dest, cfg.root_dir), "reason": reason},
+        details={"filename": dest.name, "quarantine_path": to_portable_relpath(dest, cfg.root_dir), "reason": reason},
     )
     log_event(
         cfg.logs_dir,
         "ingest",
         "quarantined",
-        {"filename": safe_name, "quarantine_path": to_portable_relpath(dest, cfg.root_dir), "reason": reason},
+        {"filename": dest.name, "quarantine_path": to_portable_relpath(dest, cfg.root_dir), "reason": reason},
         level="WARNING",
     )
     return {"status": "quarantined", "filename": file_path.name, "reason": reason, "quarantine_path": str(dest)}
@@ -231,6 +421,7 @@ def _extract_zip_safely(
     dest_dir: Path,
     *,
     logs_dir: Path | None = None,
+    password: str = "",
     max_files: int = _ZIP_MAX_FILES,
     max_total_bytes: int = _ZIP_MAX_TOTAL_BYTES,
     max_ratio: int = _ZIP_MAX_RATIO,
@@ -245,6 +436,7 @@ def _extract_zip_safely(
     state = _state if _state is not None else {"files": 0, "bytes": 0}
     extracted: list[Path] = []
     dest_root = dest_dir.resolve()
+    pwd_bytes = password.encode("utf-8") if password else None
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             if info.is_dir():
@@ -305,10 +497,19 @@ def _extract_zip_safely(
                     level="WARNING",
                 )
                 continue
+            if target.exists():
+                p_tgt = target
+                c_idx = 2
+                while True:
+                    cand = p_tgt.with_name(f"{p_tgt.stem}_{c_idx}{p_tgt.suffix}")
+                    if not cand.exists():
+                        target = cand
+                        break
+                    c_idx += 1
             target.parent.mkdir(parents=True, exist_ok=True)
 
             written_for_entry = 0
-            with zf.open(info, "r") as src, target.open("wb") as dst:
+            with zf.open(info, "r", pwd=pwd_bytes) as src, target.open("wb") as dst:
                 while True:
                     chunk = src.read(65536)
                     if not chunk:
@@ -330,6 +531,7 @@ def _extract_zip_safely(
                             target,
                             nested_dir,
                             logs_dir=logs_dir,
+                            password=password,
                             max_files=max_files,
                             max_total_bytes=max_total_bytes,
                             max_ratio=max_ratio,
@@ -350,7 +552,6 @@ def _is_ignored_inbox_file(path: Path, inbox_root: Path | None = None) -> bool:
     low = name.lower()
     if (
         name.startswith(".")
-        or name.startswith("_")
         or name.startswith("~$")
         or low in _IGNORED_FILENAMES
         or any(low.endswith(suf) for suf in _TEMP_UPLOAD_SUFFIXES)
@@ -379,10 +580,7 @@ def _is_ignored_inbox_file(path: Path, inbox_root: Path | None = None) -> bool:
 
     for seg in check_parts:
         s_low = seg.lower()
-        if seg.startswith(".") or seg.startswith("_") or s_low == "__macosx":
-            if s_low == "_private":
-                # Keep _private discoverable if any legacy files exist there so they migrate cleanly into standard archive
-                continue
+        if seg.startswith(".") or s_low in _IGNORED_SERVICE_DIRS:
             return True
     return False
 
@@ -450,12 +648,14 @@ def count_pending_inbox_files(cfg: HarnessConfig) -> int:
     for inbox_dir in cfg.all_inbox_dirs:
         if not inbox_dir.exists():
             continue
-        for item in inbox_dir.rglob("*"):
-            if item.is_file() and not _is_ignored_inbox_file(item, inbox_dir):
+        for item in _walk_supported_files(inbox_dir, recursive=True, cfg=cfg):
+            try:
                 rp = item.resolve()
-                if rp not in seen:
-                    seen.add(rp)
-                    count += 1
+            except OSError:
+                continue
+            if rp not in seen:
+                seen.add(rp)
+                count += 1
     return count
 
 
@@ -467,18 +667,54 @@ def _ingest_zip(
     embedder: LocalEmbedder,
     *,
     move_from_inbox: bool,
+    force: bool = False,
+    password: str = "",
     forced_topic: str | None = None,
     privacy_level: str = "standard",
     defer_obsidian_export: bool = False,
+    _recursion_depth: int = 0,
 ) -> dict[str, Any]:
+    del privacy_level
+    if _recursion_depth > _MAX_RECURSION_DEPTH:
+        log_event(cfg.logs_dir, "ingest", "recursion_depth_exceeded", {"filename": zip_path.name, "depth": _recursion_depth}, level="WARNING")
+        return {"status": "skipped", "reason": "max_recursion_depth", "filename": zip_path.name, "children": []}
     if zip_path.stat().st_size == 0:
         return _quarantine_file(zip_path, cfg, db, "Пустой ZIP-архив (0 байт)", move_from_inbox=move_from_inbox)
     zip_id = sha256_file(zip_path)
+    if not force:
+        already_unpacked = False
+        try:
+            with db._connect() as conn:
+                already_unpacked = (
+                    conn.execute(
+                        "SELECT 1 FROM history_log WHERE event_type = 'zip_unpacked' AND doc_id = ? LIMIT 1",
+                        (zip_id,),
+                    ).fetchone()
+                    is not None
+                )
+        except Exception:
+            already_unpacked = False
+        if already_unpacked:
+            if move_from_inbox and _is_inside_any_inbox(zip_path, cfg):
+                dup_dir = cfg.archive_dir / "_duplicates"
+                dup_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(zip_path), str(_unique_duplicate_dest(dup_dir, zip_id, zip_path.name)))
+                _cleanup_empty_inbox_subdirs(zip_path, cfg)
+            log_event(cfg.logs_dir, "ingest", "zip_duplicate_skipped", {"zip_id": zip_id[:12], "filename": zip_path.name})
+            return {"status": "duplicate", "doc_id": zip_id, "filename": zip_path.name, "children": []}
+
+    existing_top_folds = {folder_fold_key(c.split("/")[0]) for c in cfg.topic_categories}
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="harness_zip_") as tmpdir:
         tmp_root = Path(tmpdir).resolve()
         try:
-            files = _extract_zip_safely(zip_path, tmp_root, logs_dir=cfg.logs_dir)
+            files = _extract_zip_safely(
+                zip_path,
+                tmp_root,
+                logs_dir=cfg.logs_dir,
+                password=password,
+                _depth=_recursion_depth,
+            )
         except Exception as exc:
             log_event(cfg.logs_dir, "ingest", "zip_extract_failed", {"filename": zip_path.name, "error": str(exc)}, level="WARNING")
             return _quarantine_file(zip_path, cfg, db, _safe_exc_summary(exc), move_from_inbox=move_from_inbox)
@@ -493,9 +729,14 @@ def _ingest_zip(
                         rel_sub = "/".join(parts)
                 except Exception:
                     rel_sub = ""
-                combined_topic = forced_topic
-                if rel_sub:
-                    combined_topic = f"{forced_topic}/{rel_sub}" if forced_topic else rel_sub
+
+                # Never register arbitrary internal ZIP directories as top-level config.toml categories
+                item_topic = forced_topic
+                if not item_topic and rel_sub:
+                    resolved_rel = cfg.resolve_existing_topic(rel_sub)
+                    if folder_fold_key(resolved_rel.split("/")[0]) in existing_top_folds:
+                        item_topic = resolved_rel
+
                 res = ingest_file(
                     item,
                     cfg,
@@ -503,9 +744,11 @@ def _ingest_zip(
                     parser,
                     embedder,
                     move_from_inbox=True,
+                    force=force,
                     parent_doc_id=zip_id,
-                    forced_topic=combined_topic,
+                    forced_topic=item_topic,
                     defer_obsidian_export=True,
+                    _recursion_depth=_recursion_depth + 1,
                 )
                 results.append(res)
 
@@ -514,9 +757,10 @@ def _ingest_zip(
     safe_zip_name = sanitize_windows_filename(zip_path.name, max_len=110)
     dest_zip = arch_zip_dir / f"{zip_id[:8]}_{safe_zip_name}"
     if move_from_inbox:
-        shutil.move(str(zip_path), str(dest_zip))
+        _atomic_copy_to(zip_path, dest_zip)
+        zip_path.unlink(missing_ok=True)
     elif not dest_zip.exists():
-        shutil.copy2(str(zip_path), str(dest_zip))
+        _atomic_copy_to(zip_path, dest_zip)
 
     db.log_history(
         event_type="zip_unpacked",
@@ -537,9 +781,9 @@ def _ingest_zip(
             export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
-    if cfg.encrypt_vault:
+    if cfg.encrypt_vault and not defer_obsidian_export:
         seal_active_vault_session(cfg)
-    return {"status": "zip_unpacked", "filename": zip_path.name, "children": results}
+    return {"status": "zip_unpacked", "doc_id": zip_id, "filename": zip_path.name, "children": results}
 
 
 def _unique_duplicate_dest(dup_dir: Path, doc_id: str, orig_name: str) -> Path:
@@ -569,6 +813,55 @@ def _safe_exc_summary(exc: BaseException) -> str:
     return f"Processing failed ({type(exc).__name__})"
 
 
+def _cleanup_empty_archive_subdirs(orig_path: Path, cfg: HarnessConfig, db: HarnessDB | None = None) -> None:
+    """Remove empty unregistered drop folders inside data/archive/ while preserving known topic folders."""
+    try:
+        arch_root = cfg.archive_dir.resolve()
+    except OSError:
+        return
+    keep_dirs: set[Path] = {arch_root}
+    for topic in cfg.topic_categories:
+        _, parts, _ = normalize_folder_path(topic, default_topic=cfg.default_topic, max_depth=cfg.max_folder_depth)
+        keep_dirs.add(arch_root.joinpath(*parts).resolve())
+    if db is not None:
+        try:
+            for folder in db.list_folders():
+                fpath = str(folder.get("path") or "").strip()
+                if fpath:
+                    _, parts, _ = normalize_folder_path(fpath, default_topic=cfg.default_topic, max_depth=cfg.max_folder_depth)
+                    keep_dirs.add(arch_root.joinpath(*parts).resolve())
+        except Exception:
+            pass
+    cur = orig_path.parent
+    for _ in range(12):
+        try:
+            cur_res = cur.resolve()
+        except OSError:
+            break
+        if cur_res in keep_dirs or not cur_res.is_relative_to(arch_root):
+            break
+        if cur.name.lower() in {"_archives", "_duplicates"}:
+            break
+        try:
+            if any(cur.iterdir()):
+                break
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _cleanup_source_after_move(orig_path: Path, cfg: HarnessConfig, db: HarnessDB | None = None) -> None:
+    if _is_inside_any_inbox(orig_path, cfg):
+        _cleanup_empty_inbox_subdirs(orig_path, cfg)
+    else:
+        try:
+            if orig_path.resolve().is_relative_to(cfg.archive_dir.resolve()):
+                _cleanup_empty_archive_subdirs(orig_path, cfg, db=db)
+        except OSError:
+            pass
+
+
 def ingest_file(
     file_path: Path,
     cfg: HarnessConfig,
@@ -583,9 +876,15 @@ def ingest_file(
     forced_topic: str | None = None,
     privacy_level: str = "standard",  # Deprecated no-op kept for signature compatibility
     defer_obsidian_export: bool = False,
+    precomputed_sha256: str | None = None,
+    _recursion_depth: int = 0,
 ) -> dict[str, Any]:
-    """Ingest a single file: unpack ZIP/EML, quarantine 0-byte, deduplicate, parse, embed, and store atomically."""
+    """Ingest a single file with parallel Stage-1 compute and serialized Stage-2 vault commit."""
+    global _ACTIVE_INGEST_COUNT
     del privacy_level
+    if _recursion_depth > _MAX_RECURSION_DEPTH:
+        log_event(cfg.logs_dir, "ingest", "recursion_depth_exceeded", {"filename": file_path.name, "depth": _recursion_depth}, level="WARNING")
+        return {"status": "skipped", "reason": "max_recursion_depth", "path": str(file_path)}
     if not file_path.exists() or not file_path.is_file():
         return {"status": "skipped", "reason": "not_found", "path": str(file_path)}
     if file_path.is_symlink():
@@ -594,7 +893,10 @@ def ingest_file(
     if ext not in SUPPORTED_EXTENSIONS:
         return {"status": "skipped", "reason": f"unsupported_ext:{ext}", "path": str(file_path)}
 
-    with _INGEST_THREAD_LOCK:
+    with _INFLIGHT_COND:
+        _ACTIVE_INGEST_COUNT += 1
+    claimed_doc_id = ""
+    try:
         # Check 0-byte files BEFORE sha256_file so empty corrupt PDFs/DOCXs go to quarantine instead of _duplicates
         try:
             fsize = file_path.stat().st_size
@@ -602,36 +904,69 @@ def ingest_file(
             log_event(cfg.logs_dir, "ingest", "file_stat_failed", {"filename": file_path.name, "error": str(exc)}, level="WARNING")
             return {"status": "skipped", "reason": _safe_exc_summary(exc), "path": str(file_path)}
         if fsize == 0:
-            res_q = _quarantine_file(file_path, cfg, db, "Пустой файл (0 байт)", move_from_inbox=move_from_inbox)
-            if move_from_inbox:
-                _cleanup_empty_inbox_subdirs(file_path, cfg)
-            return res_q
+            with _INGEST_THREAD_LOCK:
+                res_q = _quarantine_file(file_path, cfg, db, "Пустой файл (0 байт)", move_from_inbox=move_from_inbox)
+                if move_from_inbox:
+                    _cleanup_source_after_move(file_path, cfg, db=db)
+                return res_q
 
         if ext == ".zip":
-            res_z = _ingest_zip(
-                file_path,
-                cfg,
-                db,
-                parser,
-                embedder,
-                move_from_inbox=move_from_inbox,
-                forced_topic=forced_topic,
-                defer_obsidian_export=defer_obsidian_export,
-            )
-            if move_from_inbox:
-                _cleanup_empty_inbox_subdirs(file_path, cfg)
-            return res_z
+            with _INGEST_THREAD_LOCK:
+                res_z = _ingest_zip(
+                    file_path,
+                    cfg,
+                    db,
+                    parser,
+                    embedder,
+                    move_from_inbox=move_from_inbox,
+                    force=force,
+                    password=password or "",
+                    forced_topic=forced_topic,
+                    defer_obsidian_export=defer_obsidian_export,
+                    _recursion_depth=_recursion_depth,
+                )
+                if move_from_inbox:
+                    _cleanup_source_after_move(file_path, cfg, db=db)
+                return res_z
 
         t_start = time.monotonic()
-        doc_id = sha256_file(file_path)
-        if db.document_exists(doc_id) and not force:
-            if move_from_inbox and _is_inside_any_inbox(file_path, cfg):
-                dup_dir = cfg.archive_dir / "_duplicates"
-                dup_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(file_path), str(_unique_duplicate_dest(dup_dir, doc_id, file_path.name)))
-                _cleanup_empty_inbox_subdirs(file_path, cfg)
+        doc_id = (
+            precomputed_sha256.strip().lower()
+            if precomputed_sha256 and precomputed_sha256.strip()
+            else sha256_file(file_path)
+        )
+
+        # Claim in-flight doc_id so concurrent workers never double-parse the same payload
+        while True:
+            with _INFLIGHT_COND:
+                if db.document_exists(doc_id) and not force:
+                    dup_now = True
+                    break
+                if doc_id not in _INFLIGHT_DOC_IDS:
+                    _INFLIGHT_DOC_IDS.add(doc_id)
+                    claimed_doc_id = doc_id
+                    dup_now = False
+                    break
+                _INFLIGHT_COND.wait(timeout=0.5)
+
+        if dup_now:
+            with _INGEST_THREAD_LOCK:
+                if move_from_inbox and (
+                    _is_inside_any_inbox(file_path, cfg)
+                    or file_path.resolve().is_relative_to(cfg.archive_dir.resolve())
+                ):
+                    dup_dir = cfg.archive_dir / "_duplicates"
+                    dup_dir.mkdir(parents=True, exist_ok=True)
+                    dup_dest = _unique_duplicate_dest(dup_dir, doc_id, file_path.name)
+                    with mark_archive_write(dup_dest):
+                        shutil.move(str(file_path), str(dup_dest))
+                    _cleanup_source_after_move(file_path, cfg, db=db)
             log_event(cfg.logs_dir, "ingest", "duplicate_skipped", {"doc_id": doc_id[:12], "filename": file_path.name})
             return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
+
+        plan = get_compute_plan(cfg)
+        guard = get_resource_guard()
+        guard.wait_for_ram_headroom(plan.min_free_ram_mb)
 
         log_event(
             cfg.logs_dir,
@@ -640,57 +975,74 @@ def ingest_file(
             {"doc_id": doc_id[:12], "filename": file_path.name, "ext": ext, "forced_topic": forced_topic or ""},
         )
         try:
-            parsed = parser.parse(file_path, password=password)
+            with guard.large_file_gate(fsize, plan.large_file_mb, plan.large_file_concurrency):
+                parsed = parser.parse(file_path, password=password)
         except Exception as exc:
             log_event(cfg.logs_dir, "ingest", "parse_failed", {"doc_id": doc_id[:12], "filename": file_path.name, "error": str(exc)}, level="WARNING")
-            res_q = _quarantine_file(file_path, cfg, db, _safe_exc_summary(exc), move_from_inbox=move_from_inbox)
-            if move_from_inbox:
-                _cleanup_empty_inbox_subdirs(file_path, cfg)
-            return res_q
+            with _INGEST_THREAD_LOCK:
+                res_q = _quarantine_file(file_path, cfg, db, _safe_exc_summary(exc), move_from_inbox=move_from_inbox)
+                if move_from_inbox:
+                    _cleanup_source_after_move(file_path, cfg, db=db)
+                return res_q
 
         vault_pass = cfg.resolve_master_key() if cfg.encrypt_vault else ""
 
-        # Render PNG screenshots for low-OCR/complex PDF pages before moving the original file
-        if ext == ".pdf" and cfg.enable_vlm_page_screenshots:
+        # Render PNG screenshots once in memory for low-OCR/complex PDF pages and skip truly blank pages
+        images_by_page: dict[int, bytes] = {}
+        blank_pages_map: dict[int, bool] = {}
+        if ext == ".pdf":
+            vlm_page_nums = [int(p["page_num"]) for p in parsed.pages if p.get("needs_vlm_ocr")]
+            if vlm_page_nums:
+                images_by_page, blank_pages_map = render_pdf_pages_to_bytes(
+                    file_path,
+                    vlm_page_nums,
+                    password=password or "",
+                )
             for p in parsed.pages:
+                p_num = int(p["page_num"])
                 if p.get("needs_vlm_ocr"):
-                    shot_file = cfg.parsed_dir / f"{doc_id}_p{p['page_num']}.png"
-                    if cfg.encrypt_vault:
-                        with tempfile.TemporaryDirectory(prefix="pdh_png_") as tmp_png_dir:
-                            tmp_shot = Path(tmp_png_dir) / shot_file.name
-                            if render_pdf_page_png(file_path, int(p["page_num"]), tmp_shot):
-                                write_protected_bytes(
-                                    shot_file,
-                                    tmp_shot.read_bytes(),
-                                    encrypt=True,
-                                    passphrase=vault_pass,
-                                    kind="parsed_png",
-                                )
-                                p["screenshot_path"] = to_portable_relpath(shot_file, cfg.root_dir)
-                    else:
-                        if render_pdf_page_png(file_path, int(p["page_num"]), shot_file):
-                            p["screenshot_path"] = to_portable_relpath(shot_file, cfg.root_dir)
+                    if blank_pages_map.get(p_num):
+                        p["needs_vlm_ocr"] = False
+                    elif cfg.enable_vlm_page_screenshots and p_num in images_by_page:
+                        shot_file = cfg.parsed_dir / f"{doc_id}_p{p_num}.png"
+                        write_protected_bytes(
+                            shot_file,
+                            images_by_page[p_num],
+                            encrypt=cfg.encrypt_vault,
+                            passphrase=vault_pass,
+                            kind="parsed_png",
+                        )
+                        p["screenshot_path"] = to_portable_relpath(shot_file, cfg.root_dir)
 
         visual_hash = ""
         if ext in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}:
             visual_hash = compute_image_dhash(file_path)
         elif ext == ".pdf":
-            pdf_doc = None
-            try:
-                import pypdfium2 as pdfium
+            if 1 in images_by_page:
+                try:
+                    from PIL import Image
 
-                pdf_doc = pdfium.PdfDocument(str(file_path))
-                if len(pdf_doc) > 0:
-                    pil_p1 = pdf_doc[0].render(scale=1.0).to_pil()
-                    visual_hash = compute_image_dhash(pil_p1)
-            except Exception:
-                visual_hash = ""
-            finally:
-                if pdf_doc is not None:
-                    try:
-                        pdf_doc.close()
-                    except Exception:
-                        pass
+                    with Image.open(io.BytesIO(images_by_page[1])) as pil_p1:
+                        visual_hash = compute_image_dhash(pil_p1)
+                except Exception:
+                    visual_hash = ""
+            else:
+                from .parser import _PDFIUM_LOCK
+
+                pdf_doc = None
+                try:
+                    import pypdfium2 as pdfium
+
+                    with _PDFIUM_LOCK:
+                        pdf_doc = pdfium.PdfDocument(str(file_path), password=password or None)
+                        try:
+                            if len(pdf_doc) > 0:
+                                pil_p1 = pdf_doc[0].render(scale=1.0).to_pil()
+                                visual_hash = compute_image_dhash(pil_p1)
+                        finally:
+                            pdf_doc.close()
+                except Exception:
+                    visual_hash = ""
 
         page_texts = [p["text"] for p in parsed.pages]
         preview = "\n\n".join(page_texts[:3])
@@ -713,8 +1065,6 @@ def ingest_file(
             if rule_topic:
                 resolved_topic = rule_topic
                 topic_source = "keyword_rule"
-
-        resolved_topic = cfg.ensure_topic_registered(resolved_topic, sync_root_only=True)
 
         orig_name = file_path.name
         yaml_date = ""
@@ -771,269 +1121,324 @@ def ingest_file(
             mean = mat.mean(axis=0)
             centroid_vec = (mean / (np.linalg.norm(mean) + 1e-9)).astype(np.float32)
 
-        rel_original = ""
-        if cfg.keep_original_copy:
-            orig_copy = preserve_original_file(file_path, cfg.originals_dir, doc_id, doc_date)
-            rel_original = to_portable_relpath(orig_copy, cfg.root_dir)
+        # Run OptionalGLiNER inference BEFORE opening the SQLite/VaultSession write transaction
+        ner_tags_all: list[dict[str, Any]] = []
+        if cfg.ner_enabled:
+            from .runtime import get_model_manager
 
-        target_filename = (
-            build_canonical_filename(
-                orig_name,
-                resolved_topic,
-                doc_date,
-                topic_mode=cfg.filename_topic_mode,
-                max_rel_path_len=cfg.max_archive_rel_path_len,
+            ner = get_model_manager().get_ner(cfg)
+            for p in parsed.pages[:5]:
+                ntags, _ = ner.extract_tags_and_type(p["text"], page_num=int(p["page_num"]))
+                ner_tags_all.extend(ntags)
+
+        # Stage 2: short serialized commit to filesystem + encrypted SQLite vault
+        with _INGEST_THREAD_LOCK:
+            if db.document_exists(doc_id) and not force:
+                if move_from_inbox and (
+                    _is_inside_any_inbox(file_path, cfg)
+                    or file_path.resolve().is_relative_to(cfg.archive_dir.resolve())
+                ):
+                    dup_dir = cfg.archive_dir / "_duplicates"
+                    dup_dir.mkdir(parents=True, exist_ok=True)
+                    dup_dest = _unique_duplicate_dest(dup_dir, doc_id, file_path.name)
+                    with mark_archive_write(dup_dest):
+                        shutil.move(str(file_path), str(dup_dest))
+                    _cleanup_source_after_move(file_path, cfg, db=db)
+                return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
+
+            resolved_topic = cfg.ensure_topic_registered(resolved_topic, sync_root_only=True)
+
+            # Stage originals/ and archive/ copies atomically via .part + os.replace; remove source only AFTER commit + parsed write
+            orig_inbox_path = file_path
+            created_orig: Path | None = None
+            rel_original = ""
+            if cfg.keep_original_copy:
+                year = doc_date[:4] if len(doc_date) >= 4 and doc_date[:4].isdigit() else datetime.now(timezone.utc).strftime("%Y")
+                orig_dest_dir = cfg.originals_dir / year
+                orig_safe_name = sanitize_windows_filename(orig_name, max_len=110)
+                orig_copy = orig_dest_dir / f"{doc_id[:8]}_{orig_safe_name}"
+                if not orig_copy.exists():
+                    _atomic_copy_to(file_path, orig_copy)
+                    created_orig = orig_copy
+                rel_original = to_portable_relpath(orig_copy, cfg.root_dir)
+
+            target_filename = (
+                build_canonical_filename(
+                    orig_name,
+                    resolved_topic,
+                    doc_date,
+                    topic_mode=cfg.filename_topic_mode,
+                    max_rel_path_len=cfg.max_archive_rel_path_len,
+                )
+                if cfg.canonical_rename
+                else sanitize_windows_filename(orig_name, max_len=130)
             )
-            if cfg.canonical_rename
-            else sanitize_windows_filename(orig_name, max_len=130)
-        )
 
-        # Keep rollback reference if moving from inbox so SQLite failure doesn't strand the file
-        orig_inbox_path = file_path
-        if move_from_inbox:
-            archived_path = move_to_topic_folder(file_path, cfg.archive_dir, resolved_topic, doc_id, target_name=target_filename)
-        else:
             dest_dir = _safe_topic_folder(cfg.archive_dir, resolved_topic, max_depth=cfg.max_folder_depth)
             archived_path = dest_dir / target_filename
             if archived_path.exists() and archived_path.resolve() != file_path.resolve():
                 tp = Path(target_filename)
                 archived_path = dest_dir / f"{tp.stem[:96]}_{doc_id[:8]}{tp.suffix}"
+            created_archive: Path | None = None
             if archived_path.resolve() != file_path.resolve():
-                shutil.copy2(str(file_path), str(archived_path))
-        final_filename = archived_path.name
+                with mark_archive_write(archived_path):
+                    _atomic_copy_to(file_path, archived_path)
+                created_archive = archived_path
+            final_filename = archived_path.name
 
-        cfg.parsed_dir.mkdir(parents=True, exist_ok=True)
-        md_path = cfg.parsed_dir / f"{doc_id}.md"
-        json_path = cfg.parsed_dir / f"{doc_id}.json"
+            cfg.parsed_dir.mkdir(parents=True, exist_ok=True)
+            md_path = cfg.parsed_dir / f"{doc_id}.md"
+            json_path = cfg.parsed_dir / f"{doc_id}.json"
 
-        rel_archive = to_portable_relpath(archived_path, cfg.root_dir)
-        rel_md = to_portable_relpath(md_path, cfg.root_dir)
-        rel_json = to_portable_relpath(json_path, cfg.root_dir)
+            rel_archive = to_portable_relpath(archived_path, cfg.root_dir)
+            rel_md = to_portable_relpath(md_path, cfg.root_dir)
+            rel_json = to_portable_relpath(json_path, cfg.root_dir)
 
-        email_msg_id = str((parsed.yaml_meta or {}).get("message_id") or "")
-        email_in_reply_to = str((parsed.yaml_meta or {}).get("in_reply_to") or "")
-        email_refs = list((parsed.yaml_meta or {}).get("references") or [])
+            email_msg_id = str((parsed.yaml_meta or {}).get("message_id") or "")
+            email_in_reply_to = str((parsed.yaml_meta or {}).get("in_reply_to") or "")
+            email_refs = list((parsed.yaml_meta or {}).get("references") or [])
+            vlm_pages = sum(1 for p in parsed.pages if p.get("needs_vlm_ocr"))
+            written_parsed: list[Path] = []
 
-        # Run all SQLite operations inside a single batch_write if VaultSession is active
-        sess = get_active_vault_session(cfg) if cfg.encrypt_vault else None
-        batch_ctx = sess.batch_write() if sess is not None else nullcontext()
-        try:
-            with batch_ctx:
-                db.ensure_folder(resolved_topic, created_by="system")
-                db.upsert_document(
-                    doc_id=doc_id,
-                    filename=final_filename,
-                    source_path=to_portable_relpath(orig_inbox_path, cfg.root_dir),
-                    archive_path=rel_archive,
-                    md_path=rel_md,
-                    json_path=rel_json,
-                    topic=resolved_topic,
-                    summary=auto_summary,
-                    outline=parsed.outline,
-                    page_count=parsed.page_count,
-                    parser_backend=cfg.ocr_backend,
-                    llm_profile="external_agent",
-                    quality_tier=quality_tier,
-                    quality_warning=quality_warning,
-                    status="truncated" if parsed.truncated else "indexed",
-                    parent_doc_id=parent_doc_id,
-                    privacy_level="standard",
-                    original_filename=orig_name,
-                    original_path=rel_original,
-                    doc_date=doc_date,
-                    visual_hash=visual_hash,
-                    doc_type=parsed.doc_type,
-                    sender=parsed.sender,
-                    recipient=parsed.recipient,
-                    subject=parsed.subject,
-                    analysis_status="raw",
-                    doc_date_source=doc_date_source,
-                    email_message_id=email_msg_id,
-                    email_in_reply_to=email_in_reply_to,
-                    centroid=centroid_vec,
-                )
-                db.add_pages_and_tables(
-                    doc_id=doc_id,
-                    filename=final_filename,
-                    topic=resolved_topic,
-                    pages=parsed.pages,
-                    embeddings=embeddings,
-                    tables=parsed.tables,
-                )
-                if child_chunks and chunk_embeddings:
-                    db.add_chunks(doc_id=doc_id, chunks=child_chunks, embeddings=chunk_embeddings)
-                new_relations = db.add_entities_and_build_relations(doc_id, parsed.entities)
-
-                tag_defs = db.list_tag_definitions()
-                tables_by_page: dict[int, list[dict[str, Any]]] = {}
-                for tbl in parsed.tables:
-                    tables_by_page.setdefault(int(tbl["page_num"]), []).append(tbl)
-                ents_by_page: dict[int, list[dict[str, Any]]] = {}
-                for ent in parsed.entities:
-                    ents_by_page.setdefault(int(ent["page_num"]), []).append(ent)
-                dynamic_tags: list[dict[str, Any]] = []
-                for p in parsed.pages:
-                    p_num = int(p["page_num"])
-                    dynamic_tags.extend(
-                        extract_dynamic_tags_from_page_and_tables(
-                            p_num,
-                            p["text"],
-                            tables_by_page.get(p_num, []),
-                            tag_defs,
-                            base_entities=ents_by_page.get(p_num, []),
-                        )
+            # Run all SQLite operations (including log_history) inside a single batch_write if VaultSession is active
+            sess = get_active_vault_session(cfg) if cfg.encrypt_vault else None
+            batch_ctx = sess.batch_write() if sess is not None else nullcontext()
+            try:
+                with batch_ctx:
+                    db.ensure_folder(resolved_topic, created_by="system")
+                    db.upsert_document(
+                        doc_id=doc_id,
+                        filename=final_filename,
+                        source_path=to_portable_relpath(orig_inbox_path, cfg.root_dir),
+                        archive_path=rel_archive,
+                        md_path=rel_md,
+                        json_path=rel_json,
+                        topic=resolved_topic,
+                        summary=auto_summary,
+                        outline=parsed.outline,
+                        page_count=parsed.page_count,
+                        parser_backend=cfg.ocr_backend,
+                        llm_profile="external_agent",
+                        quality_tier=quality_tier,
+                        quality_warning=quality_warning,
+                        status="truncated" if parsed.truncated else "indexed",
+                        parent_doc_id=parent_doc_id,
+                        privacy_level="standard",
+                        original_filename=orig_name,
+                        original_path=rel_original,
+                        doc_date=doc_date,
+                        visual_hash=visual_hash,
+                        doc_type=parsed.doc_type,
+                        sender=parsed.sender,
+                        recipient=parsed.recipient,
+                        subject=parsed.subject,
+                        analysis_status="raw",
+                        doc_date_source=doc_date_source,
+                        email_message_id=email_msg_id,
+                        email_in_reply_to=email_in_reply_to,
+                        centroid=centroid_vec,
+                        parse_version=PARSE_PIPELINE_VERSION,
+                        chunk_version=CHUNK_PIPELINE_VERSION if (child_chunks and chunk_embeddings) or not any(t.strip() for t in page_texts) else 0,
+                        tag_version=TAG_RULES_VERSION,
+                        embed_signature=cfg.embed_signature,
                     )
-                tag_sync = db.sync_extracted_tags(doc_id, dynamic_tags)
-                new_relations += tag_sync["new_relations"]
+                    add_pages_kwargs: dict[str, Any] = {
+                        "doc_id": doc_id,
+                        "filename": final_filename,
+                        "topic": resolved_topic,
+                        "pages": parsed.pages,
+                        "embeddings": embeddings,
+                        "tables": parsed.tables,
+                    }
+                    if centroid_vec is not None and _supports_kwarg(db.add_pages_and_tables, "update_centroid"):
+                        add_pages_kwargs["update_centroid"] = False
+                    db.add_pages_and_tables(**add_pages_kwargs)
+                    if child_chunks and chunk_embeddings:
+                        db.add_chunks(doc_id=doc_id, chunks=child_chunks, embeddings=chunk_embeddings)
+                    new_relations = db.add_entities_and_build_relations(doc_id, parsed.entities)
 
-                if cfg.ner_enabled:
-                    from .runtime import get_model_manager
+                    tag_defs = db.list_tag_definitions()
+                    tables_by_page: dict[int, list[dict[str, Any]]] = {}
+                    for tbl in parsed.tables:
+                        tables_by_page.setdefault(int(tbl["page_num"]), []).append(tbl)
+                    ents_by_page: dict[int, list[dict[str, Any]]] = {}
+                    for ent in parsed.entities:
+                        ents_by_page.setdefault(int(ent["page_num"]), []).append(ent)
+                    dynamic_tags: list[dict[str, Any]] = []
+                    for p in parsed.pages:
+                        p_num = int(p["page_num"])
+                        dynamic_tags.extend(
+                            extract_dynamic_tags_from_page_and_tables(
+                                p_num,
+                                p["text"],
+                                tables_by_page.get(p_num, []),
+                                tag_defs,
+                                base_entities=ents_by_page.get(p_num, []),
+                            )
+                        )
+                    tag_sync = db.sync_extracted_tags(doc_id, dynamic_tags)
+                    new_relations += tag_sync["new_relations"]
 
-                    ner = get_model_manager().get_ner(cfg)
-                    ner_tags_all: list[dict[str, Any]] = []
-                    for p in parsed.pages[:5]:
-                        ntags, _ = ner.extract_tags_and_type(p["text"], page_num=int(p["page_num"]))
-                        ner_tags_all.extend(ntags)
                     if ner_tags_all:
                         ner_res = db.upsert_manual_tags(doc_id, ner_tags_all, actor="ner:gliner")
                         new_relations += int(ner_res.get("new_relations", 0))
 
-                # Only link real event dates (NEVER mtime_fallback!)
-                event_dates_for_link: list[str] = []
-                if doc_date and doc_date_source != "mtime_fallback":
-                    event_dates_for_link.append(doc_date)
-                for ev in parsed.parsed_events:
-                    try:
-                        db.add_event(
-                            title=ev["title"],
-                            event_date=ev["event_date"],
-                            event_time=ev.get("event_time", ""),
-                            category=ev.get("category", "calendar"),
-                            location=ev.get("location", ""),
-                            person_or_org=ev.get("person_or_org", ""),
-                            notes=ev.get("notes", ""),
-                            doc_id=doc_id,
-                            created_by="parser:ics",
+                    # Only link real event dates (NEVER mtime_fallback!)
+                    event_dates_for_link: list[str] = []
+                    if doc_date and doc_date_source != "mtime_fallback":
+                        event_dates_for_link.append(doc_date)
+                    for ev in parsed.parsed_events:
+                        try:
+                            db.add_event(
+                                title=ev["title"],
+                                event_date=ev["event_date"],
+                                event_time=ev.get("event_time", ""),
+                                category=ev.get("category", "calendar"),
+                                location=ev.get("location", ""),
+                                person_or_org=ev.get("person_or_org", ""),
+                                notes=ev.get("notes", ""),
+                                doc_id=doc_id,
+                                created_by="parser:ics",
+                            )
+                            event_dates_for_link.append(ev["event_date"])
+                        except Exception:
+                            pass
+
+                    new_relations += db.link_wikilinks(doc_id, parsed.wikilinks)
+                    new_relations += db.link_email_threads(
+                        doc_id,
+                        message_id=email_msg_id,
+                        in_reply_to=email_in_reply_to,
+                        references=email_refs,
+                    )
+                    if event_dates_for_link:
+                        new_relations += db.link_shared_event_dates(doc_id, event_dates_for_link)
+                    new_relations += db.build_semantic_relations(
+                        doc_id,
+                        threshold=cfg.semantic_link_threshold,
+                        top_k=cfg.semantic_link_top_k,
+                    )
+                    near_dups = db.link_near_duplicate_scans(doc_id, visual_hash)
+                    new_relations += len(near_dups) * 2
+
+                    if parent_doc_id and db.document_exists(parent_doc_id):
+                        new_relations += db.add_relation(
+                            source_doc_id=doc_id,
+                            target_doc_id=parent_doc_id,
+                            relation_type="attachment_of",
+                            shared_value=parent_doc_id[:12],
+                            status="auto",
+                            source="parser",
                         )
-                        event_dates_for_link.append(ev["event_date"])
-                    except Exception:
-                        pass
+                        new_relations += db.add_relation(
+                            source_doc_id=parent_doc_id,
+                            target_doc_id=doc_id,
+                            relation_type="has_attachment",
+                            shared_value=parsed.filename,
+                            status="auto",
+                            source="parser",
+                        )
 
-                new_relations += db.link_wikilinks(doc_id, parsed.wikilinks)
-                new_relations += db.link_email_threads(
-                    doc_id,
-                    message_id=email_msg_id,
-                    in_reply_to=email_in_reply_to,
-                    references=email_refs,
-                )
-                if event_dates_for_link:
-                    new_relations += db.link_shared_event_dates(doc_id, event_dates_for_link)
-                new_relations += db.build_semantic_relations(
-                    doc_id,
-                    threshold=cfg.semantic_link_threshold,
-                    top_k=cfg.semantic_link_top_k,
-                )
-                near_dups = db.link_near_duplicate_scans(doc_id, visual_hash)
-                new_relations += len(near_dups) * 2
-
-                if parent_doc_id and db.document_exists(parent_doc_id):
-                    new_relations += db.add_relation(
-                        source_doc_id=doc_id,
-                        target_doc_id=parent_doc_id,
-                        relation_type="attachment_of",
-                        shared_value=parent_doc_id[:12],
-                        status="auto",
-                        source="parser",
+                    duration_ms = round((time.monotonic() - t_start) * 1000, 1)
+                    db.log_history(
+                        event_type="document_ingested",
+                        doc_id=doc_id,
+                        actor="ingest:external_agent",
+                        details={
+                            "filename": final_filename,
+                            "topic": resolved_topic,
+                            "topic_source": topic_source,
+                            "pages": parsed.page_count,
+                            "tables": len(parsed.tables),
+                            "entities": len(parsed.entities),
+                            "tags_added": tag_sync["added"],
+                            "new_relations": new_relations,
+                            "needs_vlm_pages": vlm_pages,
+                            "quality_tier": quality_tier,
+                            "duration_ms": duration_ms,
+                        },
                     )
-                    new_relations += db.add_relation(
-                        source_doc_id=parent_doc_id,
-                        target_doc_id=doc_id,
-                        relation_type="has_attachment",
-                        shared_value=parsed.filename,
-                        status="auto",
-                        source="parser",
-                    )
-        except Exception:
-            if move_from_inbox and archived_path.exists() and not orig_inbox_path.exists():
-                try:
-                    shutil.move(str(archived_path), str(orig_inbox_path))
-                except Exception:
-                    pass
-            raise
 
-        write_protected_text(md_path, parsed.full_markdown, encrypt=cfg.encrypt_vault, passphrase=vault_pass, kind="parsed_text")
-        write_protected_text(
-            json_path,
-            json.dumps(
+                written_parsed.append(
+                    write_protected_text(
+                        md_path,
+                        parsed.full_markdown,
+                        encrypt=cfg.encrypt_vault,
+                        passphrase=vault_pass,
+                        kind="parsed_text",
+                    )
+                )
+                written_parsed.append(
+                    write_protected_text(
+                        json_path,
+                        json.dumps(
+                            {
+                                "doc_id": doc_id,
+                                "filename": parsed.filename,
+                                "page_count": parsed.page_count,
+                                "truncated": parsed.truncated,
+                                "outline": parsed.outline,
+                                "tables": parsed.tables,
+                                "entities": parsed.entities,
+                                "pages": parsed.pages,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encrypt=cfg.encrypt_vault,
+                        passphrase=vault_pass,
+                        kind="parsed_json",
+                    )
+                )
+            except Exception:
+                for p_tmp in (created_archive, created_orig, *written_parsed):
+                    if p_tmp is not None:
+                        try:
+                            p_tmp.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                raise
+
+            if move_from_inbox and orig_inbox_path.resolve() != archived_path.resolve():
+                orig_inbox_path.unlink(missing_ok=True)
+                _cleanup_source_after_move(orig_inbox_path, cfg, db=db)
+
+            log_event(
+                cfg.logs_dir,
+                "ingest",
+                "ingest_completed",
                 {
-                    "doc_id": doc_id,
-                    "filename": parsed.filename,
-                    "page_count": parsed.page_count,
+                    "doc_id": doc_id[:12],
+                    "filename": final_filename,
+                    "topic": resolved_topic,
+                    "topic_source": topic_source,
+                    "pages": parsed.page_count,
                     "truncated": parsed.truncated,
-                    "outline": parsed.outline,
-                    "tables": parsed.tables,
-                    "entities": parsed.entities,
-                    "pages": parsed.pages,
+                    "tables": len(parsed.tables),
+                    "entities": len(parsed.entities),
+                    "tags_added": tag_sync["added"],
+                    "new_relations": new_relations,
+                    "needs_vlm_pages": vlm_pages,
+                    "duration_ms": duration_ms,
                 },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encrypt=cfg.encrypt_vault,
-            passphrase=vault_pass,
-            kind="parsed_json",
-        )
-
-        if move_from_inbox:
-            _cleanup_empty_inbox_subdirs(orig_inbox_path, cfg)
-
-        vlm_pages = sum(1 for p in parsed.pages if p.get("needs_vlm_ocr"))
-        duration_ms = round((time.monotonic() - t_start) * 1000, 1)
-        db.log_history(
-            event_type="document_ingested",
-            doc_id=doc_id,
-            actor="ingest:external_agent",
-            details={
-                "filename": final_filename,
-                "topic": resolved_topic,
-                "topic_source": topic_source,
-                "pages": parsed.page_count,
-                "tables": len(parsed.tables),
-                "entities": len(parsed.entities),
-                "tags_added": tag_sync["added"],
-                "new_relations": new_relations,
-                "needs_vlm_pages": vlm_pages,
-                "quality_tier": quality_tier,
-                "duration_ms": duration_ms,
-            },
-        )
-        log_event(
-            cfg.logs_dir,
-            "ingest",
-            "ingest_completed",
-            {
-                "doc_id": doc_id[:12],
-                "filename": final_filename,
-                "topic": resolved_topic,
-                "topic_source": topic_source,
-                "pages": parsed.page_count,
-                "truncated": parsed.truncated,
-                "tables": len(parsed.tables),
-                "entities": len(parsed.entities),
-                "tags_added": tag_sync["added"],
-                "new_relations": new_relations,
-                "needs_vlm_pages": vlm_pages,
-                "duration_ms": duration_ms,
-            },
-        )
+            )
 
         # Ingest email attachments automatically and link them to this EML document
         child_results: list[dict[str, Any]] = []
-        if parsed.attachments:
+        if parsed.attachments and _recursion_depth < _MAX_RECURSION_DEPTH:
             with tempfile.TemporaryDirectory(prefix="harness_eml_") as tmpdir:
                 for att_name, att_bytes in parsed.attachments:
                     safe_att = sanitize_windows_filename(att_name, max_len=110)
                     att_path = Path(tmpdir) / safe_att
                     if att_path.suffix.lower() in SUPPORTED_EXTENSIONS:
+                        if att_path.exists():
+                            c_idx = 2
+                            while True:
+                                cand = att_path.with_name(f"{att_path.stem}_{c_idx}{att_path.suffix}")
+                                if not cand.exists():
+                                    att_path = cand
+                                    break
+                                c_idx += 1
                         att_path.write_bytes(att_bytes)
                         child_results.append(
                             ingest_file(
@@ -1046,6 +1451,7 @@ def ingest_file(
                                 parent_doc_id=doc_id,
                                 forced_topic=resolved_topic,
                                 defer_obsidian_export=True,
+                                _recursion_depth=_recursion_depth + 1,
                             )
                         )
 
@@ -1058,6 +1464,8 @@ def ingest_file(
                 pass
         if cfg.encrypt_vault and not defer_obsidian_export:
             seal_active_vault_session(cfg)
+        if plan.batch_cooldown_ms > 0:
+            time.sleep(plan.batch_cooldown_ms / 1000.0)
 
         return {
             "status": "ingested",
@@ -1083,6 +1491,12 @@ def ingest_file(
             "attachments_ingested": len(child_results),
             "near_duplicates": near_dups,
         }
+    finally:
+        with _INFLIGHT_COND:
+            if claimed_doc_id:
+                _INFLIGHT_DOC_IDS.discard(claimed_doc_id)
+            _ACTIVE_INGEST_COUNT = max(0, _ACTIVE_INGEST_COUNT - 1)
+            _INFLIGHT_COND.notify_all()
 
 
 def list_quarantine_files(cfg: HarnessConfig) -> list[dict[str, Any]]:
@@ -1136,39 +1550,108 @@ def build_pipeline(cfg: HarnessConfig | None = None) -> tuple[HarnessConfig, Har
     return get_shared_pipeline(cfg)
 
 
+def _run_parallel_ingest(
+    tasks: list[tuple[Path, Callable[[Path], dict[str, Any] | None]]],
+    cfg: HarnessConfig,
+    *,
+    seal_every: int = 25,
+) -> list[dict[str, Any]]:
+    """Execute ingestion tasks sequentially or in a bounded thread pool sized by ComputePlan."""
+    if not tasks:
+        return []
+    plan = get_compute_plan(cfg)
+    workers = max(1, int(plan.ingest_workers))
+    results: list[dict[str, Any]] = []
+    processed_since_seal = 0
+
+    def _maybe_seal() -> None:
+        nonlocal processed_since_seal
+        if cfg.encrypt_vault and seal_every > 0 and processed_since_seal >= seal_every:
+            processed_since_seal = 0
+            try:
+                seal_active_vault_session(cfg)
+            except Exception:
+                pass
+
+    if workers <= 1 or len(tasks) <= 1:
+        for path, fn in tasks:
+            res = fn(path)
+            if res is not None:
+                results.append(res)
+                processed_since_seal += 1
+                _maybe_seal()
+        return results
+
+    max_in_flight = workers * 2
+    it = iter(tasks)
+    in_flight: dict[Any, Path] = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdh-ingest-worker") as pool:
+        for _ in range(min(max_in_flight, len(tasks))):
+            try:
+                p, fn = next(it)
+            except StopIteration:
+                break
+            in_flight[pool.submit(fn, p)] = p
+        while in_flight:
+            done, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+            for fut in done:
+                in_flight.pop(fut, None)
+                res = fut.result()
+                if res is not None:
+                    results.append(res)
+                    processed_since_seal += 1
+                    _maybe_seal()
+                try:
+                    p_next, fn_next = next(it)
+                    in_flight[pool.submit(fn_next, p_next)] = p_next
+                except StopIteration:
+                    pass
+    return results
+
+
 def ingest_pending_inbox(cfg: HarnessConfig | None = None) -> list[dict[str, Any]]:
     t0 = time.monotonic()
-    c, db, parser, embedder = build_pipeline(cfg)
-    results: list[dict[str, Any]] = []
+    c_chk = cfg or HarnessConfig.load_cached()
+    if count_pending_inbox_files(c_chk) == 0:
+        return []
+    c, db, parser, embedder = build_pipeline(c_chk)
     seen_paths: set[Path] = set()
+    items: list[Path] = []
     for inbox_dir in c.all_inbox_dirs:
         if not inbox_dir.exists():
             continue
-        for item in sorted(inbox_dir.rglob("*")):
-            if not item.is_file() or _is_ignored_inbox_file(item, inbox_dir):
+        for item in _walk_supported_files(inbox_dir, recursive=True, cfg=c):
+            try:
+                rp = item.resolve()
+            except OSError:
                 continue
-            rp = item.resolve()
             if rp in seen_paths:
                 continue
             seen_paths.add(rp)
-            topic_hint, _ = _detect_inbox_hints(item, c)
-            try:
-                res = ingest_file(
-                    item,
-                    c,
-                    db,
-                    parser,
-                    embedder,
-                    move_from_inbox=True,
-                    forced_topic=topic_hint,
-                    defer_obsidian_export=True,
-                )
-                results.append(res)
-                print(f"[ingest] {res.get('status')}: {item.name} -> {res.get('topic', '')}")
-            except Exception as exc:
-                print(f"[ingest:error] {item.name}: {exc}")
-                log_event(c.logs_dir, "ingest", "inbox_item_error", {"filename": item.name, "error": str(exc)}, level="WARNING")
-                results.append(_quarantine_file(item, c, db, _safe_exc_summary(exc), move_from_inbox=True))
+            items.append(item)
+
+    def _run_one(item: Path) -> dict[str, Any]:
+        topic_hint, _ = _detect_inbox_hints(item, c)
+        try:
+            res = ingest_file(
+                item,
+                c,
+                db,
+                parser,
+                embedder,
+                move_from_inbox=True,
+                forced_topic=topic_hint,
+                defer_obsidian_export=True,
+            )
+            print(f"[ingest] {res.get('status')}: {item.name} -> {res.get('topic', '')}")
+            return res
+        except Exception as exc:
+            print(f"[ingest:error] {item.name}: {exc}")
+            log_event(c.logs_dir, "ingest", "inbox_item_error", {"filename": item.name, "error": str(exc)}, level="WARNING")
+            with _INGEST_THREAD_LOCK:
+                return _quarantine_file(item, c, db, _safe_exc_summary(exc), move_from_inbox=True)
+
+    results = _run_parallel_ingest([(it, _run_one) for it in items], c)
 
     if results and c.auto_export_obsidian:
         try:
@@ -1215,8 +1698,9 @@ def validate_watched_folder_path(
 
 def _resolve_watched_target_topic(rule: dict[str, Any], file_path: Path, watch_root: Path, cfg: HarnessConfig) -> str | None:
     base_topic = str(rule.get("target_topic") or "").strip()
+    preserve_sub = bool(rule.get("preserve_subfolders", False))
     rel_parent = ""
-    if rule.get("recursive", True):
+    if preserve_sub and rule.get("recursive", True):
         try:
             rel_p = file_path.resolve().parent.relative_to(watch_root.resolve())
             if str(rel_p) not in {".", ""}:
@@ -1254,7 +1738,7 @@ def _ingest_watched_file(
     cached = db.get_watched_sync_entry(str(rule["id"]), str(file_path.resolve()))
     if cached and int(cached["mtime_ns"]) == int(st.st_mtime_ns) and int(cached["size_bytes"]) == int(st.st_size):
         st_name = str(cached.get("status") or "")
-        if (cached.get("doc_id") and db.document_exists(str(cached["doc_id"]))) or st_name in {"quarantined", "zip_unpacked"}:
+        if (cached.get("doc_id") and db.document_exists(str(cached["doc_id"]))) or st_name in {"quarantined", "zip_unpacked", "duplicate"}:
             return None
 
     sha = sha256_file(file_path)
@@ -1269,8 +1753,18 @@ def _ingest_watched_file(
         move_from_inbox=move_file,
         forced_topic=topic_hint,
         defer_obsidian_export=defer_obsidian,
+        precomputed_sha256=sha,
     )
-    if not move_file:
+    if move_file and res.get("status") == "duplicate" and file_path.exists():
+        try:
+            dup_dir = cfg.archive_dir / "_duplicates"
+            dup_dest = _unique_duplicate_dest(dup_dir, str(res.get("doc_id") or sha), file_path.name)
+            _atomic_copy_to(file_path, dup_dest)
+            file_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if file_path.exists():
         db.upsert_watched_sync_entry(
             rule_id=str(rule["id"]),
             source_path=str(file_path.resolve()),
@@ -1289,7 +1783,7 @@ def sync_watched_folders(
     rule_id: str | None = None,
     locale: str = "en",
 ) -> dict[str, Any]:
-    """Scan configured local watched folders and ingest new/modified supported files."""
+    """Scan configured local watched folders and ingest new/modified supported files in parallel."""
     with _WATCHED_SYNC_LOCK:
         c, db, parser, embedder = build_pipeline(cfg)
         rules = [
@@ -1305,22 +1799,20 @@ def sync_watched_folders(
             "errors": [],
             "results": [],
         }
+        res_lock = threading.Lock()
         for rule in rules:
             watch_root, err = validate_watched_folder_path(str(rule["path"]), c, locale=locale)
             if err or watch_root is None:
                 summary["errors"].append({"id": rule["id"], "path": rule["path"], "error": err or "invalid path"})
                 continue
-            iterator = watch_root.rglob("*") if rule.get("recursive", True) else watch_root.iterdir()
-            for item in sorted(iterator):
-                if not item.is_file() or item.is_symlink():
-                    continue
-                if _is_ignored_inbox_file(item, watch_root) or item.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                    continue
+            items = _walk_supported_files(watch_root, recursive=bool(rule.get("recursive", True)), cfg=c)
+
+            def _run_watched(item: Path, _rule: dict[str, Any] = rule, _root: Path = watch_root) -> dict[str, Any] | None:
                 try:
                     res = _ingest_watched_file(
                         item,
-                        rule,
-                        watch_root,
+                        _rule,
+                        _root,
                         c,
                         db,
                         parser,
@@ -1328,21 +1820,27 @@ def sync_watched_folders(
                         defer_obsidian=True,
                     )
                     if res is None:
-                        summary["skipped_unchanged"] += 1
-                    else:
+                        with res_lock:
+                            summary["skipped_unchanged"] += 1
+                        return None
+                    entry = {
+                        "rule_id": _rule["id"],
+                        "filename": item.name,
+                        "status": res.get("status"),
+                        "doc_id": res.get("doc_id", ""),
+                        "topic": res.get("topic", ""),
+                    }
+                    with res_lock:
                         summary["processed"] += 1
-                        summary["results"].append(
-                            {
-                                "rule_id": rule["id"],
-                                "filename": item.name,
-                                "status": res.get("status"),
-                                "doc_id": res.get("doc_id", ""),
-                                "topic": res.get("topic", ""),
-                            }
-                        )
+                        summary["results"].append(entry)
+                    return entry
                 except Exception as exc:
-                    log_event(c.logs_dir, "watched_folders", "item_error", {"id": rule["id"], "file": item.name, "error": str(exc)}, level="WARNING")
-                    summary["errors"].append({"id": rule["id"], "file": item.name, "error": _safe_exc_summary(exc)})
+                    log_event(c.logs_dir, "watched_folders", "item_error", {"id": _rule["id"], "file": item.name, "error": str(exc)}, level="WARNING")
+                    with res_lock:
+                        summary["errors"].append({"id": _rule["id"], "file": item.name, "error": _safe_exc_summary(exc)})
+                    return None
+
+            _run_parallel_ingest([(it, _run_watched) for it in items], c)
 
         if summary["processed"] > 0:
             if c.auto_export_obsidian:
@@ -1363,35 +1861,179 @@ def sync_watched_folders(
         return summary
 
 
+def scan_archive_for_new_files(
+    cfg: HarnessConfig | None = None,
+    *,
+    locale: str = "en",
+) -> dict[str, Any]:
+    """Detect untracked files dropped directly into data/archive/ (incl. subfolders) and auto-sort/index them."""
+    _ = locale
+    with _ARCHIVE_SCAN_LOCK:
+        c, db, parser, embedder = build_pipeline(cfg)
+        arch_root = c.archive_dir
+        if not arch_root.is_dir():
+            return {"ok": True, "processed": 0, "skipped_tracked": 0, "errors": [], "results": []}
+        tracked = db.get_tracked_archive_paths()
+        candidates = _walk_supported_files(arch_root, recursive=True, cfg=c)
+        untracked: list[Path] = []
+        skipped_tracked = 0
+        for item in candidates:
+            if _is_active_archive_write(item):
+                skipped_tracked += 1
+                continue
+            rel = to_portable_relpath(item, c.root_dir)
+            if rel in tracked:
+                skipped_tracked += 1
+                continue
+            untracked.append(item)
+
+        summary: dict[str, Any] = {
+            "ok": True,
+            "processed": 0,
+            "skipped_tracked": skipped_tracked,
+            "errors": [],
+            "results": [],
+        }
+        if not untracked:
+            return summary
+
+        res_lock = threading.Lock()
+
+        def _run_arch(item: Path) -> dict[str, Any] | None:
+            if _is_active_archive_write(item):
+                return None
+            rel_now = to_portable_relpath(item, c.root_dir)
+            if db.is_archive_path_tracked(rel_now):
+                return None
+            try:
+                res = ingest_file(
+                    item,
+                    c,
+                    db,
+                    parser,
+                    embedder,
+                    move_from_inbox=True,
+                    forced_topic=None,
+                    defer_obsidian_export=True,
+                )
+                with res_lock:
+                    summary["processed"] += 1
+                    summary["results"].append(res)
+                return res
+            except Exception as exc:
+                log_event(c.logs_dir, "archive_watch", "item_error", {"file": item.name, "error": str(exc)}, level="WARNING")
+                with res_lock:
+                    summary["errors"].append({"file": item.name, "error": _safe_exc_summary(exc)})
+                return None
+
+        _run_parallel_ingest([(it, _run_arch) for it in untracked], c)
+
+        if summary["processed"] > 0:
+            if c.auto_export_obsidian:
+                try:
+                    from .obsidian_export import export_obsidian_vault
+
+                    export_obsidian_vault(c, db, export_plain=False)
+                except Exception:
+                    pass
+            if c.encrypt_vault:
+                seal_active_vault_session(c)
+        log_event(
+            c.logs_dir,
+            "archive_watch",
+            "scan_completed",
+            {"processed": summary["processed"], "skipped_tracked": skipped_tracked, "errors": len(summary["errors"])},
+        )
+        return summary
+
+
+def scan_all_sources(
+    cfg: HarnessConfig | None = None,
+    *,
+    include_inboxes: bool = True,
+    include_watched: bool = True,
+    include_archive: bool = True,
+    locale: str = "en",
+) -> dict[str, Any]:
+    """Run unified scan across inboxes, external watched folders, and untracked data/archive/ drops."""
+    c = cfg or HarnessConfig.load_cached()
+    eff_loc = locale or c.effective_locale()
+    inbox_results: list[dict[str, Any]] = []
+    watched_res: dict[str, Any] = {"folders_checked": 0, "processed": 0, "skipped_unchanged": 0, "errors": [], "results": []}
+    archive_res: dict[str, Any] = {"processed": 0, "skipped_tracked": 0, "errors": [], "results": []}
+
+    if include_inboxes:
+        inbox_results = ingest_pending_inbox(c)
+    if include_watched and any(r.get("enabled", True) for r in c.watched_folders):
+        watched_res = sync_watched_folders(c, locale=eff_loc)
+    if include_archive and c.auto_watch_archive:
+        archive_res = scan_archive_for_new_files(c, locale=eff_loc)
+
+    combined_results = [
+        *inbox_results,
+        *watched_res.get("results", []),
+        *archive_res.get("results", []),
+    ]
+    combined_errors = [
+        *watched_res.get("errors", []),
+        *archive_res.get("errors", []),
+    ]
+    total_processed = len(inbox_results) + int(watched_res.get("processed", 0)) + int(archive_res.get("processed", 0))
+    return {
+        "ok": True,
+        "processed": total_processed,
+        "inbox_processed": len(inbox_results),
+        "watched_processed": int(watched_res.get("processed", 0)),
+        "archive_processed": int(archive_res.get("processed", 0)),
+        "watched_folders_checked": int(watched_res.get("folders_checked", 0)),
+        "skipped_unchanged": int(watched_res.get("skipped_unchanged", 0)),
+        "skipped_tracked": int(archive_res.get("skipped_tracked", 0)),
+        "errors": combined_errors,
+        "results": combined_results,
+    }
+
+
 def _wait_until_file_stable(path: Path, checks: int | None = None, interval: float | None = None, max_wait: float = 15.0) -> bool:
-    """Wait until dropped/copied file stops changing size and can be opened exclusively for reading."""
+    """Wait until dropped/copied file stops changing size/mtime and can be opened for reading."""
     deadline = time.monotonic() + max_wait
-    last_size: int | None = None
+    last_sig: tuple[int, int] | None = None
     stable = 0
     while time.monotonic() < deadline:
-        if not path.exists() or not path.is_file() or path.is_symlink():
-            return False
         try:
-            cur_size = path.stat().st_size
+            if path.is_symlink() or not path.exists() or not path.is_file():
+                return False
+            st = path.stat()
+            cur_size = int(st.st_size)
+            cur_mtime_ns = int(st.st_mtime_ns)
             # Check readable handle (catches Windows exclusive locks by browsers/Acrobat)
             with path.open("rb"):
                 pass
         except OSError:
             stable = 0
+            last_sig = None
             time.sleep(0.5)
             continue
 
+        cur_sig = (cur_size, cur_mtime_ns)
         req_checks = checks if checks is not None else (3 if cur_size > 1_048_576 else 2)
         sleep_iv = interval if interval is not None else (0.7 if cur_size > 1_048_576 else 0.4)
-        if last_size is not None and cur_size == last_size and cur_size >= 0:
+        if last_sig is not None and cur_sig == last_sig:
+            if cur_size == 0:
+                age_sec = time.time() - (cur_mtime_ns / 1_000_000_000.0)
+                if age_sec < 3.0:
+                    time.sleep(min(sleep_iv, max(0.2, 3.0 - age_sec)))
+                    continue
             stable += 1
             if stable >= req_checks:
-                return True
+                try:
+                    return path.exists() and path.is_file() and not path.is_symlink()
+                except OSError:
+                    return False
         else:
             stable = 0
-            last_size = cur_size
+            last_sig = cur_sig
         time.sleep(sleep_iv)
-    return path.exists() and path.is_file()
+    return False
 
 
 def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | None = None) -> None:
@@ -1401,69 +2043,197 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
     c, db, parser, embedder = build_pipeline(cfg)
     ingest_pending_inbox(c)
     sync_watched_folders(c, locale=c.effective_locale())
+    if c.auto_watch_archive:
+        scan_archive_for_new_files(c, locale=c.effective_locale())
 
-    work_q: queue.Queue[tuple[Path, dict[str, Any] | None, Path | None]] = queue.Queue()
+    plan = get_compute_plan(c)
+    work_q: queue.Queue[tuple[Path, dict[str, Any] | None, Path | None, str]] = queue.Queue()
+    state_lock = threading.RLock()
     pending_lock = threading.Lock()
     pending_paths: set[str] = set()
+    dir_timers_lock = threading.Lock()
+    dir_timers: dict[str, threading.Timer] = {}
+    obsidian_lock = threading.Lock()
+    obsidian_timer: threading.Timer | None = None
     ev_stop = stop_event or threading.Event()
     watched_rules_by_id: dict[str, tuple[dict[str, Any], Path]] = {}
+    current_workers = max(1, int(plan.ingest_workers))
+    executor = ThreadPoolExecutor(max_workers=current_workers, thread_name_prefix="pdh-watch-ingest")
+    archive_handle: Any = None
+
+    def _run_debounced_obsidian_export() -> None:
+        with state_lock:
+            cur_c = c
+            cur_db = db
+        if ev_stop.is_set() or not cur_c.auto_export_obsidian:
+            return
+        try:
+            from .obsidian_export import export_obsidian_vault
+
+            export_obsidian_vault(cur_c, cur_db, export_plain=False)
+            if cur_c.encrypt_vault:
+                seal_active_vault_session(cur_c)
+        except Exception as exc:
+            log_event(cur_c.logs_dir, "watch", "obsidian_export_error", {"error": str(exc)}, level="WARNING")
+
+    def _schedule_obsidian_export() -> None:
+        nonlocal obsidian_timer
+        with state_lock:
+            if not c.auto_export_obsidian or ev_stop.is_set():
+                return
+        with obsidian_lock:
+            if obsidian_timer is not None:
+                obsidian_timer.cancel()
+            if ev_stop.is_set():
+                return
+            timer = threading.Timer(5.0, _run_debounced_obsidian_export)
+            timer.daemon = True
+            timer.start()
+            obsidian_timer = timer
 
     def _find_watched_match(p: Path) -> tuple[dict[str, Any], Path] | None:
         try:
             rp = p.resolve()
         except Exception:
             return None
-        for _, (rule, wroot) in list(watched_rules_by_id.items()):
-            if rp.is_relative_to(wroot):
-                if rule.get("recursive", True) or rp.parent == wroot:
-                    return rule, wroot
+        with state_lock:
+            for _, (rule, wroot) in list(watched_rules_by_id.items()):
+                if rp.is_relative_to(wroot):
+                    if rule.get("recursive", True) or rp.parent == wroot:
+                        return rule, wroot
         return None
 
-    def _process_path(p: Path, watched_rule: dict[str, Any] | None = None, watch_root: Path | None = None) -> None:
+    def _is_archive_path(p: Path, cur_c: HarnessConfig) -> bool:
+        try:
+            rp = p.resolve()
+            return rp.is_relative_to(cur_c.archive_dir.resolve())
+        except OSError:
+            return False
+
+    def _process_path(
+        p: Path,
+        watched_rule: dict[str, Any] | None = None,
+        watch_root: Path | None = None,
+        kind: str = "inbox",
+    ) -> None:
+        with state_lock:
+            cur_c = c
+            cur_db = db
+            cur_parser = parser
+            cur_embedder = embedder
+
+        if kind == "archive":
+            if _is_active_archive_write(p):
+                return
+            try:
+                rp = p.resolve()
+            except OSError:
+                return
+            if _is_ignored_inbox_file(p, cur_c.archive_dir) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                return
+            if cur_db.is_archive_path_tracked(to_portable_relpath(rp, cur_c.root_dir)):
+                return
+            if not _wait_until_file_stable(p):
+                return
+            if _is_active_archive_write(p) or cur_db.is_archive_path_tracked(to_portable_relpath(p, cur_c.root_dir)):
+                return
+            try:
+                res = ingest_file(
+                    p,
+                    cur_c,
+                    cur_db,
+                    cur_parser,
+                    cur_embedder,
+                    move_from_inbox=True,
+                    forced_topic=None,
+                    defer_obsidian_export=True,
+                )
+                print(f"[watch:archive] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+                if res.get("status") in {"ingested", "zip_unpacked"}:
+                    _schedule_obsidian_export()
+            except Exception as exc:
+                print(f"[watch:archive:error] {p.name}: {exc}")
+                log_event(cur_c.logs_dir, "watch", "archive_item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
+            return
+
         if watched_rule is not None and watch_root is not None:
             if not _wait_until_file_stable(p):
                 return
             try:
-                res = _ingest_watched_file(p, watched_rule, watch_root, c, db, parser, embedder)
+                res = _ingest_watched_file(
+                    p,
+                    watched_rule,
+                    watch_root,
+                    cur_c,
+                    cur_db,
+                    cur_parser,
+                    cur_embedder,
+                    defer_obsidian=True,
+                )
                 if res is not None:
                     print(f"[watch:synced] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+                    if res.get("status") in {"ingested", "zip_unpacked"}:
+                        _schedule_obsidian_export()
             except Exception as exc:
                 print(f"[watch:synced:error] {p.name}: {exc}")
+                log_event(cur_c.logs_dir, "watch", "synced_item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
             return
 
-        inbox_root = next((r for r in c.all_inbox_dirs if p.resolve().is_relative_to(r.resolve())), None)
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        inbox_root = next((r for r in cur_c.all_inbox_dirs if rp.is_relative_to(r.resolve())), None)
         if _is_ignored_inbox_file(p, inbox_root) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
             return
         if not _wait_until_file_stable(p):
             return
-        topic_hint, _ = _detect_inbox_hints(p, c)
+        topic_hint, _ = _detect_inbox_hints(p, cur_c)
         try:
             res = ingest_file(
                 p,
-                c,
-                db,
-                parser,
-                embedder,
+                cur_c,
+                cur_db,
+                cur_parser,
+                cur_embedder,
                 move_from_inbox=True,
                 forced_topic=topic_hint,
+                defer_obsidian_export=True,
             )
             print(f"[watch] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+            if res.get("status") in {"ingested", "zip_unpacked"}:
+                _schedule_obsidian_export()
         except Exception as exc:
             print(f"[watch:error] {p.name}: {exc}")
-            log_event(c.logs_dir, "watch", "item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
-            _quarantine_file(p, c, db, _safe_exc_summary(exc), move_from_inbox=True)
+            log_event(cur_c.logs_dir, "watch", "item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
+            with _INGEST_THREAD_LOCK:
+                _quarantine_file(p, cur_c, cur_db, _safe_exc_summary(exc), move_from_inbox=True)
+
+    def _run_item_guarded(
+        p: Path,
+        w_rule: dict[str, Any] | None,
+        w_root: Path | None,
+        kind: str = "inbox",
+    ) -> None:
+        try:
+            _process_path(p, w_rule, w_root, kind=kind)
+        except Exception as exc:
+            with state_lock:
+                cur_logs = c.logs_dir
+            log_event(cur_logs, "watch", "worker_error", {"path": str(p), "error": str(exc)}, level="ERROR")
+        finally:
+            with pending_lock:
+                pending_paths.discard(str(p))
 
     def _worker() -> None:
         while not ev_stop.is_set() or not work_q.empty():
             try:
-                p, w_rule, w_root = work_q.get(timeout=0.4)
+                p, w_rule, w_root, kind = work_q.get(timeout=0.4)
             except queue.Empty:
                 continue
             try:
-                _process_path(p, w_rule, w_root)
+                _run_item_guarded(p, w_rule, w_root, kind=kind)
             finally:
-                with pending_lock:
-                    pending_paths.discard(str(p))
                 work_q.task_done()
 
     worker_thread = threading.Thread(target=_worker, name="pdh-sequential-ingest-worker", daemon=True)
@@ -1473,28 +2243,98 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
         def _enqueue(self, p: Path) -> None:
             w_match = _find_watched_match(p)
             w_rule, w_root = w_match if w_match else (None, None)
-            root_ref = w_root or next((r for r in c.all_inbox_dirs if p.resolve().is_relative_to(r.resolve())), None)
-            if _is_ignored_inbox_file(p, root_ref) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            with state_lock:
+                cur_c = c
+                cur_workers = current_workers
+                cur_exec = executor
+            try:
+                rp = p.resolve()
+            except OSError:
                 return
-            if not c.ingest_sequential:
-                _process_path(p, w_rule, w_root)
+            kind = "inbox"
+            if w_rule is not None:
+                kind = "watched"
+                root_ref = w_root
+            elif cur_c.auto_watch_archive and _is_archive_path(rp, cur_c):
+                if _is_active_archive_write(rp):
+                    return
+                kind = "archive"
+                root_ref = cur_c.archive_dir
+            else:
+                root_ref = next((r for r in cur_c.all_inbox_dirs if rp.is_relative_to(r.resolve())), None)
+                if root_ref is None:
+                    return
+            if _is_ignored_inbox_file(p, root_ref) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 return
             key = str(p)
             with pending_lock:
                 if key in pending_paths:
                     return
                 pending_paths.add(key)
-            work_q.put((p, w_rule, w_root))
+            if cur_workers > 1:
+                try:
+                    cur_exec.submit(_run_item_guarded, p, w_rule, w_root, kind)
+                except RuntimeError:
+                    with pending_lock:
+                        pending_paths.discard(key)
+                return
+            work_q.put((p, w_rule, w_root, kind))
+
+        def _schedule_dir_scan(self, dir_path: Path) -> None:
+            if ev_stop.is_set():
+                return
+            if dir_path.name.startswith(".") or dir_path.name.lower() in _IGNORED_SERVICE_DIRS:
+                return
+            try:
+                rp = dir_path.resolve()
+            except OSError:
+                return
+            with state_lock:
+                cur_c = c
+                in_inbox = any(rp.is_relative_to(r.resolve()) for r in cur_c.all_inbox_dirs)
+                in_archive = bool(cur_c.auto_watch_archive) and _is_archive_path(rp, cur_c)
+                in_recursive_watched = any(
+                    bool(rule.get("recursive", True)) and rp.is_relative_to(wroot)
+                    for _, (rule, wroot) in list(watched_rules_by_id.items())
+                )
+            if not (in_inbox or in_archive or in_recursive_watched):
+                return
+            key = _norm_write_key(dir_path)
+
+            def _scan_dir() -> None:
+                with dir_timers_lock:
+                    dir_timers.pop(key, None)
+                if ev_stop.is_set() or not dir_path.is_dir():
+                    return
+                with state_lock:
+                    cur_c = c
+                for item in _walk_supported_files(dir_path, recursive=True, cfg=cur_c):
+                    self._enqueue(item)
+
+            with dir_timers_lock:
+                old = dir_timers.pop(key, None)
+                if old is not None:
+                    old.cancel()
+                t = threading.Timer(0.6, _scan_dir)
+                t.daemon = True
+                dir_timers[key] = t
+                t.start()
 
         def on_created(self, event):
+            p = Path(event.src_path)
             if event.is_directory:
+                self._schedule_dir_scan(p)
                 return
-            self._enqueue(Path(event.src_path))
+            self._enqueue(p)
 
         def on_moved(self, event):
-            if event.is_directory or not getattr(event, "dest_path", ""):
+            if not getattr(event, "dest_path", ""):
                 return
-            self._enqueue(Path(event.dest_path))
+            p = Path(event.dest_path)
+            if event.is_directory:
+                self._schedule_dir_scan(p)
+                return
+            self._enqueue(p)
 
         def on_modified(self, event):
             if event.is_directory:
@@ -1509,61 +2349,133 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
         observer.schedule(_Handler(), str(inbox_dir), recursive=True)
         watched_inbox.append(str(inbox_dir))
 
-    def _refresh_watched_observers() -> bool:
-        added_new = False
-        desired: dict[str, tuple[dict[str, Any], Path]] = {}
-        for rule in c.watched_folders:
-            if not rule.get("enabled", True):
-                continue
-            wroot, err = validate_watched_folder_path(str(rule["path"]), c, locale=c.effective_locale())
-            if err or wroot is None:
-                continue
-            desired[str(rule["id"])] = (rule, wroot)
-
-        for rid in list(watched_handles.keys()):
-            old_rule, old_root = watched_rules_by_id.get(rid, (None, None))
-            new_pair = desired.get(rid)
-            if new_pair is None or new_pair[1] != old_root or bool(new_pair[0].get("recursive", True)) != bool((old_rule or {}).get("recursive", True)):
+    def _refresh_archive_observer() -> bool:
+        nonlocal archive_handle
+        with state_lock:
+            want = bool(c.auto_watch_archive)
+            arch_dir = c.archive_dir
+            if want and archive_handle is None:
+                arch_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    observer.unschedule(watched_handles.pop(rid))
+                    archive_handle = observer.schedule(_Handler(), str(arch_dir), recursive=True)
+                    return True
                 except Exception:
-                    watched_handles.pop(rid, None)
-                watched_rules_by_id.pop(rid, None)
-
-        for rid, (rule, wroot) in desired.items():
-            if rid not in watched_handles:
+                    archive_handle = None
+            elif not want and archive_handle is not None:
                 try:
-                    watched_handles[rid] = observer.schedule(_Handler(), str(wroot), recursive=bool(rule.get("recursive", True)))
-                    watched_rules_by_id[rid] = (rule, wroot)
-                    added_new = True
+                    observer.unschedule(archive_handle)
                 except Exception:
                     pass
-            else:
-                watched_rules_by_id[rid] = (rule, wroot)
+                archive_handle = None
+        return False
+
+    def _refresh_watched_observers() -> bool:
+        added_new = False
+        with state_lock:
+            cur_c = c
+            loc = cur_c.effective_locale()
+            desired: dict[str, tuple[dict[str, Any], Path]] = {}
+            for rule in cur_c.watched_folders:
+                if not rule.get("enabled", True):
+                    continue
+                wroot, err = validate_watched_folder_path(str(rule["path"]), cur_c, locale=loc)
+                if err or wroot is None:
+                    continue
+                desired[str(rule["id"])] = (rule, wroot)
+
+            for rid in list(watched_handles.keys()):
+                old_rule, old_root = watched_rules_by_id.get(rid, (None, None))
+                new_pair = desired.get(rid)
+                if new_pair is None or new_pair[1] != old_root or bool(new_pair[0].get("recursive", True)) != bool((old_rule or {}).get("recursive", True)):
+                    try:
+                        observer.unschedule(watched_handles.pop(rid))
+                    except Exception:
+                        watched_handles.pop(rid, None)
+                    watched_rules_by_id.pop(rid, None)
+
+            for rid, (rule, wroot) in desired.items():
+                if rid not in watched_handles:
+                    try:
+                        watched_handles[rid] = observer.schedule(_Handler(), str(wroot), recursive=bool(rule.get("recursive", True)))
+                        watched_rules_by_id[rid] = (rule, wroot)
+                        added_new = True
+                    except Exception:
+                        pass
+                else:
+                    watched_rules_by_id[rid] = (rule, wroot)
         return added_new
 
     _refresh_watched_observers()
+    _refresh_archive_observer()
     observer.start()
-    last_cfg_mtime = c.config_path.stat().st_mtime if c.config_path.is_file() else 0.0
-    print(f"[watch] Monitoring inboxes (sequential={c.ingest_sequential}): {', '.join(watched_inbox)}")
+    last_cfg_mtime_ns = c.config_path.stat().st_mtime_ns if c.config_path.is_file() else 0
+    last_fallback_scan = time.monotonic()
+    print(f"[watch] Monitoring inboxes (workers={current_workers}, archive_watch={c.auto_watch_archive}): {', '.join(watched_inbox)}")
+    old_executors: list[ThreadPoolExecutor] = []
     try:
         interval = max(0.5, float(c.raw.get("server", {}).get("watch_interval_sec", 2)))
+        fallback_sec = float(c.fallback_scan_interval_sec)
         while not ev_stop.wait(interval):
             try:
-                cur_mtime = c.config_path.stat().st_mtime if c.config_path.is_file() else 0.0
-                if cur_mtime > last_cfg_mtime:
-                    last_cfg_mtime = cur_mtime
-                    c = HarnessConfig.load(c.config_path)
-                    if _refresh_watched_observers():
-                        sync_watched_folders(c, locale=c.effective_locale())
-            except Exception:
-                pass
+                cur_mtime_ns = c.config_path.stat().st_mtime_ns if c.config_path.is_file() else 0
+                if cur_mtime_ns != last_cfg_mtime_ns:
+                    last_cfg_mtime_ns = cur_mtime_ns
+                    from .runtime import get_model_manager
+
+                    with state_lock:
+                        new_c = HarnessConfig.load(c.config_path)
+                        new_c.ensure_directories()
+                        mgr = get_model_manager()
+                        c = new_c
+                        parser = mgr.get_parser(c)
+                        embedder = mgr.get_embedder(c)
+                        new_plan = get_compute_plan(c)
+                        new_workers = max(1, int(new_plan.ingest_workers))
+                        if new_workers != current_workers:
+                            old_executors.append(executor)
+                            executor = ThreadPoolExecutor(max_workers=new_workers, thread_name_prefix="pdh-watch-ingest")
+                            current_workers = new_workers
+                        interval = max(0.5, float(c.raw.get("server", {}).get("watch_interval_sec", 2)))
+                        fallback_sec = float(c.fallback_scan_interval_sec)
+                        added_w = _refresh_watched_observers()
+                        added_a = _refresh_archive_observer()
+                        cur_c_snap = c
+                    if added_w:
+                        sync_watched_folders(cur_c_snap, locale=cur_c_snap.effective_locale())
+                    if added_a:
+                        scan_archive_for_new_files(cur_c_snap, locale=cur_c_snap.effective_locale())
+            except Exception as exc:
+                log_event(c.logs_dir, "watch", "hot_reload_error", {"error": str(exc)}, level="WARNING")
+
+            if time.monotonic() - last_fallback_scan >= fallback_sec:
+                last_fallback_scan = time.monotonic()
+                try:
+                    with state_lock:
+                        cur_c_snap = c
+                    if count_pending_inbox_files(cur_c_snap) > 0:
+                        ingest_pending_inbox(cur_c_snap)
+                    if any(r.get("enabled", True) for r in cur_c_snap.watched_folders):
+                        sync_watched_folders(cur_c_snap, locale=cur_c_snap.effective_locale())
+                    if cur_c_snap.auto_watch_archive:
+                        scan_archive_for_new_files(cur_c_snap, locale=cur_c_snap.effective_locale())
+                except Exception as exc:
+                    log_event(c.logs_dir, "watch", "fallback_scan_error", {"error": str(exc)}, level="WARNING")
     except KeyboardInterrupt:
         ev_stop.set()
     finally:
+        with dir_timers_lock:
+            for t in dir_timers.values():
+                t.cancel()
+            dir_timers.clear()
+        with obsidian_lock:
+            if obsidian_timer is not None:
+                obsidian_timer.cancel()
         observer.stop()
         observer.join(timeout=5.0)
         worker_thread.join(timeout=15.0)
+        executor.shutdown(wait=True)
+        for old_ex in old_executors:
+            old_ex.shutdown(wait=True)
 
 
 def main() -> None:

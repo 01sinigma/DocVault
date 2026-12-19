@@ -25,21 +25,37 @@ def _public_web_host(raw_host: str) -> str:
     return "127.0.0.1" if h in {"0.0.0.0", "::", ""} else h
 
 
+def _truncate_word_boundary(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len + 1]
+    ws = cut.rfind(" ")
+    if ws >= max_len // 2:
+        return cut[:ws].rstrip()
+    return text[:max_len].rstrip()
+
+
 def build_compact_evidence(
     *,
     doc_id: str,
     page_num: int | None = 1,
+    table_idx: int = 0,
     quote: str = "",
 ) -> dict[str, Any]:
     """Construct compact token-efficient citation object (~180-210 bytes) keeping full 64-char doc_id."""
     pg = max(1, int(page_num or 1))
-    clean_quote = " ".join(str(quote or "").split())[:140]
-    return {
+    t_idx = max(0, int(table_idx or 0))
+    raw_q = str(quote or "").replace("[", "").replace("]", "")
+    clean_quote = _truncate_word_boundary(" ".join(raw_q.split()), 140)
+    out: dict[str, Any] = {
         "d": doc_id,
         "p": pg,
         "q": clean_quote,
         "u": f"/?doc={doc_id}&page={pg}",
     }
+    if t_idx > 0:
+        out["t"] = t_idx
+    return out
 
 
 def build_evidence(
@@ -101,8 +117,9 @@ def attach_evidence_to_items(
         for item in items
         if isinstance(item, dict) and not item.get("error")
     ]
-    paths_map = db.get_doc_paths_map(doc_ids) if any(doc_ids) else {}
     compact_mode = str(detail or "full").lower() != "full"
+    need_paths = (not compact_mode) or (doc_refs is not None)
+    paths_map = db.get_doc_paths_map(doc_ids) if (need_paths and any(doc_ids)) else {}
     for item in items:
         if not isinstance(item, dict) or item.get("error"):
             continue
@@ -121,8 +138,14 @@ def attach_evidence_to_items(
                 quote = raw_q
                 break
         pg = int(item.get("page_num") or default_page or 1)
+        t_idx = int(item.get("table_idx") or 0)
         if compact_mode:
-            item["ev"] = build_compact_evidence(doc_id=did, page_num=pg, quote=quote)
+            item["ev"] = build_compact_evidence(
+                doc_id=did,
+                page_num=pg,
+                table_idx=t_idx,
+                quote=quote,
+            )
             if doc_refs is not None and did not in doc_refs:
                 doc_refs[did] = {"f": fn, "a": arch_p, "o": orig_fn or fn}
         else:
@@ -134,7 +157,7 @@ def attach_evidence_to_items(
                 archive_path=arch_p,
                 original_path=orig_p,
                 page_num=pg,
-                table_idx=int(item.get("table_idx") or 0),
+                table_idx=t_idx,
                 quote=quote,
             )
     return items

@@ -4,27 +4,36 @@ import {
   Ban,
   CheckCircle2,
   FilePlus2,
-  FileUp,
   FolderInput,
   FolderPlus,
   Loader2,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
-import { apiPost, apiUpload } from '../api';
+import { apiGet, apiPost } from '../api';
 import { useI18n } from '../i18n';
-import type { FolderNode, RejectedUploadFile, StagedUploadFile, UploadPreflightResult } from '../types';
+import type {
+  FolderNode,
+  JobStatus,
+  RejectedUploadFile,
+  StagedUploadFile,
+  UploadPreflightResult,
+} from '../types';
 import {
+  ASYNC_UPLOAD_SIZE_THRESHOLD,
+  collectDataTransferFiles,
   collectFileList,
+  computeSha256Hex,
   computeTargetPreviewPath,
   formatBytes,
   getFileExtension,
   partitionUploadItems,
   SUPPORTED_FORMAT_GROUPS,
+  uploadStagedFile,
   type RawUploadItem,
 } from '../utils/upload';
 import { FolderTreePicker } from './FolderTreePicker';
+import { Modal } from './Modal';
 
 interface Props {
   incomingBatch: { id: number; items: RawUploadItem[] } | null;
@@ -36,17 +45,26 @@ interface Props {
   notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
 
-async function computeSha256Hex(file: File): Promise<string> {
-  if (file.size > 25 * 1024 * 1024 || !window.crypto?.subtle) return '';
-  try {
-    const buf = await file.arrayBuffer();
-    const hashBuf = await window.crypto.subtle.digest('SHA-256', buf);
-    return Array.from(new Uint8Array(hashBuf))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  } catch {
-    return '';
-  }
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export function UploadStageModal({
@@ -66,14 +84,26 @@ export function UploadStageModal({
   const [customSubfolder, setCustomSubfolder] = useState('');
   const [showFolderTree, setShowFolderTree] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [dropHover, setDropHover] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const lastBatchIdRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const cancelledRef = useRef(false);
 
   const effectiveTopic = customSubfolder.trim() || targetTopic;
+
+  useEffect(() => {
+    return () => {
+      cancelledRef.current = true;
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   function appendRawItems(rawItems: RawUploadItem[]) {
     if (!rawItems || rawItems.length === 0) return;
@@ -127,7 +157,7 @@ export function UploadStageModal({
 
   useEffect(() => {
     if (!unpreflightedKey) return;
-    let cancelled = false;
+    const controller = new AbortController();
     const pendingItems = items.filter((i) => !i.preflight);
     if (pendingItems.length === 0) return;
 
@@ -141,10 +171,13 @@ export function UploadStageModal({
             sha256: await computeSha256Hex(it.file),
           })),
         );
-        const res = await apiPost<{ ok: boolean; items: UploadPreflightResult[] }>('/api/upload/preflight', {
-          files: reqFiles,
-        });
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
+        const res = await apiPost<{ ok: boolean; items: UploadPreflightResult[] }>(
+          '/api/upload/preflight',
+          { files: reqFiles },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
         const byId = new Map<string, UploadPreflightResult>();
         pendingItems.forEach((it, idx) => {
           if (res.items[idx]) byId.set(it.id, res.items[idx]);
@@ -156,14 +189,14 @@ export function UploadStageModal({
           }),
         );
       } catch {
-        // Ignore non-fatal preflight errors
+        // Ignore non-fatal or aborted preflight requests
       } finally {
-        if (!cancelled) setPreflightBusy(false);
+        if (!controller.signal.aborted) setPreflightBusy(false);
       }
     })();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [unpreflightedKey]);
 
@@ -171,10 +204,7 @@ export function UploadStageModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !uploading) {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === 'Enter' && !uploading && pendingQueueCount > 0) {
+      if (e.key === 'Enter' && !uploading && pendingQueueCount > 0) {
         const tag = document.activeElement?.tagName;
         if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && tag !== 'BUTTON') {
           e.preventDefault();
@@ -186,6 +216,59 @@ export function UploadStageModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  function applyUploadResult(itemId: string, res: Record<string, unknown>): { ok: boolean; skipped: boolean; docId?: string } {
+    const st = String(res.status || '');
+    if (st === 'duplicate') {
+      setItems((prev) =>
+        prev.map((x) => (x.id === itemId ? { ...x, uploadStatus: 'duplicate', message: t('uploadStatusDuplicate') } : x)),
+      );
+      return { ok: false, skipped: false };
+    }
+    if (st === 'skipped' || st === 'blocked') {
+      setItems((prev) =>
+        prev.map((x) =>
+          x.id === itemId ? { ...x, uploadStatus: 'error', message: t('uploadStatusSkipped', { reason: String(res.reason || st) }) } : x,
+        ),
+      );
+      return { ok: false, skipped: true };
+    }
+    const docId = typeof res.doc_id === 'string' ? res.doc_id : undefined;
+    const dstLabel = topicLabel(String(res.topic || effectiveTopic || '')) || t('autoDetectTopic');
+    setItems((prev) =>
+      prev.map((x) =>
+        x.id === itemId
+          ? { ...x, uploadStatus: 'done', message: t('uploadStatusAdded', { topic: dstLabel }) }
+          : x,
+      ),
+    );
+    return { ok: true, skipped: false, docId };
+  }
+
+  async function pollJobUntilDone(jobId: string, signal: AbortSignal): Promise<JobStatus> {
+    while (true) {
+      if (signal.aborted || cancelledRef.current) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const job = await apiGet<JobStatus>(`/api/jobs/${encodeURIComponent(jobId)}`, { signal });
+      setActiveJob(job);
+      if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
+        return job;
+      }
+      await sleepAbortable(450, signal);
+    }
+  }
+
+  async function handleCancelUpload() {
+    if (!uploading || cancelling) return;
+    setCancelling(true);
+    cancelledRef.current = true;
+    const currentJobId = activeJobIdRef.current;
+    if (currentJobId) {
+      await apiPost(`/api/jobs/${encodeURIComponent(currentJobId)}/cancel`).catch(() => undefined);
+    }
+    abortControllerRef.current?.abort();
+  }
+
   async function startUpload() {
     if (uploading) return;
     const queue = items.filter((i) => i.uploadStatus === 'pending' || i.uploadStatus === 'error');
@@ -193,53 +276,90 @@ export function UploadStageModal({
       onClose();
       return;
     }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    cancelledRef.current = false;
+    activeJobIdRef.current = null;
+    setCancelling(false);
+    setActiveJob(null);
     setUploading(true);
+
+    const useAsync = queue.length > 1 || queue.some((it) => it.file.size >= ASYNC_UPLOAD_SIZE_THRESHOLD);
     let okCount = 0;
     let skippedCount = 0;
     let lastDocId: string | undefined;
 
     for (const item of queue) {
+      if (cancelledRef.current || controller.signal.aborted) break;
+
       setItems((prev) =>
         prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'uploading', message: t('uploadStatusIndexing') } : x)),
       );
       try {
-        const res = await apiUpload(item.file, effectiveTopic, item.relativePath);
-        const st = String(res.status || '');
-        if (st === 'duplicate') {
-          setItems((prev) =>
-            prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'duplicate', message: t('uploadStatusDuplicate') } : x)),
-          );
-        } else if (st === 'skipped' || st === 'blocked') {
-          skippedCount += 1;
-          setItems((prev) =>
-            prev.map((x) =>
-              x.id === item.id ? { ...x, uploadStatus: 'error', message: t('uploadStatusSkipped', { reason: String(res.reason || st) }) } : x,
-            ),
-          );
+        const res = await uploadStagedFile(item.file, effectiveTopic, item.relativePath, {
+          asyncMode: useAsync,
+          signal: controller.signal,
+        });
+
+        if (res.queued && typeof res.job_id === 'string' && res.job_id) {
+          activeJobIdRef.current = res.job_id;
+          const job = await pollJobUntilDone(res.job_id, controller.signal);
+          activeJobIdRef.current = null;
+
+          if (job.status === 'cancelled') {
+            cancelledRef.current = true;
+            setItems((prev) =>
+              prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'pending', message: undefined } : x)),
+            );
+            break;
+          }
+          if (job.status === 'error') {
+            skippedCount += 1;
+            const errMsg = typeof job.error === 'string' && job.error ? job.error : 'Upload job failed';
+            setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'error', message: errMsg } : x)));
+            continue;
+          }
+          const jobResult = (job.result && typeof job.result === 'object' ? job.result : {}) as Record<string, unknown>;
+          const applied = applyUploadResult(item.id, jobResult);
+          if (applied.ok) okCount += 1;
+          if (applied.skipped) skippedCount += 1;
+          if (applied.docId) lastDocId = applied.docId;
         } else {
-          okCount += 1;
-          if (typeof res.doc_id === 'string') lastDocId = res.doc_id;
-          const dstLabel = topicLabel(String(res.topic || effectiveTopic || '')) || t('autoDetectTopic');
-          setItems((prev) =>
-            prev.map((x) =>
-              x.id === item.id
-                ? { ...x, uploadStatus: 'done', message: t('uploadStatusAdded', { topic: dstLabel }) }
-                : x,
-            ),
-          );
+          const applied = applyUploadResult(item.id, res as Record<string, unknown>);
+          if (applied.ok) okCount += 1;
+          if (applied.skipped) skippedCount += 1;
+          if (applied.docId) lastDocId = applied.docId;
         }
       } catch (err) {
+        activeJobIdRef.current = null;
+        if (isAbortError(err) || cancelledRef.current) {
+          setItems((prev) =>
+            prev.map((x) => (x.uploadStatus === 'uploading' ? { ...x, uploadStatus: 'pending', message: undefined } : x)),
+          );
+          break;
+        }
         skippedCount += 1;
         const msg = err instanceof Error ? err.message : String(err);
         setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'error', message: msg } : x)));
       }
     }
 
+    const wasCancelled = cancelledRef.current;
+    activeJobIdRef.current = null;
+    abortControllerRef.current = null;
+    setActiveJob(null);
     setUploading(false);
-    await onCompleted(okCount, lastDocId);
-    notify(t('uploadCompletedNotify', { ok: okCount, total: queue.length }), okCount > 0 ? 'ok' : 'info');
-    if (skippedCount === 0) {
-      onClose();
+    setCancelling(false);
+
+    if (okCount > 0 || !wasCancelled) {
+      await onCompleted(okCount, lastDocId);
+    }
+    if (!wasCancelled) {
+      notify(t('uploadCompletedNotify', { ok: okCount, total: queue.length }), okCount > 0 ? 'ok' : 'info');
+      if (skippedCount === 0) {
+        onClose();
+      }
     }
   }
 
@@ -247,38 +367,22 @@ export function UploadStageModal({
   const dupCount = items.filter((i) => i.preflight?.status === 'exact_duplicate').length;
   const totalBytes = items.reduce((acc, it) => acc + (it.file.size || 0), 0);
   const newCount = items.filter((i) => i.preflight?.status === 'new').length;
+  const jobTotal = Number(activeJob?.total || 0);
+  const jobCurrent = Number(activeJob?.current || 0);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-4 backdrop-blur-xs">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('uploadModalAria')}
-        className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
-        style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
-      >
-        <div className="flex items-center justify-between border-b px-5 py-3.5" style={{ borderColor: 'var(--border)' }}>
-          <div className="flex items-center gap-2.5">
-            <FileUp className="h-5 w-5" style={{ color: 'var(--accent)' }} />
-            <div>
-              <h2 className="text-sm font-semibold">
-                {t('uploadModalTitle', { count: items.length, size: formatBytes(totalBytes) })}
-              </h2>
-              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {t('uploadModalSub')}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={uploading}
-            onClick={onClose}
-            className="rounded-md p-1.5 hover:bg-black/10 disabled:opacity-40"
-            aria-label={t('closeBtnAria')}
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+    <Modal
+      open={true}
+      onClose={() => {
+        if (!uploading) onClose();
+      }}
+      title={t('uploadModalTitle', { count: items.length, size: formatBytes(totalBytes) })}
+      maxWidth="max-w-3xl"
+    >
+      <div className="flex max-h-[78vh] flex-col gap-3 p-4 sm:p-5">
+        <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+          {t('uploadModalSub')}
+        </p>
 
         <div
           onDragEnter={(e) => {
@@ -291,8 +395,16 @@ export function UploadStageModal({
             }
           }}
           onDragLeave={() => setDropHover(false)}
-          onDrop={() => setDropHover(false)}
-          className="mx-5 mt-3 rounded-xl border-2 border-dashed p-4 transition-colors"
+          onDrop={(e) => {
+            if (!e.dataTransfer?.types?.includes('Files')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setDropHover(false);
+            if (!uploading) {
+              void collectDataTransferFiles(e.dataTransfer).then(appendRawItems);
+            }
+          }}
+          className="rounded-xl border-2 border-dashed p-3.5 transition-colors"
           style={{
             borderColor: dropHover ? 'var(--accent)' : 'var(--border)',
             background: dropHover ? 'var(--accent-soft)' : 'var(--surface-alt)',
@@ -360,7 +472,7 @@ export function UploadStageModal({
           </div>
         </div>
 
-        <div className="mt-3 border-y px-5 py-2.5" style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}>
+        <div className="rounded-lg border px-3.5 py-2.5" style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}>
           <div className="flex flex-wrap items-center gap-2">
             <label className="text-xs font-medium">{t('targetFolderLabel')}</label>
             <input
@@ -376,7 +488,7 @@ export function UploadStageModal({
               type="button"
               disabled={uploading}
               onClick={() => setShowFolderTree((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium"
+              className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-40"
               style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
             >
               <FolderInput className="h-3.5 w-3.5" />
@@ -439,17 +551,13 @@ export function UploadStageModal({
         </div>
 
         {rejectedItems.length > 0 && (
-          <div className="mx-5 mt-3 rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--danger)', background: 'var(--danger-bg)' }}>
+          <div className="rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--danger)', background: 'var(--danger-bg)' }}>
             <div className="mb-1.5 flex items-center justify-between font-semibold" style={{ color: 'var(--danger)' }}>
               <span className="flex items-center gap-1.5">
                 <Ban className="h-3.5 w-3.5" />
                 {t('unsupportedFilesHeader', { count: rejectedItems.length })}
               </span>
-              <button
-                type="button"
-                onClick={() => setRejectedItems([])}
-                className="text-[11px] underline"
-              >
+              <button type="button" onClick={() => setRejectedItems([])} className="text-[11px] underline">
                 {t('hideList')}
               </button>
             </div>
@@ -468,7 +576,7 @@ export function UploadStageModal({
           </div>
         )}
 
-        <div className="flex-1 space-y-1.5 overflow-auto px-5 py-3">
+        <div className="min-h-[120px] flex-1 space-y-1.5 overflow-auto pr-0.5">
           {items.map((item) => {
             const ext = getFileExtension(item.file.name).replace(/^\./, '').toUpperCase() || 'FILE';
             const destPreview = computeTargetPreviewPath(
@@ -552,7 +660,32 @@ export function UploadStageModal({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3" style={{ borderColor: 'var(--border)' }}>
+        {uploading && activeJob && (
+          <div className="rounded-lg border px-3 py-2 text-[11px]" style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium" style={{ color: 'var(--text)' }}>
+                {activeJob.phase || activeJob.status}
+                {activeJob.detail ? ` · ${activeJob.detail}` : ''}
+              </span>
+              {jobTotal > 0 && (
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {jobCurrent} / {jobTotal}
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full" style={{ background: 'var(--border)' }}>
+              <div
+                className="h-full transition-all"
+                style={{
+                  background: 'var(--accent)',
+                  width: `${items.length > 0 ? Math.min(100, Math.round(((doneCount + (jobTotal > 0 ? jobCurrent / jobTotal : 0.2)) / items.length) * 100)) : 0}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
           <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
             {preflightBusy ? t('checkingDuplicates') : t('totalToAnalyze', { count: pendingQueueCount })}
           </div>
@@ -563,15 +696,26 @@ export function UploadStageModal({
                 {t('scanningProgress', { done: doneCount, total: items.length })}
               </span>
             )}
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={onClose}
-              className="rounded-lg border px-3.5 py-1.5 text-xs font-medium disabled:opacity-40"
-              style={{ borderColor: 'var(--border)' }}
-            >
-              {t('cancelBtn')}
-            </button>
+            {uploading ? (
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => void handleCancelUpload()}
+                className="rounded-lg border px-3.5 py-1.5 text-xs font-medium disabled:opacity-40"
+                style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+              >
+                {t('cancelUpload')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border px-3.5 py-1.5 text-xs font-medium"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                {t('cancelBtn')}
+              </button>
+            )}
             <button
               type="button"
               disabled={uploading || pendingQueueCount === 0}
@@ -585,6 +729,6 @@ export function UploadStageModal({
           </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

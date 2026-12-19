@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -16,15 +17,33 @@ _ALLOWED_LOG_FILES = {"harness.log", "install.log"}
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 
 _IBAN_MASK_RE = re.compile(r"\b([A-Z]{2}\d{2})(?:[\s\-]?[A-Z0-9]{4}){2,7}(?:[\s\-]?[A-Z0-9]{1,4})?\b")
+_CARD_MASK_RE = re.compile(r"\b(\d{4})[ \-]?(\d{4})[ \-]?(\d{4})[ \-]?(\d{4})\b")
+_PHONE_INTL_RE = re.compile(r"(?<!\d)(\+\d{1,3}(?:[ \t\-.()]*\d){6,14})(?!\d)")
+_PHONE_PAREN_RE = re.compile(r"(?<!\d)((?:\d[ \t\-]*)?\([ \t]*\d{2,5}[ \t]*\)(?:[ \t\-.]*\d){5,10})(?!\d)")
 _EMAIL_MASK_RE = re.compile(r"\b([A-Za-z0-9._%+\-]{1,2})[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
 _LONG_DIGITS_RE = re.compile(r"\b(\d{2})\d{6,16}(\d{2})\b")
-_KEY_FIELD_NAMES = {"key", "passphrase", "password", "secret", "token", "master_key", "harness_master_key"}
+_HOME_MAC_RE = re.compile(r"/Users/[^/\s\"']+")
+_HOME_LINUX_RE = re.compile(r"/home/[^/\s\"']+")
+_HOME_WIN_RE = re.compile(r"[Cc]:\\Users\\[^\\\s\"']+", re.IGNORECASE)
+_SENSITIVE_KEY_TOKENS = ("key", "pass", "secret", "token", "auth")
+_TEXT_LEN_FIELDS = frozenset({"query", "fact", "summary", "text", "notes", "note", "reason"})
+
+
+def _mask_phone(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    return f"{raw[:2]}***{raw[-2:]}"
 
 
 def _mask_string(val: str) -> str:
     s = _IBAN_MASK_RE.sub(lambda m: f"{m.group(1)}***MASKED***", val)
+    s = _CARD_MASK_RE.sub(lambda m: f"{m.group(1)}********{m.group(4)}", s)
+    s = _PHONE_INTL_RE.sub(_mask_phone, s)
+    s = _PHONE_PAREN_RE.sub(_mask_phone, s)
     s = _EMAIL_MASK_RE.sub(lambda m: f"{m.group(1)}***@{m.group(2)}", s)
     s = _LONG_DIGITS_RE.sub(lambda m: f"{m.group(1)}******{m.group(2)}", s)
+    s = _HOME_MAC_RE.sub("/Users/***", s)
+    s = _HOME_LINUX_RE.sub("/home/***", s)
+    s = _HOME_WIN_RE.sub(lambda _m: r"C:\Users\***", s)
     return s
 
 
@@ -33,9 +52,9 @@ def _sanitize_details(obj: Any) -> Any:
         out: dict[str, Any] = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl in _KEY_FIELD_NAMES:
+            if any(tok in kl for tok in _SENSITIVE_KEY_TOKENS):
                 out[k] = "[REDACTED]"
-            elif kl in {"query", "fact", "summary", "text", "notes"} and isinstance(v, str):
+            elif kl in _TEXT_LEN_FIELDS and isinstance(v, str):
                 out[k] = f"[len:{len(v)}]"
             else:
                 out[k] = _sanitize_details(v)
@@ -76,6 +95,11 @@ def log_event(
                     target.replace(backup)
                 with target.open("a", encoding="utf-8") as fh:
                     fh.write(line)
+                if os.name != "nt":
+                    try:
+                        os.chmod(target, 0o600)
+                    except OSError:
+                        pass
     except Exception:
         # Logging must never break ingestion, MCP, or Web UI operations.
         return

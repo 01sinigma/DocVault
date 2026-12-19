@@ -1,0 +1,188 @@
+"""Thread-safe background job runner with bounded history and SSE progress notifications."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from .web_events import event_bus
+
+_FINISHED_STATUSES = {"done", "error", "cancelled"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class JobManager:
+    """Background ThreadPoolExecutor job manager emitting SSE progress and completion events."""
+
+    def __init__(self, *, max_workers: int = 2, max_finished: int = 50) -> None:
+        self._lock = threading.Lock()
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dv-job")
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._cancel_flags: dict[str, threading.Event] = {}
+        self._max_finished = max(1, int(max_finished))
+
+    def _prune_locked(self) -> None:
+        finished_ids = [jid for jid, job in self._jobs.items() if job.get("status") in _FINISHED_STATUSES]
+        excess = len(finished_ids) - self._max_finished
+        if excess > 0:
+            for jid in finished_ids[:excess]:
+                self._jobs.pop(jid, None)
+                self._cancel_flags.pop(jid, None)
+
+    def submit(
+        self,
+        kind: str,
+        fn: Callable[[str], Any],
+        *,
+        total: int = 0,
+        label: str = "",
+    ) -> str:
+        job_id = uuid.uuid4().hex[:12]
+        now = _utc_now()
+        snapshot: dict[str, Any] = {
+            "job_id": job_id,
+            "kind": str(kind),
+            "label": str(label or kind),
+            "status": "queued",
+            "phase": "queued",
+            "current": 0,
+            "total": max(0, int(total)),
+            "detail": "",
+            "error": None,
+            "result": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._lock:
+            self._jobs[job_id] = snapshot
+            self._cancel_flags[job_id] = threading.Event()
+            self._prune_locked()
+            initial_copy = dict(snapshot)
+
+        event_bus.publish_sync("job_progress", initial_copy)
+
+        def _run() -> None:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                flag = self._cancel_flags.get(job_id)
+                if job is None or (flag is not None and flag.is_set()) or job.get("status") == "cancelled":
+                    return
+                job["status"] = "running"
+                job["phase"] = "running"
+                job["updated_at"] = _utc_now()
+                running_copy = dict(job)
+            event_bus.publish_sync("job_progress", running_copy)
+
+            final_copy: dict[str, Any] | None = None
+            try:
+                res = fn(job_id)
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    flag = self._cancel_flags.get(job_id)
+                    if job is not None:
+                        cancelled = bool(flag is not None and flag.is_set())
+                        job["status"] = "cancelled" if cancelled else "done"
+                        job["phase"] = job["status"]
+                        job["result"] = res
+                        if not cancelled and int(job["total"]) > 0 and int(job["current"]) < int(job["total"]):
+                            job["current"] = int(job["total"])
+                        job["updated_at"] = _utc_now()
+                        self._prune_locked()
+                        final_copy = dict(job)
+            except Exception as exc:
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    flag = self._cancel_flags.get(job_id)
+                    if job is not None:
+                        cancelled = bool(flag is not None and flag.is_set())
+                        job["status"] = "cancelled" if cancelled else "error"
+                        job["phase"] = job["status"]
+                        job["error"] = f"{type(exc).__name__}: {exc}"
+                        job["updated_at"] = _utc_now()
+                        self._prune_locked()
+                        final_copy = dict(job)
+
+            if final_copy is not None:
+                event_bus.publish_sync("job_progress", final_copy)
+                event_bus.publish_sync("state_changed", {"kind": str(kind), "job_id": job_id})
+
+        self._executor.submit(_run)
+        return job_id
+
+    def update(
+        self,
+        job_id: str,
+        *,
+        phase: str | None = None,
+        current: int | None = None,
+        total: int | None = None,
+        detail: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if phase is not None:
+                job["phase"] = str(phase)
+            if current is not None:
+                job["current"] = max(0, int(current))
+            if total is not None:
+                job["total"] = max(0, int(total))
+            if detail is not None:
+                job["detail"] = str(detail)
+            job["updated_at"] = _utc_now()
+            snap = dict(job)
+        event_bus.publish_sync("job_progress", snap)
+        return snap
+
+    def cancel(self, job_id: str) -> bool:
+        emit_state = False
+        kind = ""
+        snap: dict[str, Any] | None = None
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.get("status") in _FINISHED_STATUSES:
+                return False
+            flag = self._cancel_flags.get(job_id)
+            if flag is not None:
+                flag.set()
+            if job.get("status") == "queued":
+                job["status"] = "cancelled"
+                job["phase"] = "cancelled"
+                emit_state = True
+                kind = str(job.get("kind") or "")
+                self._prune_locked()
+            job["updated_at"] = _utc_now()
+            snap = dict(job)
+        if snap is not None:
+            event_bus.publish_sync("job_progress", snap)
+            if emit_state:
+                event_bus.publish_sync("state_changed", {"kind": kind, "job_id": job_id})
+        return True
+
+    def is_cancelled(self, job_id: str) -> bool:
+        with self._lock:
+            flag = self._cancel_flags.get(job_id)
+            return bool(flag is not None and flag.is_set())
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job is not None else None
+
+    def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
+        lim = max(1, int(limit))
+        with self._lock:
+            return [dict(j) for j in reversed(list(self._jobs.values()))][:lim]
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        self._executor.shutdown(wait=wait)
+
+
+job_manager = JobManager()

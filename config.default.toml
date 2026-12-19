@@ -1,4 +1,4 @@
-config_version = 5
+config_version = 7
 
 [ui]
 language = "auto"
@@ -6,6 +6,8 @@ auto_open_ui = true
 auto_open_ui_cooldown_sec = 1800
 
 [watched]
+auto_watch_archive = true
+fallback_scan_interval_sec = 30
 rules = []
 
 [paths]
@@ -119,7 +121,6 @@ allow_agent_create_subfolders = true
     "fattura",
     "ricevuta",
     "fatura",
-    "recibo",
     "extrato",
     "发票",
     "账单",
@@ -248,7 +249,6 @@ allow_agent_create_subfolders = true
     "médical",
     "diagnosi",
     "ricetta",
-    "diagnóstico",
     "receita",
     "诊断",
     "病历",
@@ -295,7 +295,26 @@ labels = [
 ]
 
 [performance]
+profile = "auto"
+device = "auto"
 model_idle_ttl_sec = 180
-ingest_sequential = true
+ingest_sequential = false
+max_workers = 0
+ocr_workers = 0
+ocr_pool_size = 0
+onnx_threads = 0
+embed_batch_size = 0
+rerank_batch_size = 0
+vram_limit_ratio = 0.0
+min_free_ram_mb = 1536
+large_file_mb = 25
+parse_timeout_sec = 180
+gpu_oom_fallback = true
 chunk_max_chars = 1400
 chunk_overlap_chars = 200
+
+[updates]
+auto_check = true
+check_interval_hours = 24
+auto_apply_lightweight_upgrades = false
+preserve_structure_on_reparse = true

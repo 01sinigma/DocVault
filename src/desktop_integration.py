@@ -24,6 +24,14 @@ from PIL import Image, ImageDraw
 
 from . import __version__
 from .config import HarnessConfig
+from .crypto_vault import vault_file_lock
+
+try:
+    from .vault_ipc import send_coordinator_navigate as _imported_send_coordinator_navigate
+except ImportError:
+    _imported_send_coordinator_navigate = None
+
+send_coordinator_navigate = _imported_send_coordinator_navigate
 
 _ASSET_SVG_PATH = Path(__file__).resolve().parent.parent / "assets" / "docvault-icon.svg"
 _FALLBACK_ICON_SVG = (
@@ -269,17 +277,32 @@ def build_ui_url(cfg: HarnessConfig, *, doc_id: str = "", page_num: int = 0) -> 
     return f"{base}/?{urllib.parse.urlencode(params)}"
 
 
-def is_ui_server_running(cfg: HarnessConfig, *, timeout: float = 0.5) -> bool:
-    """Return True if DocVault Web UI HTTP server is responding (including 423 locked)."""
-    url = f"{ui_base_url(cfg)}/api/status"
+def _probe_http_endpoint(url: str, *, timeout: float = 0.5) -> int | None:
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status) in {200, 423}
+            return int(resp.status)
     except urllib.error.HTTPError as exc:
-        return int(exc.code) == 423
+        code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return code
     except Exception:
-        return False
+        return None
+
+
+def is_ui_server_running(cfg: HarnessConfig, *, timeout: float = 0.5) -> bool:
+    """Return True if DocVault Web UI HTTP server is responding (including 423 locked)."""
+    base = ui_base_url(cfg)
+    code = _probe_http_endpoint(f"{base}/api/health", timeout=timeout)
+    if code in {200, 423}:
+        return True
+    if code == 404:
+        fallback_code = _probe_http_endpoint(f"{base}/api/status", timeout=timeout)
+        return fallback_code in {200, 423}
+    return False
 
 
 def _resolve_launcher_python(root_dir: Path, *, prefer_windowless: bool = False) -> Path:
@@ -306,45 +329,81 @@ def _resolve_launcher_python(root_dir: Path, *, prefer_windowless: bool = False)
     return Path(sys.executable)
 
 
+_LAUNCHER_BG_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _rotate_launcher_bg_log(log_file: Path) -> None:
+    try:
+        if log_file.is_file() and log_file.stat().st_size > _LAUNCHER_BG_LOG_MAX_BYTES:
+            rotated = log_file.with_name(log_file.name + ".1")
+            if os.name == "nt" and rotated.exists():
+                rotated.unlink(missing_ok=True)
+            log_file.replace(rotated)
+    except OSError:
+        pass
+
+
 def ensure_ui_server_running(cfg: HarnessConfig, *, wait_timeout: float = 12.0) -> dict[str, Any]:
     """Start `src.launcher` detached in background if port is not already listening."""
     if is_ui_server_running(cfg, timeout=0.4):
         return {"running": True, "already_running": True, "started": False}
 
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
-    py_bin = _resolve_launcher_python(cfg.root_dir, prefer_windowless=True)
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONPATH"] = str(cfg.root_dir)
-    env.setdefault("LITEPARSE_MODEL_DIR", str(cfg.ocria_cache_dir))
-
-    log_file = cfg.logs_dir / "launcher_bg.log"
-    kwargs: dict[str, Any] = {
-        "cwd": str(cfg.root_dir),
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-    }
-    if os.name == "nt":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        kwargs["creationflags"] = flags
-    else:
-        kwargs["start_new_session"] = True
-
+    start_lock_path = cfg.logs_dir / ".launcher_start.lock"
+    lock_wait = max(15.0, float(wait_timeout) + 5.0)
     try:
-        with log_file.open("ab") as lf:
-            kwargs["stdout"] = lf
-            kwargs["stderr"] = lf
-            subprocess.Popen([str(py_bin), "-m", "src.launcher"], **kwargs)
-    except Exception as exc:
-        return {"running": False, "already_running": False, "started": False, "error": str(exc)}
+        with vault_file_lock(start_lock_path, timeout=lock_wait):
+            if is_ui_server_running(cfg, timeout=0.4):
+                return {"running": True, "already_running": True, "started": False}
 
-    deadline = time.monotonic() + max(1.0, float(wait_timeout))
-    while time.monotonic() < deadline:
+            py_bin = _resolve_launcher_python(cfg.root_dir, prefer_windowless=True)
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONPATH"] = str(cfg.root_dir)
+            env.setdefault("LITEPARSE_MODEL_DIR", str(cfg.ocria_cache_dir))
+
+            log_file = cfg.logs_dir / "launcher_bg.log"
+            _rotate_launcher_bg_log(log_file)
+            kwargs: dict[str, Any] = {
+                "cwd": str(cfg.root_dir),
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                kwargs["creationflags"] = flags
+            else:
+                kwargs["start_new_session"] = True
+
+            try:
+                with log_file.open("ab") as lf:
+                    kwargs["stdout"] = lf
+                    kwargs["stderr"] = lf
+                    proc = subprocess.Popen([str(py_bin), "-m", "src.launcher"], **kwargs)
+            except Exception as exc:
+                return {"running": False, "already_running": False, "started": False, "error": str(exc)}
+
+            deadline = time.monotonic() + max(1.0, float(wait_timeout))
+            while time.monotonic() < deadline:
+                if is_ui_server_running(cfg, timeout=0.4):
+                    return {"running": True, "already_running": False, "started": True}
+                rc = proc.poll()
+                if rc is not None:
+                    if is_ui_server_running(cfg, timeout=0.4):
+                        return {"running": True, "already_running": True, "started": False}
+                    return {
+                        "running": False,
+                        "already_running": False,
+                        "started": True,
+                        "error": f"DocVault launcher exited unexpectedly (code {rc}). Check {log_file}",
+                    }
+                time.sleep(0.25)
+
+            return {"running": False, "already_running": False, "started": True, "error": "Timed out waiting for DocVault server"}
+    except TimeoutError as exc:
         if is_ui_server_running(cfg, timeout=0.4):
-            return {"running": True, "already_running": False, "started": True}
-        time.sleep(0.25)
-
-    return {"running": False, "already_running": False, "started": True, "error": "Timed out waiting for DocVault server"}
+            return {"running": True, "already_running": True, "started": False}
+        return {"running": False, "already_running": False, "started": False, "error": str(exc)}
 
 
 def open_url_in_browser(url: str) -> bool:
@@ -390,6 +449,34 @@ def _write_last_opened_ts(stamp_path: Path, ts: float) -> None:
         pass
 
 
+def _try_coordinator_navigate(cfg: HarnessConfig, doc_id: str, page_num: int) -> bool:
+    fn = send_coordinator_navigate
+    if fn is None or fn is _imported_send_coordinator_navigate:
+        try:
+            from . import vault_ipc
+
+            vault_fn = getattr(vault_ipc, "send_coordinator_navigate", None)
+            if callable(vault_fn):
+                fn = vault_fn
+        except Exception:
+            return False
+    if not callable(fn):
+        return False
+    try:
+        res = fn(cfg, doc_id, int(page_num or 0))
+        if isinstance(res, dict):
+            if "delivered" in res:
+                return bool(res["delivered"])
+            if "navigated" in res:
+                return bool(res["navigated"])
+            if "subscribers" in res:
+                return bool(res.get("ok")) and int(res.get("subscribers") or 0) > 0
+            return bool(res.get("ok"))
+        return bool(res)
+    except Exception:
+        return False
+
+
 def open_docvault_ui(
     cfg: HarnessConfig,
     *,
@@ -400,7 +487,9 @@ def open_docvault_ui(
     start_server: bool = True,
 ) -> dict[str, Any]:
     """Ensure DocVault UI server is up (optional) and open the local UI URL with cooldown guard."""
-    target_url = build_ui_url(cfg, doc_id=doc_id, page_num=page_num)
+    clean_doc = str(doc_id or "").strip()
+    clean_page = int(page_num or 0)
+    target_url = build_ui_url(cfg, doc_id=clean_doc, page_num=clean_page)
     if not force and not cfg.auto_open_ui:
         return {
             "ok": True,
@@ -423,6 +512,7 @@ def open_docvault_ui(
     stamp_path = cfg.logs_dir / ".ui_last_opened"
     already_running = is_ui_server_running(cfg, timeout=0.4)
     server_started = False
+    server_running = already_running
 
     if already_running and respect_cooldown and not force and cfg.auto_open_ui_cooldown_sec > 0:
         elapsed = time.time() - _read_last_opened_ts(stamp_path)
@@ -441,6 +531,29 @@ def open_docvault_ui(
         launch_res = ensure_ui_server_running(cfg)
         server_started = bool(launch_res.get("started"))
         already_running = bool(launch_res.get("already_running"))
+        server_running = bool(launch_res.get("running"))
+        if not server_running:
+            return {
+                "ok": False,
+                "opened": False,
+                "error": str(launch_res.get("error") or "Server failed to start"),
+                "url": target_url,
+                "server_started": server_started,
+                "already_running": already_running,
+                "reason": "server_start_failed",
+            }
+
+    if clean_doc and server_running:
+        if _try_coordinator_navigate(cfg, clean_doc, clean_page):
+            return {
+                "ok": True,
+                "opened": False,
+                "navigated_in_tab": True,
+                "url": target_url,
+                "server_started": server_started,
+                "already_running": already_running,
+                "reason": "navigated_in_tab",
+            }
 
     if is_headless_or_test_env():
         return {
@@ -465,12 +578,94 @@ def open_docvault_ui(
     }
 
 
+def _windows_known_desktop_dir() -> Path | None:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+        folder_id = _GUID(
+            0xB4BFCC3A,
+            0xDB2C,
+            0x424C,
+            (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41),
+        )
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+        ole32 = ctypes.windll.ole32  # type: ignore[attr-defined]
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID),
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ppsz_path = ctypes.c_void_p()
+        hr = shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(ppsz_path))
+        if hr == 0 and ppsz_path.value:
+            try:
+                raw_path = ctypes.wstring_at(ppsz_path.value)
+                if raw_path:
+                    cand = Path(raw_path).expanduser()
+                    if cand.is_dir():
+                        return cand.resolve()
+            finally:
+                ole32.CoTaskMemFree(ppsz_path)
+    except Exception:
+        return None
+    return None
+
+
+def _linux_xdg_desktop_dir(home: Path) -> Path | None:
+    if shutil.which("xdg-user-dir"):
+        try:
+            proc = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=2, check=False)
+            raw = (proc.stdout or "").strip()
+            if proc.returncode == 0 and raw:
+                cand = Path(raw).expanduser()
+                if cand != home and cand.is_dir():
+                    return cand.resolve()
+        except Exception:
+            pass
+
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    user_dirs = cfg_home / "user-dirs.dirs"
+    if user_dirs.is_file():
+        try:
+            for line in user_dirs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or not stripped.startswith("XDG_DESKTOP_DIR="):
+                    continue
+                val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                val = val.replace("${HOME}", str(home)).replace("$HOME", str(home))
+                if val:
+                    cand = Path(val).expanduser()
+                    if cand != home and cand.is_dir():
+                        return cand.resolve()
+        except OSError:
+            pass
+    return None
+
+
 def resolve_desktop_dir(override: Path | None = None) -> Path:
-    """Resolve user Desktop directory across macOS, Linux, and Windows (incl. OneDrive fallback)."""
+    """Resolve user Desktop directory across macOS, Linux, and Windows (incl. KnownFolder/XDG/OneDrive)."""
     if override is not None:
         return Path(override).expanduser().resolve()
     home = Path.home()
     if os.name == "nt":
+        known = _windows_known_desktop_dir()
+        if known is not None:
+            return known
         candidates = [
             home / "Desktop",
             Path(os.environ.get("USERPROFILE", str(home))) / "Desktop",
@@ -479,6 +674,10 @@ def resolve_desktop_dir(override: Path | None = None) -> Path:
         for cand in candidates:
             if cand is not None and cand.is_dir():
                 return cand.resolve()
+    elif platform.system() == "Linux":
+        xdg_dir = _linux_xdg_desktop_dir(home)
+        if xdg_dir is not None:
+            return xdg_dir
     return (home / "Desktop").resolve()
 
 
@@ -653,7 +852,14 @@ def create_desktop_shortcut(
         if clean_mode == "url":
             exec_cmd = f"xdg-open {base_url}/"
         else:
-            exec_cmd = f"{py_bin} -m src.desktop_integration --launch"
+            py_str = str(py_bin)
+            if any(ch.isspace() for ch in py_str) or '"' in py_str:
+                escaped_py = py_str.replace("\\", "\\\\").replace('"', '\\"')
+                py_exec = f'"{escaped_py}"'
+            else:
+                py_exec = py_str
+            exec_cmd = f"{py_exec} -m src.desktop_integration --launch"
+        exec_cmd = exec_cmd.replace("%", "%%")
         desktop_file.write_text(
             "[Desktop Entry]\n"
             "Version=1.0\n"
@@ -684,6 +890,49 @@ def create_desktop_shortcut(
     }
 
 
+def _show_native_error_alert(title: str, message: str) -> None:
+    if is_headless_or_test_env():
+        return
+    sys_name = platform.system()
+    clean_title = str(title or "DocVault")
+    clean_msg = str(message or "Unknown error")
+    try:
+        if sys_name == "Darwin":
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv) as critical\nend run",
+                    clean_title,
+                    clean_msg,
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        elif os.name == "nt":
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, clean_msg, clean_title, 0x10)  # type: ignore[attr-defined]
+        else:
+            if shutil.which("notify-send"):
+                subprocess.run(
+                    ["notify-send", "--urgency=critical", clean_title, clean_msg],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            elif shutil.which("zenity"):
+                subprocess.run(
+                    ["zenity", "--error", f"--title={clean_title}", f"--text={clean_msg}"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+    except Exception:
+        pass
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="DocVault desktop shortcut & Web UI launcher")
     ap.add_argument("--config", type=str, default="", help="Optional path to config.toml")
@@ -693,6 +942,28 @@ def main() -> None:
     ap.add_argument("--desktop-dir", type=str, default="", help="Optional override Desktop directory")
     ap.add_argument("--icons-only", action="store_true", help="Generate data/icons/* brand assets only")
     args = ap.parse_args()
+
+    if args.launch:
+        os.environ["PYTHONUTF8"] = "1"
+        os.environ.setdefault("PYTHONPATH", str(Path(__file__).resolve().parent.parent))
+        try:
+            cfg = HarnessConfig.load(Path(args.config) if args.config else None)
+            cfg.ensure_directories()
+            os.environ["PYTHONPATH"] = str(cfg.root_dir)
+            os.environ.setdefault("LITEPARSE_MODEL_DIR", str(cfg.ocria_cache_dir))
+            res = open_docvault_ui(cfg, force=True, respect_cooldown=False, start_server=True)
+        except Exception as exc:
+            err_msg = str(exc)
+            print(json.dumps({"ok": False, "opened": False, "error": err_msg}, ensure_ascii=False, indent=2))
+            _show_native_error_alert("DocVault", err_msg)
+            sys.exit(1)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok") or (not res.get("opened") and not res.get("navigated_in_tab") and res.get("reason") != "headless_or_test"):
+            err_msg = str(res.get("error") or res.get("reason") or "Failed to launch DocVault Web UI")
+            _show_native_error_alert("DocVault", err_msg)
+            if not res.get("ok"):
+                sys.exit(1)
+        return
 
     cfg = HarnessConfig.load(Path(args.config) if args.config else None)
     cfg.ensure_directories()
@@ -705,11 +976,6 @@ def main() -> None:
     if args.create_shortcut:
         ddir = Path(args.desktop_dir) if args.desktop_dir else None
         res = create_desktop_shortcut(cfg, desktop_dir=ddir, mode=args.mode)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return
-
-    if args.launch:
-        res = open_docvault_ui(cfg, force=True, respect_cooldown=False, start_server=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 

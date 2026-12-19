@@ -1,3 +1,4 @@
+import { getActiveLocaleHeader, VaultLockedError } from '../api';
 import type { TranslationKey } from '../i18n';
 import type { RejectedUploadFile } from '../types';
 
@@ -181,4 +182,76 @@ export function computeTargetPreviewPath(baseTopic: string, relativePath: string
   if (relDir) return relDir;
   if (base) return base;
   return autoDetectLabel;
+}
+
+export const ASYNC_UPLOAD_SIZE_THRESHOLD = 5 * 1024 * 1024;
+
+export interface StagedUploadResponse {
+  ok?: boolean;
+  queued?: boolean;
+  job_id?: string;
+  status?: string;
+  doc_id?: string;
+  topic?: string;
+  reason?: string;
+  filename?: string;
+}
+
+export function readSessionTokenCookie(): string {
+  if (typeof document === 'undefined') return '';
+  const match = document.cookie.match(/(?:^|;\s*)dv_token=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+export async function computeSha256Hex(file: File): Promise<string> {
+  if (file.size > 25 * 1024 * 1024 || !window.crypto?.subtle) return '';
+  try {
+    const buf = await file.arrayBuffer();
+    const hashBuf = await window.crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return '';
+  }
+}
+
+export async function uploadStagedFile(
+  file: File,
+  topic = '',
+  relativePath = '',
+  options?: { asyncMode?: boolean; signal?: AbortSignal },
+): Promise<StagedUploadResponse> {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('topic', topic);
+  fd.append('relative_path', relativePath);
+
+  const headers: Record<string, string> = {
+    'Accept-Language': getActiveLocaleHeader(),
+  };
+  const tok = readSessionTokenCookie();
+  if (tok) {
+    headers['X-DocVault-Token'] = tok;
+  }
+
+  const url = options?.asyncMode ? '/api/upload?async=1' : '/api/upload';
+  const res = await fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: fd,
+    signal: options?.signal,
+  });
+
+  if (res.status === 423) {
+    window.dispatchEvent(new CustomEvent('docvault:locked'));
+    const body = await res.json().catch(() => ({}));
+    throw new VaultLockedError((body as { detail?: string })?.detail || 'Vault is locked');
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`${res.status} ${res.statusText}: ${text}`);
+  }
+  return (await res.json()) as StagedUploadResponse;
 }

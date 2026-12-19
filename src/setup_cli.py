@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
 import sys
-import tomllib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # type: ignore[no-redef]
 
 import tomlkit
 
@@ -202,13 +209,16 @@ def client_mcp_paths() -> dict[str, Path]:
     if sys_name.startswith("darwin"):
         claude_desktop = home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
         windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
+        vscode_cfg = home / "Library" / "Application Support" / "Code" / "User" / "mcp.json"
     elif sys_name.startswith("win"):
         appdata = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
         claude_desktop = appdata / "Claude" / "claude_desktop_config.json"
         windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
+        vscode_cfg = appdata / "Code" / "User" / "mcp.json"
     else:
         claude_desktop = home / ".config" / "Claude" / "claude_desktop_config.json"
         windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
+        vscode_cfg = home / ".config" / "Code" / "User" / "mcp.json"
     return {
         "antigravity": home / ".gemini" / "config" / "mcp_config.json",
         "cursor": home / ".cursor" / "mcp.json",
@@ -216,6 +226,7 @@ def client_mcp_paths() -> dict[str, Path]:
         "windsurf": windsurf_cfg,
         "codex": home / ".codex" / "config.toml",
         "claude-code": home / ".claude.json",
+        "vscode": vscode_cfg,
     }
 
 
@@ -260,6 +271,59 @@ def _toml_server_table(server_entry: dict[str, Any]) -> Any:
     return tbl
 
 
+def _backup_mcp_file(target_path: Path) -> None:
+    orig_bak = target_path.with_name(target_path.name + ".orig")
+    if not orig_bak.exists():
+        shutil.copy2(target_path, orig_bak)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts_bak = target_path.with_name(f"{target_path.name}.{stamp}.bak")
+    shutil.copy2(target_path, ts_bak)
+    shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+
+
+def _is_vscode_mcp_target(
+    target_path: Path,
+    data: dict[str, Any] | None = None,
+    server_entry: dict[str, Any] | None = None,
+) -> bool:
+    if isinstance(server_entry, dict) and server_entry.get("type") == "stdio":
+        return True
+    parts_low = [p.lower() for p in target_path.parts]
+    if "vscode" in target_path.name.lower() or ".vscode" in parts_low:
+        return True
+    if "code" in parts_low and "user" in parts_low and target_path.name.lower() == "mcp.json":
+        return True
+    if isinstance(data, dict) and isinstance(data.get("servers"), dict) and "mcpServers" not in data:
+        return True
+    return False
+
+
+def _parse_json_config_strict(target_path: Path, raw_text: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid JSON in MCP config {target_path} (line {exc.lineno}, column {exc.colno}): {exc.msg}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Invalid MCP config {target_path}: top-level JSON value must be an object")
+    return parsed
+
+
+def _write_text_if_changed(path: Path, content: str) -> bool:
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.part")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(path)
+    return True
+
+
 def is_mcp_registered_in_file(
     target_path: Path,
     server_key: str = "portable-doc-harness",
@@ -273,8 +337,13 @@ def is_mcp_registered_in_file(
             servers = parsed.get("mcp_servers")
             return isinstance(servers, dict) and server_key in servers
         parsed = json.loads(raw_text or "{}")
-        servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
-        return isinstance(servers, dict) and server_key in servers
+        if not isinstance(parsed, dict):
+            return False
+        for root_key in ("mcpServers", "servers"):
+            servers = parsed.get(root_key)
+            if isinstance(servers, dict) and server_key in servers:
+                return True
+        return False
     except Exception:
         return False
 
@@ -291,7 +360,7 @@ def register_mcp_in_file(
             raw_text = target_path.read_text(encoding="utf-8")
             if raw_text.strip():
                 doc = tomlkit.parse(raw_text)
-                shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+                _backup_mcp_file(target_path)
         if "mcp_servers" not in doc or not isinstance(doc["mcp_servers"], dict):
             doc["mcp_servers"] = tomlkit.table()
         doc["mcp_servers"][server_key] = _toml_server_table(server_entry)
@@ -304,15 +373,20 @@ def register_mcp_in_file(
     if target_path.exists():
         raw_text = target_path.read_text(encoding="utf-8").strip()
         if raw_text:
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict):
-                data = parsed
-                shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
-    servers = data.setdefault("mcpServers", {})
+            data = _parse_json_config_strict(target_path, raw_text)
+            _backup_mcp_file(target_path)
+
+    is_vscode = _is_vscode_mcp_target(target_path, data=data, server_entry=server_entry)
+    root_key = "servers" if is_vscode else "mcpServers"
+    entry_to_write = dict(server_entry)
+    if is_vscode:
+        entry_to_write.setdefault("type", "stdio")
+
+    servers = data.setdefault(root_key, {})
     if not isinstance(servers, dict):
         servers = {}
-        data["mcpServers"] = servers
-    servers[server_key] = server_entry
+        data[root_key] = servers
+    servers[server_key] = entry_to_write
     tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(target_path)
@@ -330,7 +404,7 @@ def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-ha
         servers = doc.get("mcp_servers")
         if not isinstance(servers, dict) or server_key not in servers:
             return False
-        shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+        _backup_mcp_file(target_path)
         del servers[server_key]
         tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
         tmp.write_text(tomlkit.dumps(doc), encoding="utf-8")
@@ -340,14 +414,17 @@ def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-ha
     stripped = raw_text.strip()
     if not stripped:
         return False
-    parsed = json.loads(stripped)
-    if not isinstance(parsed, dict):
+    parsed = _parse_json_config_strict(target_path, stripped)
+    removed_any = False
+    for root_key in ("mcpServers", "servers"):
+        servers = parsed.get(root_key)
+        if isinstance(servers, dict) and server_key in servers:
+            if not removed_any:
+                _backup_mcp_file(target_path)
+            del servers[server_key]
+            removed_any = True
+    if not removed_any:
         return False
-    servers = parsed.get("mcpServers")
-    if not isinstance(servers, dict) or server_key not in servers:
-        return False
-    shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
-    del servers[server_key]
     tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
     tmp.write_text(json.dumps(parsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(target_path)
@@ -370,41 +447,42 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     base_entry = _build_mcp_server_entry(cfg, include_cwd=False)
     cwd_entry = _build_mcp_server_entry(cfg, include_cwd=True)
 
-    agy_json = json.dumps({"mcpServers": {"portable-doc-harness": base_entry}}, ensure_ascii=False, indent=2)
-    cursor_json = json.dumps({"mcpServers": {"portable-doc-harness": cwd_entry}}, ensure_ascii=False, indent=2)
-    vscode_json = json.dumps(
-        {
-            "servers": {
-                "portable-doc-harness": {
-                    "type": "stdio",
-                    "command": py_bin,
-                    "args": ["-m", "src.mcp_server"],
-                    "cwd": root_str,
-                    "env": base_entry["env"],
+    agy_json = json.dumps({"mcpServers": {"portable-doc-harness": base_entry}}, ensure_ascii=False, indent=2) + "\n"
+    cursor_json = json.dumps({"mcpServers": {"portable-doc-harness": cwd_entry}}, ensure_ascii=False, indent=2) + "\n"
+    vscode_json = (
+        json.dumps(
+            {
+                "servers": {
+                    "portable-doc-harness": {
+                        "type": "stdio",
+                        "command": py_bin,
+                        "args": ["-m", "src.mcp_server"],
+                        "cwd": root_str,
+                        "env": base_entry["env"],
+                    }
                 }
-            }
-        },
-        ensure_ascii=False,
-        indent=2,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
     )
 
-    (out_dir / "antigravity_mcp.json").write_text(agy_json + "\n", encoding="utf-8")
-    (out_dir / "claude_desktop_mcp.json").write_text(agy_json + "\n", encoding="utf-8")
-    (out_dir / "cursor_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
-    (out_dir / "windsurf_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
-    (out_dir / "codex_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    _write_text_if_changed(out_dir / "antigravity_mcp.json", agy_json)
+    _write_text_if_changed(out_dir / "claude_desktop_mcp.json", agy_json)
+    _write_text_if_changed(out_dir / "cursor_mcp.json", cursor_json)
+    _write_text_if_changed(out_dir / "windsurf_mcp.json", cursor_json)
+    _write_text_if_changed(out_dir / "codex_mcp.json", cursor_json)
     codex_doc = tomlkit.document()
     codex_doc["mcp_servers"] = tomlkit.table()
     codex_doc["mcp_servers"]["portable-doc-harness"] = _toml_server_table(cwd_entry)
-    (out_dir / "codex_config.toml").write_text(tomlkit.dumps(codex_doc), encoding="utf-8")
-    (out_dir / "vscode_mcp.json").write_text(vscode_json + "\n", encoding="utf-8")
+    _write_text_if_changed(out_dir / "codex_config.toml", tomlkit.dumps(codex_doc))
+    _write_text_if_changed(out_dir / "vscode_mcp.json", vscode_json)
 
     # Project-scoped MCP configs (auto-discovered when opening the workspace)
-    (cfg.root_dir / ".mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
-    (cfg.root_dir / ".cursor").mkdir(parents=True, exist_ok=True)
-    (cfg.root_dir / ".cursor" / "mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
-    (cfg.root_dir / ".vscode").mkdir(parents=True, exist_ok=True)
-    (cfg.root_dir / ".vscode" / "mcp.json").write_text(vscode_json + "\n", encoding="utf-8")
+    _write_text_if_changed(cfg.root_dir / ".mcp.json", cursor_json)
+    _write_text_if_changed(cfg.root_dir / ".cursor" / "mcp.json", cursor_json)
+    _write_text_if_changed(cfg.root_dir / ".vscode" / "mcp.json", vscode_json)
 
     claude_cmd_bash = (
         f'claude mcp add -e PYTHONUTF8=1 -e PYTHONPATH="{root_str}" '
@@ -417,23 +495,24 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f'-e LITEPARSE_MODEL_DIR="{ocria_str}" portable-doc-harness -- '
         f'"{py_bin}" -m src.mcp_server'
     )
-    (out_dir / "claude_code_command.txt").write_text(
+    _write_text_if_changed(
+        out_dir / "claude_code_command.txt",
         "# macOS / Linux (bash/zsh):\n"
         f'cd "{root_str}" && {claude_cmd_bash}\n\n'
         "# Windows (PowerShell):\n"
         f"{claude_cmd_ps}\n",
-        encoding="utf-8",
     )
-    (out_dir / "PASTE_TO_AGENT_PROMPT.txt").write_text(
+    _write_text_if_changed(
+        out_dir / "PASTE_TO_AGENT_PROMPT.txt",
         f"Connect the local DocVault archive (`portable-doc-harness`) via MCP and inspect readiness.\n"
         f"OS: {platform.system()} ({platform.machine()}) | Workspace: {root_str}\n"
         f"1. Read instructions: {cfg.root_dir / 'AGENTS.md'} (or CLAUDE.md / GEMINI.md / .agents/skills/docvault-mcp/SKILL.md)\n"
         f'2. Verify setup: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
         f"3. Call get_harness_status() (auto-opens the Web UI when auto_open_ui=true), scan_inboxes_now(), get_daily_brief(detail='compact'), get_review_queue().\n"
         f"4. Use open_web_ui(doc_id=..., page_num=...) to jump to any cited document page.\n",
-        encoding="utf-8",
     )
-    (out_dir / "CONNECT_HERE.md").write_text(
+    _write_text_if_changed(
+        out_dir / "CONNECT_HERE.md",
         f"# Connecting External AI Agents & IDEs to DocVault\n\n"
         f"- **Workspace:** `{root_str}`\n"
         f"- **Detected OS / Python:** `{platform.system()} ({platform.machine()})` -> `{py_bin}`\n"
@@ -446,6 +525,7 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f'"{py_bin}" setup.py --register-mcp claude-code\n'
         f'"{py_bin}" setup.py --register-mcp codex\n'
         f'"{py_bin}" setup.py --register-mcp windsurf\n'
+        f'"{py_bin}" setup.py --register-mcp vscode\n'
         f"```\n\n"
         f"## Desktop Shortcut & Auto-Open UI\n\n"
         f"- **Auto-open UI on first chat message:** Enabled by default (`[ui].auto_open_ui = true` in `config.toml` with 30-min cooldown); also callable anytime via `open_web_ui()`.\n"
@@ -454,7 +534,6 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f"- **Open User Files (unencrypted):** `data/archive/` and `data/originals/`\n"
         f"- **Encrypted Analytical Core (AES-256-GCM):** `data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`\n"
         f"- **Web UI:** `http://127.0.0.1:8765` (start with `./start.sh` on macOS/Linux or `start.bat` on Windows)\n",
-        encoding="utf-8",
     )
     return out_dir
 
@@ -503,6 +582,29 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
             reranker_ok = False
             warnings.append(f"Reranker warning: {exc}")
 
+    sqlite_vec_ok = False
+    sqlite_vec_note = ""
+    try:
+        import sqlite_vec
+
+        vec_conn = sqlite3.connect(":memory:")
+        try:
+            if not hasattr(vec_conn, "enable_load_extension"):
+                raise RuntimeError("sqlite3.Connection.enable_load_extension is not supported")
+            vec_conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(vec_conn)
+                vec_row = vec_conn.execute("SELECT vec_version()").fetchone()
+                sqlite_vec_ok = True
+                sqlite_vec_note = str(vec_row[0]) if vec_row else "ok"
+            finally:
+                vec_conn.enable_load_extension(False)
+        finally:
+            vec_conn.close()
+    except Exception as exc:
+        sqlite_vec_note = str(exc)
+        errors.append(f"sqlite-vec extension check failed: {exc}")
+
     stats: dict[str, Any] = {}
     integrity: dict[str, Any] = {"ok": False}
     vault_locked = False
@@ -540,6 +642,16 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
         _CFG_ROOT / "frontend" / "dist" / "index.html"
     ).is_file()
 
+    from .hardware import detect_hardware, get_compute_plan, get_resource_guard
+
+    hw = detect_hardware()
+    plan = get_compute_plan(cfg)
+    guard_status = get_resource_guard().status()
+    if hw.gpu_detected_without_runtime:
+        warnings.append(
+            f"GPU detected ({hw.gpu_name}, {hw.vram_total_mb} MB) without GPU ONNX runtime. Run: python setup.py --install-gpu"
+        )
+
     return {
         "ok": len(errors) == 0 and (vault_locked or bool(integrity.get("ok"))),
         "errors": errors,
@@ -552,6 +664,8 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
         "ocria_runtime_note": arch_note,
         "embedder_dim": emb_dim,
         "reranker_ok": reranker_ok,
+        "sqlite_vec_ok": sqlite_vec_ok,
+        "sqlite_vec_note": sqlite_vec_note,
         "vault_encrypted": bool(cfg.encrypt_vault),
         "vault_locked": vault_locked,
         "cloud_sync_warning": cloud_warning,
@@ -560,6 +674,106 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
         "mcp_config_ok": mcp_ok,
         "project_mcp_ok": (cfg.root_dir / ".mcp.json").is_file(),
         "frontend_dist_ok": fe_dist_ok,
+        "hardware": hw.to_dict(),
+        "compute_plan": plan.to_dict(),
+        "guard_status": guard_status,
+    }
+
+
+def _pip_install_args(py_bin: str, packages: list[str], *, uninstall: list[str] | None = None) -> tuple[bool, str]:
+    uv_bin = shutil.which("uv")
+    cmds: list[list[str]] = []
+    if uninstall:
+        if uv_bin:
+            cmds.append([uv_bin, "pip", "uninstall", "-p", py_bin, *uninstall])
+        else:
+            cmds.append([py_bin, "-m", "pip", "uninstall", "-y", *uninstall])
+    if uv_bin:
+        cmds.append([uv_bin, "pip", "install", "-p", py_bin, *packages])
+    else:
+        cmds.append([py_bin, "-m", "pip", "install", *packages])
+    out_parts: list[str] = []
+    for cmd in cmds:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=240,
+            check=False,
+        )
+        out_parts.append(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip())
+        if proc.returncode != 0 and cmd is cmds[-1]:
+            return False, "\n".join(p for p in out_parts if p)
+    return True, "\n".join(p for p in out_parts if p)
+
+
+def _check_ort_provider_subprocess(py_bin: str, provider_name: str) -> bool:
+    code = (
+        "import onnxruntime as ort; "
+        f"raise SystemExit(0 if {provider_name!r} in ort.get_available_providers() else 1)"
+    )
+    proc = subprocess.run(
+        [py_bin, "-c", code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def install_gpu_runtime(cfg: HarnessConfig, *, offline: bool = False) -> dict[str, Any]:
+    """Install matching onnxruntime-gpu / onnxruntime-directml on Windows/Linux with safe CPU rollback."""
+    from .hardware import detect_hardware
+
+    hw = detect_hardware(force_refresh=True)
+    if hw.is_mac:
+        return {"ok": True, "action": "skipped_macos", "reason": "macOS uses CPU-max profile", "hardware": hw.to_dict()}
+    if hw.gpu_runtime_available:
+        return {"ok": True, "action": "already_installed", "provider": hw.gpu_provider, "hardware": hw.to_dict()}
+    if offline:
+        return {"ok": True, "action": "skipped_offline", "hardware": hw.to_dict()}
+    if not hw.gpu_detected or hw.vram_total_mb < 2048:
+        return {"ok": True, "action": "no_discrete_gpu", "hardware": hw.to_dict()}
+
+    py_bin = _venv_python(cfg.root_dir)
+    sys_name = platform.system().lower()
+    candidates: list[tuple[str, str, list[str]]] = []
+    if hw.gpu_vendor == "nvidia":
+        candidates.append(("onnxruntime-gpu", "CUDAExecutionProvider", ["onnxruntime", "onnxruntime-directml"]))
+        if sys_name == "windows":
+            candidates.append(("onnxruntime-directml", "DmlExecutionProvider", ["onnxruntime", "onnxruntime-gpu"]))
+    elif sys_name == "windows" and hw.gpu_vendor in {"amd", "intel"}:
+        candidates.append(("onnxruntime-directml", "DmlExecutionProvider", ["onnxruntime", "onnxruntime-gpu"]))
+    else:
+        return {"ok": True, "action": "unsupported_gpu_vendor", "vendor": hw.gpu_vendor, "hardware": hw.to_dict()}
+
+    errors: list[str] = []
+    for pkg, expected_provider, conflicts in candidates:
+        ok, msg = _pip_install_args(py_bin, [pkg], uninstall=conflicts)
+        if ok and _check_ort_provider_subprocess(py_bin, expected_provider):
+            hw_after = detect_hardware(force_refresh=True)
+            return {
+                "ok": True,
+                "action": "installed",
+                "package": pkg,
+                "provider": expected_provider,
+                "hardware": hw_after.to_dict(),
+            }
+        errors.append(f"{pkg}: {msg or f'{expected_provider} unavailable after install'}")
+
+    # Roll back cleanly to CPU onnxruntime so DocVault always works reliably
+    _pip_install_args(py_bin, ["onnxruntime"], uninstall=["onnxruntime-gpu", "onnxruntime-directml"])
+    hw_final = detect_hardware(force_refresh=True)
+    return {
+        "ok": False,
+        "action": "fallback_cpu",
+        "errors": errors,
+        "hardware": hw_final.to_dict(),
     }
 
 
@@ -624,11 +838,12 @@ def prepare_portable_bundle(cfg: HarnessConfig, *, offline: bool = True) -> dict
 
 def _install_updated_deps(root_dir: Path) -> tuple[bool, str]:
     py_bin = _venv_python(root_dir)
+    pkg_spec = ".[dev]" if importlib.util.find_spec("pytest") is not None else "."
     uv_bin = shutil.which("uv")
     if uv_bin:
-        cmd = [uv_bin, "pip", "install", "-p", py_bin, "-e", ".[dev]"]
+        cmd = [uv_bin, "pip", "install", "-p", py_bin, "-e", pkg_spec]
     else:
-        cmd = [py_bin, "-m", "pip", "install", "-e", ".[dev]"]
+        cmd = [py_bin, "-m", "pip", "install", "-e", pkg_spec]
     proc = subprocess.run(
         cmd,
         cwd=str(root_dir),
@@ -685,6 +900,7 @@ def main() -> None:
     ap.add_argument("--reconcile", action="store_true")
     ap.add_argument("--prepare-portable", action="store_true")
     ap.add_argument("--post-update", action="store_true")
+    ap.add_argument("--install-deps", action="store_true", help="Reinstall Python dependencies during --post-update")
     ap.add_argument("--restore-backup", type=str, default="")
     ap.add_argument("--check-update", action="store_true")
     ap.add_argument("--apply-update", action="store_true")
@@ -692,6 +908,8 @@ def main() -> None:
     ap.add_argument("--create-shortcut", action="store_true", help="Create branded DocVault Desktop shortcut")
     ap.add_argument("--shortcut-mode", choices=("smart", "url"), default="smart", help="Desktop shortcut launch mode")
     ap.add_argument("--no-shortcut", action="store_true", help="Skip creating Desktop shortcut during install")
+    ap.add_argument("--install-gpu", action="store_true", help="Install matching GPU ONNX runtime (Windows/Linux) with CPU rollback")
+    ap.add_argument("--no-gpu", action="store_true", help="Skip GPU ONNX runtime auto-install")
     ap.add_argument("--lang", choices=sorted([*SUPPORTED_LOCALES, "auto"]), default="", help="UI/CLI language")
     args = ap.parse_args()
 
@@ -703,7 +921,7 @@ def main() -> None:
     cfg.ensure_directories()
 
     if args.post_update:
-        res = run_post_update(cfg, install_deps=False)
+        res = run_post_update(cfg, install_deps=bool(args.install_deps))
         _print(json.dumps(res, ensure_ascii=False, indent=2))
         if not res.get("ok"):
             sys.exit(1)
@@ -751,7 +969,12 @@ def main() -> None:
     if args.register_mcp:
         generate_mcp_configs(cfg)
         target = client_mcp_paths()[args.register_mcp]
-        entry = _build_mcp_server_entry(cfg, include_cwd=(args.register_mcp in {"cursor", "windsurf", "codex"}))
+        entry = _build_mcp_server_entry(
+            cfg,
+            include_cwd=(args.register_mcp in {"cursor", "windsurf", "codex", "vscode"}),
+        )
+        if args.register_mcp == "vscode":
+            entry["type"] = "stdio"
         register_mcp_in_file(target, entry)
         _print(f"OK: MCP зарегистрирован в {target}")
         return
@@ -765,6 +988,11 @@ def main() -> None:
 
     if args.doctor:
         _print(json.dumps(run_doctor(cfg), ensure_ascii=False, indent=2))
+        return
+
+    if args.install_gpu:
+        res = install_gpu_runtime(cfg, offline=bool(args.offline))
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
     if args.sync:
@@ -801,6 +1029,15 @@ def main() -> None:
         _print(json.dumps({"ok": bool(ok), "cache_dir": str(cfg.reranker_cache_dir)}, ensure_ascii=False))
         return
 
+    if args.verify and not args.non_interactive:
+        if args.mcp_configs:
+            generate_mcp_configs(cfg)
+        rep = verify_installation(cfg)
+        _print(json.dumps(rep, ensure_ascii=False, indent=2))
+        if not rep["ok"]:
+            sys.exit(1)
+        return
+
     if args.mcp_configs and not (args.non_interactive or args.verify):
         out_dir = generate_mcp_configs(cfg)
         _print(f"OK: MCP-конфиги обновлены в {out_dir}")
@@ -808,7 +1045,13 @@ def main() -> None:
 
     _pull_ocria_nano(cfg.ocria_cache_dir, offline=args.offline)
     _pull_embedder(cfg.embedding_model_name, cfg.embedder_cache_dir, offline=args.offline)
-    _pull_reranker(cfg, offline=args.offline)
+    try:
+        if not _pull_reranker(cfg, offline=args.offline):
+            _print(
+                f"[WARN] Optional reranker weights unavailable in {cfg.reranker_cache_dir}; continuing without reranker."
+            )
+    except Exception as exc:
+        _print(f"[WARN] Reranker setup skipped ({exc}); continuing without reranker.")
 
     rt_db = resolve_runtime_db_path(cfg)
     db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)

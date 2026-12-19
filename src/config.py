@@ -8,9 +8,11 @@ import os
 import re
 import shutil
 import sys
+import threading
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -194,38 +196,52 @@ _SENSITIVE_FILENAMES = {
     "mcp_config.json",
     "credentials.json",
     "secrets.json",
+    "claude_desktop_config.json",
 }
+_SENSITIVE_HOME_REL_SUFFIXES = (".claude.json", ".cursor/mcp.json", ".codex/config.toml")
 _SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx"}
-_SENSITIVE_PREFIXES = ("/etc", "/private/etc", "/var/db", "/system", "c:\\windows\\system32")
+_SENSITIVE_PREFIXES = ("/etc", "/private/etc", "/var/db", "/system", "/proc", "/sys", "/root", "c:\\windows\\system32")
 
 
 def check_sensitive_system_path(path: Path, cfg: Any = None, *, for_watched_dir: bool = False) -> str | None:
     """Block sensitive system/credential paths, symlinks, and internal DocVault directories."""
+    expanded = path.expanduser()
     try:
-        if path.is_symlink():
+        if expanded.is_symlink():
             return "Symlink paths are blocked by security policy"
+        cur = Path(expanded.anchor) if expanded.is_absolute() else Path(".")
+        start_idx = 1 if expanded.is_absolute() and expanded.parts else 0
+        for part in expanded.parts[start_idx:]:
+            cur = cur / part
+            # On macOS, /tmp -> private/tmp and /var -> private/var are OS root symlinks along normal temp paths
+            if sys.platform == "darwin" and cur != expanded and str(cur) in {"/tmp", "/var"}:
+                continue
+            if cur.is_symlink():
+                return "Symlink paths are blocked by security policy"
     except OSError:
         pass
     try:
-        resolved = path.expanduser().resolve()
+        resolved = expanded.resolve()
     except Exception:
-        resolved = path
+        resolved = expanded
 
     if cfg is not None:
         internal_data = (cfg.root_dir / "data").resolve()
         if resolved.is_relative_to(internal_data):
             return "Blocked direct access to internal DocVault data/ directory"
+        cfg_root = cfg.root_dir.resolve()
+        if not for_watched_dir and resolved in {(cfg_root / "config.toml").resolve(), cfg.config_path.resolve()}:
+            return "Blocked direct access to DocVault config.toml"
         if for_watched_dir:
-            root_res = cfg.root_dir.resolve()
-            if resolved == root_res or root_res.is_relative_to(resolved):
+            if resolved == cfg_root or cfg_root.is_relative_to(resolved):
                 return "Cannot watch DocVault root directory or its ancestor"
             for ex in getattr(cfg, "all_inbox_dirs", []):
                 if resolved == ex.resolve():
                     return "Inbox directory is already monitored automatically"
 
-    raw_lower = str(path).replace("\\", "/").lower()
+    raw_lower = str(expanded).replace("\\", "/").lower()
     res_lower = str(resolved).replace("\\", "/").lower()
-    parts_lower = {p.lower() for p in (*path.parts, *resolved.parts)}
+    parts_lower = {p.lower() for p in (*expanded.parts, *resolved.parts)}
     hit_dir = parts_lower & _SENSITIVE_DIR_PARTS
     if hit_dir:
         return f"Blocked sensitive directory ({sorted(hit_dir)[0]})"
@@ -242,6 +258,13 @@ def check_sensitive_system_path(path: Path, cfg: Any = None, *, for_watched_dir:
         fname = resolved.name.lower()
         if fname == ".env" or fname.startswith(".env.") or fname in _SENSITIVE_FILENAMES or resolved.suffix.lower() in _SENSITIVE_SUFFIXES:
             return f"Blocked sensitive/credential file ({resolved.name})"
+        try:
+            home_res = Path.home().resolve()
+        except Exception:
+            home_res = None
+        for rel_suf in _SENSITIVE_HOME_REL_SUFFIXES:
+            if (home_res is not None and resolved == (home_res / rel_suf).resolve()) or raw_lower.endswith("/" + rel_suf) or res_lower.endswith("/" + rel_suf):
+                return f"Blocked sensitive/credential file ({rel_suf})"
     if "/keychain" in raw_lower or "/keychain" in res_lower:
         return "Blocked system keychain path"
     return None
@@ -274,6 +297,29 @@ def _sync_toml_doc(doc: Any, data: dict[str, Any]) -> None:
             del doc[k]
 
 
+_CONFIG_CACHE_LOCK = threading.RLock()
+_CONFIG_CACHE: dict[tuple[str, int, int], "HarnessConfig"] = {}
+
+
+def invalidate_config_cache(config_path: Path | None = None) -> None:
+    """Clear cached HarnessConfig entries (all paths or a specific config path)."""
+    with _CONFIG_CACHE_LOCK:
+        if config_path is None:
+            _CONFIG_CACHE.clear()
+            return
+        target = str(config_path.resolve())
+        for key in [k for k in _CONFIG_CACHE if k[0] == target]:
+            _CONFIG_CACHE.pop(key, None)
+
+
+@lru_cache(maxsize=1024)
+def _compile_sorting_rule(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return None
+
+
 @dataclass
 class HarnessConfig:
     """Runtime configuration backed by config.toml + config.default.toml."""
@@ -281,6 +327,32 @@ class HarnessConfig:
     raw: dict[str, Any]
     config_path: Path = DEFAULT_CONFIG_PATH
     root_dir: Path = ROOT_DIR
+
+    @classmethod
+    def load_cached(cls, config_path: Path | None = None) -> "HarnessConfig":
+        """Load configuration with thread-safe mtime_ns/size caching."""
+        cfg_path = (config_path or DEFAULT_CONFIG_PATH).resolve()
+        try:
+            st = cfg_path.stat()
+            cache_key = (str(cfg_path), int(st.st_mtime_ns), int(st.st_size))
+            with _CONFIG_CACHE_LOCK:
+                cached = _CONFIG_CACHE.get(cache_key)
+                if cached is not None:
+                    return cls(raw=copy.deepcopy(cached.raw), config_path=cached.config_path, root_dir=cached.root_dir)
+        except OSError:
+            cache_key = None
+
+        inst = cls.load(cfg_path)
+        try:
+            st = cfg_path.stat()
+            cache_key = (str(cfg_path), int(st.st_mtime_ns), int(st.st_size))
+            with _CONFIG_CACHE_LOCK:
+                if len(_CONFIG_CACHE) >= 32:
+                    _CONFIG_CACHE.clear()
+                _CONFIG_CACHE[cache_key] = cls(raw=copy.deepcopy(inst.raw), config_path=inst.config_path, root_dir=inst.root_dir)
+        except OSError:
+            pass
+        return inst
 
     @classmethod
     def load(cls, path: Path | None = None) -> "HarnessConfig":
@@ -306,9 +378,14 @@ class HarnessConfig:
             raw = tomllib.load(fh)
 
         if defaults:
+            perf_had_profile = isinstance(raw.get("performance"), dict) and "profile" in raw.get("performance", {})
+            cur_ver = int(raw.get("config_version") or 0)
             _deep_merge_defaults(raw, defaults)
             def_ver = int(defaults.get("config_version") or 0)
-            cur_ver = int(raw.get("config_version") or 0)
+            if cur_ver < 6 and not perf_had_profile:
+                perf_tbl = raw.setdefault("performance", {})
+                if isinstance(perf_tbl, dict) and perf_tbl.get("ingest_sequential") is True:
+                    perf_tbl["ingest_sequential"] = False
             if def_ver > cur_ver:
                 raw["config_version"] = def_ver
             # Clean deprecated local_only security keys if migrating from v1/v2
@@ -339,20 +416,31 @@ class HarnessConfig:
         return cls(raw=raw, config_path=cfg_path, root_dir=root_dir)
 
     def save(self) -> None:
+        from .crypto_vault import vault_file_lock
+
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.config_path.with_name(f"{self.config_path.name}.{os.getpid()}.tmp")
-        if tomlkit is not None and self.config_path.is_file():
+        lock_path = self.config_path.with_name(f".{self.config_path.name}.lock")
+        tmp_path = self.config_path.with_name(
+            f"{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        with vault_file_lock(lock_path, timeout=30.0):
             try:
-                doc = tomlkit.parse(self.config_path.read_text(encoding="utf-8"))
-                _sync_toml_doc(doc, self.raw)
-                tmp_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+                if tomlkit is not None and self.config_path.is_file():
+                    try:
+                        doc = tomlkit.parse(self.config_path.read_text(encoding="utf-8"))
+                        _sync_toml_doc(doc, self.raw)
+                        tmp_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+                        os.replace(tmp_path, self.config_path)
+                        invalidate_config_cache(self.config_path)
+                        return
+                    except Exception:
+                        tmp_path.unlink(missing_ok=True)
+                with tmp_path.open("wb") as fh:
+                    tomli_w.dump(self.raw, fh)
                 os.replace(tmp_path, self.config_path)
-                return
-            except Exception:
+                invalidate_config_cache(self.config_path)
+            finally:
                 tmp_path.unlink(missing_ok=True)
-        with tmp_path.open("wb") as fh:
-            tomli_w.dump(self.raw, fh)
-        os.replace(tmp_path, self.config_path)
 
     def path(self, key: str) -> Path:
         return resolve_path(self.raw["paths"][key], self.root_dir)
@@ -503,13 +591,13 @@ class HarnessConfig:
                 continue
             score = 0
             for pat in patterns:
-                try:
-                    if re.search(pat, fn_lower, re.IGNORECASE):
-                        score += 2
-                    if re.search(pat, body_lower, re.IGNORECASE):
-                        score += 1
-                except re.error:
+                comp = _compile_sorting_rule(pat)
+                if comp is None:
                     continue
+                if comp.search(fn_lower):
+                    score += 2
+                if comp.search(body_lower):
+                    score += 1
             if score > 0:
                 depth_bonus = max(0, topic.count("/"))
                 score += depth_bonus
@@ -566,7 +654,7 @@ class HarnessConfig:
 
     @property
     def reranker_enabled(self) -> bool:
-        return bool(self.raw.get("reranker", {}).get("enabled", False))
+        return bool(self.raw.get("reranker", {}).get("enabled", True))
 
     @property
     def reranker_backend(self) -> str:
@@ -606,8 +694,105 @@ class HarnessConfig:
         return float(self.raw.get("performance", {}).get("model_idle_ttl_sec", 180))
 
     @property
+    def performance_profile(self) -> str:
+        val = str(self.raw.get("performance", {}).get("profile", "auto") or "auto").strip().lower()
+        return val if val in {"auto", "max", "balanced", "eco"} else "auto"
+
+    @property
+    def performance_device(self) -> str:
+        val = str(self.raw.get("performance", {}).get("device", "auto") or "auto").strip().lower()
+        return val if val in {"auto", "cpu", "gpu"} else "auto"
+
+    @property
     def ingest_sequential(self) -> bool:
-        return bool(self.raw.get("performance", {}).get("ingest_sequential", True))
+        return bool(self.raw.get("performance", {}).get("ingest_sequential", False))
+
+    @property
+    def max_workers(self) -> int:
+        return max(0, int(self.raw.get("performance", {}).get("max_workers", 0) or 0))
+
+    @property
+    def ocr_workers(self) -> int:
+        return max(0, int(self.raw.get("performance", {}).get("ocr_workers", 0) or 0))
+
+    @property
+    def ocr_pool_size(self) -> int:
+        return int(self.raw.get("performance", {}).get("ocr_pool_size", 0) or 0)
+
+    @property
+    def onnx_threads(self) -> int:
+        return max(0, int(self.raw.get("performance", {}).get("onnx_threads", 0) or 0))
+
+    @property
+    def embed_batch_size(self) -> int:
+        return max(0, int(self.raw.get("performance", {}).get("embed_batch_size", 0) or 0))
+
+    @property
+    def rerank_batch_size(self) -> int:
+        return max(0, int(self.raw.get("performance", {}).get("rerank_batch_size", 0) or 0))
+
+    @property
+    def vram_limit_ratio(self) -> float:
+        return float(self.raw.get("performance", {}).get("vram_limit_ratio", 0.0) or 0.0)
+
+    @property
+    def min_free_ram_mb(self) -> int:
+        return max(128, int(self.raw.get("performance", {}).get("min_free_ram_mb", 1536) or 1536))
+
+    @property
+    def large_file_mb(self) -> int:
+        return max(5, int(self.raw.get("performance", {}).get("large_file_mb", 25) or 25))
+
+    @property
+    def parse_timeout_sec(self) -> int:
+        return max(15, int(self.raw.get("performance", {}).get("parse_timeout_sec", 180) or 180))
+
+    @property
+    def gpu_oom_fallback(self) -> bool:
+        return bool(self.raw.get("performance", {}).get("gpu_oom_fallback", True))
+
+    def set_performance_settings(
+        self,
+        *,
+        profile: str | None = None,
+        device: str | None = None,
+        ingest_sequential: bool | None = None,
+        max_workers: int | None = None,
+        parse_timeout_sec: int | None = None,
+        min_free_ram_mb: int | None = None,
+        gpu_oom_fallback: bool | None = None,
+    ) -> dict[str, Any]:
+        perf_tbl = self.raw.setdefault("performance", {})
+        if profile is not None:
+            p = str(profile).strip().lower()
+            if p not in {"auto", "max", "balanced", "eco"}:
+                raise ValueError(f"Invalid performance profile: {profile!r}")
+            perf_tbl["profile"] = p
+        if device is not None:
+            d = str(device).strip().lower()
+            if d not in {"auto", "cpu", "gpu"}:
+                raise ValueError(f"Invalid performance device: {device!r}")
+            perf_tbl["device"] = d
+        if ingest_sequential is not None:
+            perf_tbl["ingest_sequential"] = bool(ingest_sequential)
+        if max_workers is not None:
+            perf_tbl["max_workers"] = max(0, min(32, int(max_workers)))
+        if parse_timeout_sec is not None:
+            perf_tbl["parse_timeout_sec"] = max(15, min(3600, int(parse_timeout_sec)))
+        if min_free_ram_mb is not None:
+            perf_tbl["min_free_ram_mb"] = max(128, min(65536, int(min_free_ram_mb)))
+        if gpu_oom_fallback is not None:
+            perf_tbl["gpu_oom_fallback"] = bool(gpu_oom_fallback)
+        self.save()
+        return {
+            "profile": self.performance_profile,
+            "device": self.performance_device,
+            "ingest_sequential": self.ingest_sequential,
+            "max_workers": self.max_workers,
+            "parse_timeout_sec": self.parse_timeout_sec,
+            "min_free_ram_mb": self.min_free_ram_mb,
+            "gpu_oom_fallback": self.gpu_oom_fallback,
+        }
 
     @property
     def chunk_max_chars(self) -> int:
@@ -640,6 +825,48 @@ class HarnessConfig:
     @property
     def embedding_dimensions(self) -> int:
         return int(self.raw.get("embeddings", {}).get("dimensions", 384))
+
+    @property
+    def embed_signature(self) -> str:
+        return f"{self.embedding_model_name}:{self.embedding_dimensions}"
+
+    @property
+    def updates_auto_check(self) -> bool:
+        return bool(self.raw.get("updates", {}).get("auto_check", True))
+
+    @property
+    def updates_check_interval_hours(self) -> int:
+        try:
+            return max(1, min(168, int(self.raw.get("updates", {}).get("check_interval_hours", 24))))
+        except Exception:
+            return 24
+
+    @property
+    def updates_auto_apply_lightweight(self) -> bool:
+        return bool(self.raw.get("updates", {}).get("auto_apply_lightweight_upgrades", False))
+
+    @property
+    def preserve_structure_on_reparse(self) -> bool:
+        return bool(self.raw.get("updates", {}).get("preserve_structure_on_reparse", True))
+
+    def set_update_settings(
+        self,
+        *,
+        auto_check: bool | None = None,
+        check_interval_hours: int | None = None,
+        auto_apply_lightweight_upgrades: bool | None = None,
+        preserve_structure_on_reparse: bool | None = None,
+    ) -> None:
+        upd_tbl = self.raw.setdefault("updates", {})
+        if auto_check is not None:
+            upd_tbl["auto_check"] = bool(auto_check)
+        if check_interval_hours is not None:
+            upd_tbl["check_interval_hours"] = max(1, min(168, int(check_interval_hours)))
+        if auto_apply_lightweight_upgrades is not None:
+            upd_tbl["auto_apply_lightweight_upgrades"] = bool(auto_apply_lightweight_upgrades)
+        if preserve_structure_on_reparse is not None:
+            upd_tbl["preserve_structure_on_reparse"] = bool(preserve_structure_on_reparse)
+        self.save()
 
     @property
     def ui_language(self) -> str:
@@ -687,6 +914,34 @@ class HarnessConfig:
         }
 
     @property
+    def auto_watch_archive(self) -> bool:
+        return bool(self.raw.get("watched", {}).get("auto_watch_archive", True))
+
+    @property
+    def fallback_scan_interval_sec(self) -> int:
+        try:
+            return max(5, min(3600, int(self.raw.get("watched", {}).get("fallback_scan_interval_sec", 30))))
+        except Exception:
+            return 30
+
+    def set_watched_settings(
+        self,
+        *,
+        auto_watch_archive: bool | None = None,
+        fallback_scan_interval_sec: int | None = None,
+    ) -> dict[str, Any]:
+        wt = self.raw.setdefault("watched", {})
+        if auto_watch_archive is not None:
+            wt["auto_watch_archive"] = bool(auto_watch_archive)
+        if fallback_scan_interval_sec is not None:
+            wt["fallback_scan_interval_sec"] = max(5, min(3600, int(fallback_scan_interval_sec)))
+        self.save()
+        return {
+            "auto_watch_archive": self.auto_watch_archive,
+            "fallback_scan_interval_sec": self.fallback_scan_interval_sec,
+        }
+
+    @property
     def watched_folders(self) -> list[dict[str, Any]]:
         raw_rules = self.raw.get("watched", {}).get("rules", [])
         if not isinstance(raw_rules, list):
@@ -706,6 +961,7 @@ class HarnessConfig:
                     "target_topic": str(item.get("target_topic") or "").strip(),
                     "mode": "move" if mode == "move" else "copy",
                     "recursive": bool(item.get("recursive", True)),
+                    "preserve_subfolders": bool(item.get("preserve_subfolders", False)),
                     "enabled": bool(item.get("enabled", True)),
                 }
             )
@@ -724,6 +980,7 @@ class HarnessConfig:
                     "target_topic": str(item.get("target_topic") or "").strip(),
                     "mode": "move" if str(item.get("mode") or "").lower() == "move" else "copy",
                     "recursive": bool(item.get("recursive", True)),
+                    "preserve_subfolders": bool(item.get("preserve_subfolders", False)),
                     "enabled": bool(item.get("enabled", True)),
                 }
             )
@@ -834,6 +1091,93 @@ class HarnessConfig:
         self.save()
         return list(defaults)
 
+    def validate(self, *, strict: bool = False) -> list[str]:
+        """Validate configuration value types and allowed ranges; returns list of error messages."""
+        errors: list[str] = []
+
+        def _check_num(section: str, key: str, lo: float, hi: float, *, as_int: bool = False) -> float | None:
+            sec = self.raw.get(section)
+            if not isinstance(sec, dict) or key not in sec:
+                return None
+            raw_val = sec[key]
+            if isinstance(raw_val, bool):
+                errors.append(f"{section}.{key} must be numeric, got bool")
+                return None
+            try:
+                num = int(raw_val) if as_int else float(raw_val)
+                if as_int and isinstance(raw_val, float) and not raw_val.is_integer():
+                    errors.append(f"{section}.{key} must be an integer, got {raw_val!r}")
+                    return None
+            except (TypeError, ValueError):
+                errors.append(f"{section}.{key} must be numeric, got {raw_val!r}")
+                return None
+            if not (lo <= num <= hi):
+                errors.append(f"{section}.{key}={num} out of range [{lo}, {hi}]")
+            return float(num)
+
+        _check_num("server", "web_port", 1, 65535, as_int=True)
+        _check_num("server", "watch_interval_sec", 0.2, 3600.0)
+        _check_num("server", "backup_keep_count", 1, 100, as_int=True)
+        _check_num("ocr", "max_pages", 1, 5000, as_int=True)
+        _check_num("ocr", "min_chars_per_page", 0, 10000, as_int=True)
+        _check_num("embeddings", "dimensions", 1, 4096, as_int=True)
+        _check_num("sorting", "semantic_link_threshold", 0.0, 1.0)
+        _check_num("sorting", "semantic_link_top_k", 0, 50, as_int=True)
+        _check_num("sorting", "max_folder_depth", 1, 8, as_int=True)
+        _check_num("sorting", "max_top_level_topics", 5, 200, as_int=True)
+        _check_num("sorting", "max_archive_rel_path_len", 90, 255, as_int=True)
+        _check_num("sorting", "auto_create_drop_subfolders_depth", 0, 8, as_int=True)
+        _check_num("reranker", "candidate_pool", 1, 500, as_int=True)
+        _check_num("ner", "threshold", 0.0, 1.0)
+        _check_num("performance", "model_idle_ttl_sec", 0.0, 86400.0)
+        _check_num("performance", "max_workers", 0, 32, as_int=True)
+        _check_num("performance", "ocr_workers", 0, 64, as_int=True)
+        _check_num("performance", "ocr_pool_size", -1, 16, as_int=True)
+        _check_num("performance", "onnx_threads", 0, 64, as_int=True)
+        _check_num("performance", "embed_batch_size", 0, 1024, as_int=True)
+        _check_num("performance", "rerank_batch_size", 0, 256, as_int=True)
+        _check_num("performance", "vram_limit_ratio", 0.0, 0.95)
+        _check_num("performance", "min_free_ram_mb", 128, 65536, as_int=True)
+        _check_num("performance", "large_file_mb", 5, 4096, as_int=True)
+        _check_num("performance", "parse_timeout_sec", 15, 3600, as_int=True)
+        _check_num("watched", "fallback_scan_interval_sec", 5, 3600, as_int=True)
+        _check_num("ui", "auto_open_ui_cooldown_sec", 0, 86400, as_int=True)
+        _check_num("updates", "check_interval_hours", 1, 168, as_int=True)
+
+        perf_profile = str(self.raw.get("performance", {}).get("profile", "auto")).strip().lower()
+        if perf_profile not in {"auto", "max", "balanced", "eco"}:
+            errors.append(f"performance.profile={perf_profile!r} must be one of auto/max/balanced/eco")
+        perf_device = str(self.raw.get("performance", {}).get("device", "auto")).strip().lower()
+        if perf_device not in {"auto", "cpu", "gpu"}:
+            errors.append(f"performance.device={perf_device!r} must be one of auto/cpu/gpu")
+
+        cmax = _check_num("performance", "chunk_max_chars", 200, 32000, as_int=True)
+        coverlap = _check_num("performance", "chunk_overlap_chars", 0, 31999, as_int=True)
+        eff_max = cmax if cmax is not None else float(self.chunk_max_chars)
+        if coverlap is not None and coverlap >= eff_max:
+            errors.append(f"performance.chunk_overlap_chars ({int(coverlap)}) must be < chunk_max_chars ({int(eff_max)})")
+
+        mode = str(self.raw.get("sorting", {}).get("filename_topic_mode", "leaf")).strip().lower()
+        if mode not in {"leaf", "top", "full"}:
+            errors.append(f"sorting.filename_topic_mode={mode!r} must be one of leaf/top/full")
+
+        cats = self.raw.get("topics", {}).get("categories")
+        if cats is not None and (not isinstance(cats, list) or not any(str(c).strip() for c in cats)):
+            errors.append("topics.categories must be a non-empty list")
+        if not str(self.default_topic or "").strip():
+            errors.append("topics.default_topic must be non-empty")
+
+        for topic, pats in self.sorting_rules.items():
+            for pat in pats:
+                try:
+                    re.compile(pat, re.IGNORECASE)
+                except re.error as exc:
+                    errors.append(f"Invalid sorting rule regex for {topic!r} ({pat!r}): {exc}")
+
+        if strict and errors:
+            raise ValueError("; ".join(errors))
+        return errors
+
     def ensure_directories(self) -> None:
         for key in (
             "inbox_dir",
@@ -863,7 +1207,13 @@ class HarnessConfig:
                 if stale_path.exists():
                     stale_path.unlink(missing_ok=True)
                 guide = extra_dir / guide_name
-                guide.write_text(i18n_t("inbox_guide_text", locale=loc), encoding="utf-8")
+                guide_text = i18n_t("inbox_guide_text", locale=loc)
+                try:
+                    existing_guide = guide.read_text(encoding="utf-8") if guide.is_file() else None
+                except Exception:
+                    existing_guide = None
+                if existing_guide != guide_text:
+                    guide.write_text(guide_text, encoding="utf-8")
 
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.reranker_cache_dir.mkdir(parents=True, exist_ok=True)

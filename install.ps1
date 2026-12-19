@@ -1,7 +1,24 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param(
+    [switch]$Dev,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$SetupArgs = @()
+)
+
+$ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new()
 $env:PYTHONUTF8 = "1"
+
+$InstallDev = $Dev.IsPresent
+$ForwardArgs = @()
+foreach ($a in $SetupArgs) {
+    if ($a -eq "--dev") {
+        $InstallDev = $true
+    } else {
+        $ForwardArgs += $a
+    }
+}
+$InstallSpec = if ($InstallDev) { ".[dev]" } else { "." }
 
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RootDir
@@ -14,13 +31,25 @@ if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe")) -and (Test-Path (
 }
 $PyBin = Join-Path $VenvDir "Scripts\python.exe"
 
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Command,
+        [string]$Description = "Command"
+    )
+    $global:LASTEXITCODE = 0
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Description failed with exit code $LASTEXITCODE"
+    }
+}
+
 function Resolve-SystemPython {
-    foreach ($cmd in @(@("py", "-3.11"), @("py", "-3.12"), @("py", "-3.10"), @("py", "-3"), @("python"))) {
+    foreach ($cmd in @(@("py", "-3.13"), @("py", "-3.12"), @("py", "-3.11"), @("py", "-3"), @("python"))) {
         try {
             $exe = $cmd[0]
             $prefix = @()
             if ($cmd.Count -gt 1) { $prefix = $cmd[1..($cmd.Count - 1)] }
-            $ok = & $exe @prefix -c "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
+            $ok = & $exe @prefix -c "import sqlite3, sys; c = sqlite3.connect(':memory:'); ok = sys.version_info >= (3, 11) and hasattr(c, 'enable_load_extension'); c.close(); print(sys.executable); raise SystemExit(0 if ok else 1)" 2>$null
             if ($LASTEXITCODE -eq 0 -and $ok) {
                 return ($ok | Select-Object -First 1).Trim()
             }
@@ -34,23 +63,33 @@ $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
 if ($uvCmd) {
     if (-not (Test-Path $PyBin)) {
         try {
-            & uv venv $VenvDir --python 3.11
+            Invoke-Checked -Description "uv venv (Python 3.11)" -Command { & uv venv $VenvDir --python 3.11 }
         } catch {
-            & uv venv $VenvDir
+            try {
+                Invoke-Checked -Description "uv venv (Python >=3.11)" -Command { & uv venv $VenvDir --python ">=3.11" }
+            } catch {
+                Invoke-Checked -Description "uv venv" -Command { & uv venv $VenvDir }
+            }
         }
     }
-    & uv pip install -p $PyBin -e ".[dev]"
+    Invoke-Checked -Description "Python 3.11+ / sqlite3 check" -Command {
+        & $PyBin -c "import sqlite3, sys; c = sqlite3.connect(':memory:'); ok = sys.version_info >= (3, 11) and hasattr(c, 'enable_load_extension'); c.close(); raise SystemExit(0 if ok else 1)"
+    }
+    Invoke-Checked -Description "uv pip install" -Command { & uv pip install -p $PyBin -e $InstallSpec }
 } else {
     $SysPy = Resolve-SystemPython
     if (-not $SysPy) {
-        Write-Error "Python 3.10+ is required (or install uv package manager)."
+        Write-Error "Python 3.11+ with sqlite3.Connection.enable_load_extension support is required (or install uv package manager)."
         exit 1
     }
     if (-not (Test-Path $PyBin)) {
-        & $SysPy -m venv $VenvDir
+        Invoke-Checked -Description "python -m venv" -Command { & $SysPy -m venv $VenvDir }
     }
-    & $PyBin -m pip install --upgrade pip
-    & $PyBin -m pip install -e ".[dev]"
+    Invoke-Checked -Description "Python 3.11+ / sqlite3 check" -Command {
+        & $PyBin -c "import sqlite3, sys; c = sqlite3.connect(':memory:'); ok = sys.version_info >= (3, 11) and hasattr(c, 'enable_load_extension'); c.close(); raise SystemExit(0 if ok else 1)"
+    }
+    Invoke-Checked -Description "pip upgrade" -Command { & $PyBin -m pip install --upgrade pip }
+    Invoke-Checked -Description "pip install" -Command { & $PyBin -m pip install -e $InstallSpec }
 }
 
 $DistIndex = Join-Path $RootDir "frontend\dist\index.html"
@@ -60,20 +99,32 @@ if ((-not (Test-Path $DistIndex)) -and (Test-Path $PkgJson) -and $npmCmd) {
     Write-Host "[UI] Building React frontend..."
     Push-Location (Join-Path $RootDir "frontend")
     try {
-        & npm install
-        & npm run build
+        Invoke-Checked -Description "npm install" -Command { & npm install }
+        Invoke-Checked -Description "npm run build" -Command { & npm run build }
     } finally {
         Pop-Location
     }
 }
 
-& $PyBin (Join-Path $RootDir "setup.py") --non-interactive @args
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-if (-not $env:CI -and -not ($args -contains "--no-shortcut")) {
+$NoGpu = $ForwardArgs -contains "--no-gpu"
+$OfflineMode = $ForwardArgs -contains "--offline"
+if (-not $NoGpu -and -not $OfflineMode) {
     try {
-        & $PyBin (Join-Path $RootDir "setup.py") --create-shortcut | Out-Null
+        & $PyBin (Join-Path $RootDir "setup.py") --install-gpu
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "GPU runtime setup skipped; using CPU."
+        }
     } catch {
-        Write-Warning "Could not create Desktop shortcut automatically."
+        Write-Warning "GPU runtime setup skipped; using CPU: $_"
+    }
+}
+
+Invoke-Checked -Description "setup.py" -Command { & $PyBin (Join-Path $RootDir "setup.py") --non-interactive @ForwardArgs }
+
+if (-not $env:CI -and -not ($ForwardArgs -contains "--no-shortcut")) {
+    try {
+        Invoke-Checked -Description "create-shortcut" -Command { & $PyBin (Join-Path $RootDir "setup.py") --create-shortcut }
+    } catch {
+        Write-Warning "Could not create Desktop shortcut automatically: $_"
     }
 }
