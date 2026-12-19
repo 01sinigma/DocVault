@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](./pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
-DocVault is a portable, local-first document archive, hybrid search engine, entity/table extractor, and knowledge graph built on **SQLite** (`FTS5` + `trigram` + `sqlite-vec` + `bge-reranker`), CPU OCR (`LiteParse OCRia-nano`), a **React 19 + FastAPI Web UI**, and a **FastMCP server (29 tools)** for external AI agents.
+DocVault is a portable, local-first document archive, hybrid search engine, entity/table extractor, and knowledge graph built on **SQLite** (`FTS5` + `trigram` + `sqlite-vec` + `bge-reranker`), CPU OCR (`LiteParse OCRia-nano`), a **React 19 + FastAPI Web UI**, and a **FastMCP server (36 tools, 3 resources, 3 prompts)** for external AI agents.
 
 There is **no built-in local LLM or chat sidebar** inside the Web UI: deep reasoning, nested-folder classification, multi-document synthesis, and graph verification are performed directly by the external AI agent you connect over MCP (Antigravity, Claude Code, Cursor, Codex, Claude Desktop, Windsurf).
 
@@ -29,7 +29,7 @@ DocVault splits storage cleanly so your personal files remain normal OS document
 
 ---
 
-## Key Capabilities (`v1.2.0`)
+## Key Capabilities (`v1.3.0`)
 
 - **Full 10-Language UI, CLI & Document Parsing (`LTR`):** English, Russian, German, Spanish, French, Chinese, Japanese, Portuguese, Korean, and Italian (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`). Runtime header language selector persists to `config.toml` (`[ui] language`), built-in folders translate cleanly while preserving existing internal archive paths, and deterministic date/sorting extractors support all 10 languages.
 - **Interactive Upload Manifest & Format Guard:** Drag-and-drop multiple files or entire nested folders anywhere onto the window (`readEntries()`), paste screenshots with `Ctrl+V`, preview SHA-256 duplicate checks and format validation (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.bmp`, `.webp`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.csv`, `.txt`, `.md`, `.rtf`, `.eml`, `.zip`), and pick destination subfolders before ingesting.
@@ -91,7 +91,7 @@ Platform virtual environments stay isolated side-by-side in the same portable di
 
 ## Connecting Your AI Agent (Universal MCP & All IDEs)
 
-DocVault is built to work identically with **any external AI agent or IDE** on **macOS, Windows, and Linux**. Every client receives the same 29 MCP tools, unified protocol, and OS/path discovery (`FastMCP` handshake instructions + `get_harness_status()`):
+DocVault is built to work identically with **any external AI agent or IDE** on **macOS, Windows, and Linux**. Every client receives the same 36 MCP tools, 3 resources, 3 prompts, unified protocol, and OS/path discovery (`FastMCP` handshake instructions + `get_harness_status()`):
 
 1. **Zero-config workspace configs** generated automatically by `setup.py` / `install.*`:
    - `.mcp.json` (Claude Code, Codex, generic MCP clients)
@@ -113,16 +113,18 @@ python setup.py --doctor
 python setup.py --doctor --lang en
 ```
 
-### 29 MCP Tools Overview
+### 36 MCP Tools, 3 Resources & 3 Prompts Overview
 
-| Category | MCP Tools |
+| Category | MCP Tools & Primitives |
 | --- | --- |
-| **Session & Ingest** | `get_harness_status`, `open_web_ui`, `scan_inboxes_now`, `ingest_file_now`, `get_daily_brief` |
+| **Session, Ingest & Quarantine** | `get_harness_status`, `open_web_ui`, `scan_inboxes_now`, `ingest_file_now`, `list_quarantine`, `get_daily_brief` |
 | **Review Queue & Batch** | `get_review_queue`, `batch_get_passports`, `batch_update_document_analysis`, `request_recheck` |
-| **Documents & OCR** | `list_documents`, `get_document_passport`, `get_document_markdown`, `get_document_tables`, `get_page_image`, `update_page_markdown`, `update_document_analysis`, `mark_document_superseded` |
+| **Documents, OCR & Diffs** | `list_documents`, `get_document_passport`, `get_document_markdown`, `get_document_tables`, `get_page_image`, `update_page_markdown`, `update_document_analysis`, `compare_documents`, `mark_document_superseded` |
 | **Hybrid Search** | `find_exact`, `find_by_date`, `search_documents` |
-| **Folders & Graph** | `manage_folders`, `get_graph_context`, `review_graph_relations`, `export_obsidian_vault` |
-| **Memory, Tasks & Notes** | `memory_save`, `memory_search`, `add_event`, `manage_todos`, `manage_notebooks` |
+| **Folders, Tags & Graph** | `manage_folders`, `review_document_tags`, `get_graph_context`, `review_graph_relations`, `export_obsidian_vault` |
+| **Memory, Events, Tasks & Notes** | `memory_save`, `memory_search`, `manage_memory`, `add_event`, `manage_events`, `manage_todos`, `manage_notebooks` |
+| **Incremental Archive Upgrade** | `get_upgrade_plan`, `run_archive_upgrade` |
+| **Resources & Prompts** | Resources: `docvault://status`, `docvault://folders`, `docvault://doc/{doc_id}/passport` · Prompts: `triage_inbox`, `audit_graph`, `vlm_ocr_queue` |
 
 See [AGENTS.md](./AGENTS.md) for the complete cross-agent MCP protocol.
 
@@ -131,7 +133,8 @@ See [AGENTS.md](./AGENTS.md) for the complete cross-agent MCP protocol.
 ## Security & Safe Updates
 
 - **Security Model & Responsible Disclosure:** Read [SECURITY.md](./SECURITY.md). Remember that any connected MCP agent sees unlocked archive contents, and cloud LLM responses are sent to the model provider you select.
-- **Safe Updates (`git pull --ff-only` / GitHub Releases ZIP):** Click **Check Updates** -> **Apply Update** in the **MCP & System** tab or run `python setup.py --apply-update`. DocVault automatically creates a pre-update encrypted backup, deep-merges new `config.default.toml` keys into your local `config.toml`, validates SHA-256 checksums, and guards against schema downgrades.
+- **Safe Updates (`git pull --ff-only` / GitHub Releases ZIP):** Click **Check Updates** -> **Apply Update** in the **MCP & System** tab or run `python setup.py --apply-update`. DocVault creates a pre-update encrypted backup, deep-merges new `config.default.toml` keys into `config.toml`, validates SHA-256 checksums, guards against schema downgrades, and sets a restart marker (`.pending_restart.json`) for graceful restart (`POST /api/system/restart`).
+- **Non-Destructive Archive Upgrades:** After updates that bump `PARSE_PIPELINE_VERSION`, `CHUNK_PIPELINE_VERSION`, or `TAG_RULES_VERSION`, inspect the delta via `get_upgrade_plan()` and apply `missing_only` (default) or `all` via `run_archive_upgrade()` — open files, user/AI metadata, locks, verified tags/relations, and `vlm_agent`/`user_edit` pages are never overwritten.
 - **Third-Party Licenses:** See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
 ---
