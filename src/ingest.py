@@ -480,7 +480,8 @@ def _ingest_zip(
         try:
             files = _extract_zip_safely(zip_path, tmp_root, logs_dir=cfg.logs_dir)
         except Exception as exc:
-            return _quarantine_file(zip_path, cfg, db, f"ZIP extraction failed: {exc}", move_from_inbox=move_from_inbox)
+            log_event(cfg.logs_dir, "ingest", "zip_extract_failed", {"filename": zip_path.name, "error": str(exc)}, level="WARNING")
+            return _quarantine_file(zip_path, cfg, db, _safe_exc_summary(exc), move_from_inbox=move_from_inbox)
 
         for item in files:
             if item.suffix.lower() in SUPPORTED_EXTENSIONS and item.suffix.lower() != ".zip":
