@@ -30,7 +30,22 @@ This file defines the architecture, security boundaries, and MCP operational pro
 7. **Memory, Notebooks, Todos & Events:** record durable decisions, contacts, and deadlines via `memory_save()`, `add_event()`, `manage_notebooks()`, and `manage_todos()`, checking `memory_search()` first.
 8. **Obsidian Export:** refresh the encrypted snapshot with `export_obsidian_vault()`, and export plain `.md` files only with `export_plain=True` when explicitly requested by the user.
 
-## 3. Security & Engineering Discipline
+## 3. Cross-Platform Workspace Map & Universal Agent Discovery
+
+Every AI IDE and CLI agent shares the exact same rules, MCP server (`portable-doc-harness`, 28 tools), and storage layout across operating systems:
+
+| OS | Setup / Launch | Platform Python Venv | Native Open / Reveal |
+| --- | --- | --- | --- |
+| **macOS** | `./install.sh` / `./start.sh` | `.venv-mac/bin/python` | `open` / `open -R` |
+| **Linux** | `./install.sh` / `./start.sh` | `.venv-linux/bin/python` | `xdg-open` |
+| **Windows 10/11** | `install.bat` (`install.ps1`) / `start.bat` (`start.ps1`) | `.venv-win\Scripts\python.exe` | `os.startfile` / `explorer /select,` |
+
+- **Agent Instruction Entrypoints:** `AGENTS.md` (canonical), `CLAUDE.md` (Claude Code), `GEMINI.md` (Gemini CLI / Antigravity), `.cursor/rules/docvault.mdc` (Cursor), `.github/copilot-instructions.md` (Copilot / VS Code), `.agents/rules/mcp-agent-protocol.md`, and project skill `.agents/skills/docvault-mcp/SKILL.md`.
+- **Generated MCP Snippets:** `setup.py --mcp-configs` updates workspace files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) and client snippets in `generated_mcp_configs/` (`antigravity_mcp.json`, `cursor_mcp.json`, `claude_desktop_mcp.json`, `claude_code_command.txt`, `codex_config.toml`, `windsurf_mcp.json`).
+- **Auto-Registration:** run `python setup.py --register-mcp <antigravity|cursor|claude-desktop|claude-code|codex|windsurf>` to register DocVault globally (never writes secrets/master keys).
+- **MCP Handshake Instructions:** `src/mcp_server.py` also injects OS, workspace path, storage zones, and the 28-tool workflow directly via `FastMCP(..., instructions=...)` and `get_harness_status()`.
+
+## 4. Security & Engineering Discipline
 
 - **Cloud Model Privacy Notice:** any connected MCP agent can read all unlocked documents in the archive. When paired with a cloud-hosted model, data returned in MCP responses is transmitted to that model provider.
 - **Sensitive Paths:** `ingest_file_now()` and watched-folder validation block `~/.ssh`, `~/.aws`, `~/.gnupg`, `.env`, `/etc`, `mcp_config.json`, symlinks, and the internal `data/` directory.

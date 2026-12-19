@@ -1429,16 +1429,10 @@ def api_connect_info(request: Request, lang: str | None = Query(default=None)) -
 
     out_dir = cfg.mcp_configs_dir
     paths = harness_setup.client_mcp_paths()
-    registered_clients: dict[str, bool] = {}
-    for client_name, target_file in paths.items():
-        reg = False
-        if target_file.exists():
-            try:
-                data = json.loads(target_file.read_text(encoding="utf-8") or "{}")
-                reg = "portable-doc-harness" in data.get("mcpServers", {})
-            except Exception:
-                reg = False
-        registered_clients[client_name] = reg
+    registered_clients: dict[str, bool] = {
+        client_name: harness_setup.is_mcp_registered_in_file(target_file)
+        for client_name, target_file in paths.items()
+    }
 
     base_entry = harness_setup._build_mcp_server_entry(cfg, include_cwd=False)
     cwd_entry = harness_setup._build_mcp_server_entry(cfg, include_cwd=True)
@@ -1487,9 +1481,8 @@ def api_connect_register(req: ConnectRegisterRequest) -> dict[str, Any]:
     if req.target_file and Path(req.target_file).resolve() != allowed_target:
         raise HTTPException(status_code=403, detail="Target MCP path is not in the client allowlist")
     cfg = HarnessConfig.load()
-    out_dir = harness_setup.generate_mcp_configs(cfg)
-    cfg_file = "cursor_mcp.json" if req.client in {"cursor", "windsurf", "codex"} else "antigravity_mcp.json"
-    entry = json.loads((out_dir / cfg_file).read_text(encoding="utf-8"))["mcpServers"]["portable-doc-harness"]
+    harness_setup.generate_mcp_configs(cfg)
+    entry = harness_setup._build_mcp_server_entry(cfg, include_cwd=(req.client in {"cursor", "windsurf", "codex"}))
     written = harness_setup.register_mcp_in_file(allowed_target, entry)
     return {"ok": True, "client": req.client, "written_path": str(written)}
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import tempfile
 import time
 from pathlib import Path
@@ -10,7 +11,9 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from . import __version__
 from .config import (
+    ROOT_DIR,
     HarnessConfig,
     check_sensitive_system_path,
     normalize_folder_path,
@@ -39,6 +42,7 @@ from .ingest import (
     list_quarantine_files,
     move_to_topic_folder,
 )
+from .i18n import t as i18n_t
 from .logging_utils import log_event
 from .model_lifecycle import get_loaded_models_status
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
@@ -46,7 +50,28 @@ from .parser import extract_entities, extract_markdown_tables, render_pdf_page_p
 from .reranker import LocalReranker
 from .runtime import get_shared_pipeline
 
-mcp = FastMCP("portable-doc-harness")
+def _build_mcp_instructions() -> str:
+    """Build universal cross-agent MCP instructions injected at handshake."""
+    sys_name = platform.system()
+    mach = platform.machine()
+    root_str = str(ROOT_DIR)
+    return (
+        f"DocVault MCP Server (v{__version__}, OS: {sys_name} {mach}, Workspace: {root_str}).\n"
+        "Architecture (Two Storage Zones):\n"
+        f"- Open user files (unencrypted): {ROOT_DIR / 'data' / 'archive'} (nested topic folders) & {ROOT_DIR / 'data' / 'originals'}.\n"
+        f"- Encrypted core (AES-256-GCM): {ROOT_DIR / 'data' / 'db'}, {ROOT_DIR / 'data' / 'parsed'}, {ROOT_DIR / 'data' / 'obsidian_vault'}, {ROOT_DIR / 'data' / 'backups'}.\n"
+        f"- Drop/inbox folders: {ROOT_DIR / 'INBOX_DROP_HERE'} & {ROOT_DIR / 'data' / 'inbox'}.\n"
+        "Mandatory Workflow (read AGENTS.md for full protocol):\n"
+        "1. Start sessions with get_harness_status(), scan_inboxes_now(), and get_daily_brief(detail='compact').\n"
+        "2. Process queue via get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis().\n"
+        "3. Audit graph edges with get_graph_context() and review_graph_relations(); verify complex scans/charts via get_page_image() + update_page_markdown().\n"
+        "4. Always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
+        "5. Persist decisions/deadlines/tasks via memory_save(), add_event(), manage_todos(), manage_notebooks().\n"
+        "6. Never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested."
+    )
+
+
+mcp = FastMCP("portable-doc-harness", version=__version__, instructions=_build_mcp_instructions())
 
 _CFG: HarnessConfig | None = None
 _CFG_MTIME: float = 0.0
@@ -198,17 +223,20 @@ def get_harness_status() -> dict[str, Any]:
     folders = db.list_folders_tree()
     return {
         "name": "DocVault",
+        "version": __version__,
+        "os": platform.system(),
+        "machine": platform.machine(),
         "root_dir": str(cfg.root_dir),
+        "archive_dir": str(cfg.archive_dir),
+        "originals_dir": str(cfg.originals_dir),
+        "instructions_file": str(cfg.root_dir / "AGENTS.md"),
         "default_quality_tier": "raw:no_llm",
         "ocr_backend": cfg.ocr_backend,
         "max_pages": cfg.max_pages,
         "encrypt_vault": bool(cfg.encrypt_vault),
         "vault_locked": False,
         "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
-        "mcp_data_notice": (
-            "Внешний AI-агент получает доступ ко всему разблокированному архиву DocVault. "
-            "При использовании облачной модели ответы MCP передаются её провайдеру."
-        ),
+        "mcp_data_notice": i18n_t("mcp_data_notice", cfg.effective_locale()),
         "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
         "pending_inbox_files": count_pending_inbox_files(cfg),
         "quarantine_count": len(list_quarantine_files(cfg)),

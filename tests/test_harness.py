@@ -571,12 +571,38 @@ def test_rules_mcp_configs_and_tool_inventory(env):
     cursor_cfg = json.loads((out_dir / "cursor_mcp.json").read_text(encoding="utf-8"))
     assert cursor_cfg["mcpServers"]["portable-doc-harness"]["cwd"] == str(env.cfg.root_dir)
     assert (out_dir / "PASTE_TO_AGENT_PROMPT.txt").exists()
+    assert (out_dir / "CONNECT_HERE.md").exists()
+    assert (out_dir / "codex_config.toml").exists()
+    assert not (out_dir / "OFFLINE_MCP_WARNING.txt").exists()
 
-    for rule_rel in ("AGENTS.md", "README.md", ".agents/rules/mcp-agent-protocol.md"):
+    assert mcp_server.mcp.instructions and "Two Storage Zones" in mcp_server.mcp.instructions
+    assert "get_harness_status" in mcp_server.mcp.instructions
+
+    for rule_rel in (
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "README.md",
+        ".cursor/rules/docvault.mdc",
+        ".github/copilot-instructions.md",
+        ".agents/rules/mcp-agent-protocol.md",
+        ".agents/skills/docvault-mcp/SKILL.md",
+    ):
         rule_file = REPO_ROOT / rule_rel
         assert rule_file.exists(), f"Missing rule file: {rule_rel}"
         raw_bytes = rule_file.read_bytes()
         assert 100 < len(raw_bytes) < 24_000
+
+    # Codex TOML registration preserves existing [mcp_servers.*] entries
+    codex_toml = env.tmp_path / "codex_config.toml"
+    codex_toml.write_text('[mcp_servers.existing]\ncommand = "echo"\n', encoding="utf-8")
+    cwd_entry = harness_setup._build_mcp_server_entry(env.cfg, include_cwd=True)
+    harness_setup.register_mcp_in_file(codex_toml, cwd_entry)
+    assert harness_setup.is_mcp_registered_in_file(codex_toml) is True
+    assert "[mcp_servers.existing]" in codex_toml.read_text(encoding="utf-8")
+    assert harness_setup.unregister_mcp_in_file(codex_toml) is True
+    assert harness_setup.is_mcp_registered_in_file(codex_toml) is False
+    assert "[mcp_servers.existing]" in codex_toml.read_text(encoding="utf-8")
 
 
 def test_dynamic_tags_tables_backfill_and_review(env):
@@ -1447,7 +1473,8 @@ def test_two_zone_encrypted_core_and_open_originals(env):
     # MCP exposes unlocked archive & memory cleanly alongside cloud notice
     st_mcp = mcp_server.get_harness_status()
     assert st_mcp["encrypt_vault"] is True and st_mcp["vault_locked"] is False
-    assert "облачной модели" in st_mcp["mcp_data_notice"].lower()
+    notice_low = st_mcp["mcp_data_notice"].lower()
+    assert ("облачной" in notice_low) or ("cloud" in notice_low)
     assert mcp_server.find_exact("555666BG777")["entity_matches"]
 
     tomorrow = (date.today() + timedelta(days=1)).isoformat()

@@ -1,0 +1,40 @@
+---
+name: docvault-mcp
+description: Operate DocVault via MCP across macOS, Windows, and Linux: inspect archive status, triage review queues in batches, transcribe complex chart/scan pages with VLM OCR, audit knowledge graph edges, search with evidence citations, and manage memory/todos/events.
+---
+
+# DocVault MCP Agent Skill
+
+Use this skill whenever interacting with the local **DocVault** archive (`portable-doc-harness`, 28 MCP tools). Canonical protocol: [AGENTS.md](../../../AGENTS.md).
+
+## 1. Environment & Cross-Platform Topology
+- Call `get_harness_status()` first to learn `os`, `machine`, `root_dir`, `archive_dir`, `originals_dir`, `inbox_dirs`, `topic_categories`, and live `stats`.
+- Do NOT try to read encrypted `.enc` files directly on disk (`data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`) — always access them through the 28 MCP tools.
+- Open user files live in `data/archive/` and `data/originals/` for native double-click opening.
+
+## 2. Standard Operating Procedure
+1. **Session Startup:**
+   - `get_harness_status()`
+   - `scan_inboxes_now()`
+   - `get_daily_brief(detail="compact")`
+2. **Batch Document Analysis (`detail="compact"`):**
+   - Pull unreviewed or recheck-flagged documents via `get_review_queue(limit=20, detail="compact")`.
+   - Fetch passports in bulk via `batch_get_passports(doc_ids=[...], detail="compact")`.
+   - Read paginated text via `get_document_markdown(doc_id, start_page=1, end_page=5, max_chars=8000)` and extracted tables via `get_document_tables(doc_id)`.
+   - Save classifications, summaries, dates, and nested folders (`Contracts/Rent`, `Finance/Taxes`, etc.) via `batch_update_document_analysis(updates=[...])`. Keep canonical root folder names consistent (`manage_folders(action="list")`). Never overwrite `locked_fields`.
+3. **Charts, Diagrams & Complex Scans (VLM OCR):**
+   - Whenever a passport or `get_daily_brief()` flags `needs_vlm_ocr=True`, call `get_page_image(doc_id, page_num)`, read the rendered PNG visually, extract chart values/series/table contents/headings, and write the enriched Markdown back via `update_page_markdown(doc_id, page_num, markdown_text)`.
+4. **Graph Auditing & Relations:**
+   - Inspect bounded graph neighborhoods via `get_graph_context(doc_id, depth=2, include_proposed=True)`.
+   - Confirm valid relations, reject noise, or create explicit AI-verified links via `review_graph_relations(reviews=[...])`.
+5. **Search & Evidence-First Answering:**
+   - Exact identifiers (`INN`, `IBAN`, phone, contract ID) -> `find_exact(query)`.
+   - Dates/deadlines -> `find_by_date(date_from=..., date_to=..., exact_date=...)`.
+   - Semantic + lexical + cross-encoder reranked search -> `search_documents(query, topic=..., include_subfolders=True, limit=10)`.
+   - Every fact, date, monetary value, or quote in user answers must cite `ev` (`doc_id`, `page`, `quote`, `/?doc=...&page=N`).
+6. **Memory, Todos, Events & Obsidian:**
+   - Persist durable facts via `memory_save()`, deadlines via `add_event()`, action items via `manage_todos()`, notes via `manage_notebooks()`, and refresh the encrypted graph snapshot via `export_obsidian_vault()` (plain export only when `export_plain=True` is explicitly requested).
+
+## 3. Security Rules
+- External MCP clients access all unlocked archive content; remind users when using cloud models that MCP responses go to the model provider.
+- Never attempt to ingest `~/.ssh`, `~/.aws`, `~/.gnupg`, `.env`, `/etc`, symlinks, or internal `data/` paths.

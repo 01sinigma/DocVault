@@ -81,15 +81,24 @@ Platform virtual environments stay isolated side-by-side in the same portable di
 
 ---
 
-## Connecting Your AI Agent (MCP)
+## Connecting Your AI Agent (Universal MCP & All IDEs)
 
-`setup.py` / `install.sh` / `install.ps1` generates `.mcp.json` and client-ready snippets inside `generated_mcp_configs/` without ever embedding secrets:
+DocVault is built to work identically with **any external AI agent or IDE** on **macOS, Windows, and Linux**. Every client receives the same 28 MCP tools, unified protocol, and OS/path discovery (`FastMCP` handshake instructions + `get_harness_status()`):
+
+1. **Zero-config workspace configs** generated automatically by `setup.py` / `install.*`:
+   - `.mcp.json` (Claude Code, Codex, generic MCP clients)
+   - `.cursor/mcp.json` (Cursor)
+   - `.vscode/mcp.json` (VS Code / Copilot MCP)
+   - `generated_mcp_configs/` (`antigravity_mcp.json`, `claude_desktop_mcp.json`, `claude_code_command.txt`, `codex_config.toml`, `cursor_mcp.json`, `windsurf_mcp.json`, `CONNECT_HERE.md`)
+2. **Unified Agent Instructions & Project Skill (synchronized across all IDEs):**
+   - [AGENTS.md](./AGENTS.md) (canonical protocol & cross-platform workspace map)
+   - [CLAUDE.md](./CLAUDE.md) (Claude Code) · [GEMINI.md](./GEMINI.md) (Gemini CLI / Antigravity) · [.cursor/rules/docvault.mdc](./.cursor/rules/docvault.mdc) (Cursor) · [.github/copilot-instructions.md](./.github/copilot-instructions.md) (GitHub Copilot) · [.agents/rules/mcp-agent-protocol.md](./.agents/rules/mcp-agent-protocol.md) & [.agents/skills/docvault-mcp/SKILL.md](./.agents/skills/docvault-mcp/SKILL.md)
 
 ```bash
-# Auto-register DocVault globally for a specific AI client
-python setup.py --register-mcp antigravity   # or cursor | claude-code | claude-desktop | codex | windsurf
+# Auto-register DocVault globally for any supported AI client (supports JSON & Codex TOML)
+python setup.py --register-mcp antigravity   # or cursor | claude-desktop | claude-code | codex | windsurf
 
-# Run full cross-platform environment diagnostics
+# Run full cross-platform diagnostics (verifies OS venv, OCR runtime, encryption, and global MCP status)
 python setup.py --doctor
 
 # Override UI/CLI language (auto | en | ru | de | es | fr | zh | ja | pt | ko | it)
@@ -107,7 +116,7 @@ python setup.py --doctor --lang en
 | **Folders & Graph** | `manage_folders`, `get_graph_context`, `review_graph_relations`, `export_obsidian_vault` |
 | **Memory, Tasks & Notes** | `memory_save`, `memory_search`, `add_event`, `manage_todos`, `manage_notebooks` |
 
-See [AGENTS.md](./AGENTS.md) for the mandatory External AI Agent MCP protocol.
+See [AGENTS.md](./AGENTS.md) for the complete cross-agent MCP protocol.
 
 ---
 

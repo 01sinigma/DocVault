@@ -9,8 +9,11 @@ import platform
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
+
+import tomlkit
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -210,7 +213,7 @@ def client_mcp_paths() -> dict[str, Path]:
         "cursor": home / ".cursor" / "mcp.json",
         "claude-desktop": claude_desktop,
         "windsurf": windsurf_cfg,
-        "codex": home / ".codex" / "mcp.json",
+        "codex": home / ".codex" / "config.toml",
         "claude-code": home / ".claude.json",
     }
 
@@ -237,12 +240,65 @@ def _build_mcp_server_entry(
     return entry
 
 
+def _toml_server_table(server_entry: dict[str, Any]) -> Any:
+    tbl = tomlkit.table()
+    tbl["command"] = str(server_entry.get("command", ""))
+    arr = tomlkit.array()
+    for arg in server_entry.get("args", []):
+        arr.append(str(arg))
+    tbl["args"] = arr
+    if server_entry.get("cwd"):
+        tbl["cwd"] = str(server_entry["cwd"])
+    tbl["startup_timeout_sec"] = 60
+    env_dict = server_entry.get("env") or {}
+    if isinstance(env_dict, dict) and env_dict:
+        env_tbl = tomlkit.table()
+        for k, v in env_dict.items():
+            env_tbl[str(k)] = str(v)
+        tbl["env"] = env_tbl
+    return tbl
+
+
+def is_mcp_registered_in_file(
+    target_path: Path,
+    server_key: str = "portable-doc-harness",
+) -> bool:
+    if not target_path.exists():
+        return False
+    try:
+        raw_text = target_path.read_text(encoding="utf-8")
+        if target_path.suffix.lower() == ".toml":
+            parsed = tomllib.loads(raw_text) if raw_text.strip() else {}
+            servers = parsed.get("mcp_servers")
+            return isinstance(servers, dict) and server_key in servers
+        parsed = json.loads(raw_text or "{}")
+        servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+        return isinstance(servers, dict) and server_key in servers
+    except Exception:
+        return False
+
+
 def register_mcp_in_file(
     target_path: Path,
     server_entry: dict[str, Any],
     server_key: str = "portable-doc-harness",
 ) -> Path:
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.suffix.lower() == ".toml":
+        doc = tomlkit.document()
+        if target_path.exists():
+            raw_text = target_path.read_text(encoding="utf-8")
+            if raw_text.strip():
+                doc = tomlkit.parse(raw_text)
+                shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+        if "mcp_servers" not in doc or not isinstance(doc["mcp_servers"], dict):
+            doc["mcp_servers"] = tomlkit.table()
+        doc["mcp_servers"][server_key] = _toml_server_table(server_entry)
+        tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
+        tmp.write_text(tomlkit.dumps(doc), encoding="utf-8")
+        tmp.replace(target_path)
+        return target_path
+
     data: dict[str, Any] = {}
     if target_path.exists():
         raw_text = target_path.read_text(encoding="utf-8").strip()
@@ -265,10 +321,25 @@ def register_mcp_in_file(
 def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-harness") -> bool:
     if not target_path.exists():
         return False
-    raw_text = target_path.read_text(encoding="utf-8").strip()
-    if not raw_text:
+    raw_text = target_path.read_text(encoding="utf-8")
+    if target_path.suffix.lower() == ".toml":
+        if not raw_text.strip():
+            return False
+        doc = tomlkit.parse(raw_text)
+        servers = doc.get("mcp_servers")
+        if not isinstance(servers, dict) or server_key not in servers:
+            return False
+        shutil.copy2(target_path, target_path.with_suffix(target_path.suffix + ".bak"))
+        del servers[server_key]
+        tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
+        tmp.write_text(tomlkit.dumps(doc), encoding="utf-8")
+        tmp.replace(target_path)
+        return True
+
+    stripped = raw_text.strip()
+    if not stripped:
         return False
-    parsed = json.loads(raw_text)
+    parsed = json.loads(stripped)
     if not isinstance(parsed, dict):
         return False
     servers = parsed.get("mcpServers")
@@ -290,10 +361,10 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     root_str = str(cfg.root_dir)
     ocria_str = str(cfg.ocria_cache_dir)
 
-    # Clean up legacy offline_local_mcp.json if present from pre-v3 versions
-    legacy_offline = out_dir / "offline_local_mcp.json"
-    if legacy_offline.exists():
-        legacy_offline.unlink(missing_ok=True)
+    for stale in ("offline_local_mcp.json", "OFFLINE_MCP_WARNING.txt"):
+        sp = out_dir / stale
+        if sp.exists():
+            sp.unlink(missing_ok=True)
 
     base_entry = _build_mcp_server_entry(cfg, include_cwd=False)
     cwd_entry = _build_mcp_server_entry(cfg, include_cwd=True)
@@ -321,6 +392,10 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     (out_dir / "cursor_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
     (out_dir / "windsurf_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
     (out_dir / "codex_mcp.json").write_text(cursor_json + "\n", encoding="utf-8")
+    codex_doc = tomlkit.document()
+    codex_doc["mcp_servers"] = tomlkit.table()
+    codex_doc["mcp_servers"]["portable-doc-harness"] = _toml_server_table(cwd_entry)
+    (out_dir / "codex_config.toml").write_text(tomlkit.dumps(codex_doc), encoding="utf-8")
     (out_dir / "vscode_mcp.json").write_text(vscode_json + "\n", encoding="utf-8")
 
     # Project-scoped MCP configs (auto-discovered when opening the workspace)
@@ -349,11 +424,31 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         encoding="utf-8",
     )
     (out_dir / "PASTE_TO_AGENT_PROMPT.txt").write_text(
-        f"Connect the local DocVault archive (portable-doc-harness) via MCP and verify readiness.\n"
-        f"Workspace: {root_str}\n"
-        f'1. Verify: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
-        f'2. Register if needed: "{py_bin}" "{cfg.root_dir / "setup.py"}" --register-mcp antigravity\n'
-        f"3. Read {cfg.root_dir / 'AGENTS.md'} and call get_harness_status(), scan_inboxes_now(), get_review_queue().\n",
+        f"Connect the local DocVault archive (`portable-doc-harness`) via MCP and inspect readiness.\n"
+        f"OS: {platform.system()} ({platform.machine()}) | Workspace: {root_str}\n"
+        f"1. Read instructions: {cfg.root_dir / 'AGENTS.md'} (or CLAUDE.md / GEMINI.md / .agents/skills/docvault-mcp/SKILL.md)\n"
+        f'2. Verify setup: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
+        f"3. Call get_harness_status(), scan_inboxes_now(), get_daily_brief(detail='compact'), get_review_queue().\n",
+        encoding="utf-8",
+    )
+    (out_dir / "CONNECT_HERE.md").write_text(
+        f"# Connecting External AI Agents & IDEs to DocVault\n\n"
+        f"- **Workspace:** `{root_str}`\n"
+        f"- **Detected OS / Python:** `{platform.system()} ({platform.machine()})` -> `{py_bin}`\n"
+        f"- **Canonical Protocol:** [AGENTS.md](../AGENTS.md) | [Skill](../.agents/skills/docvault-mcp/SKILL.md)\n\n"
+        f"## Auto-Register MCP Globally\n\n"
+        f"```bash\n"
+        f'"{py_bin}" setup.py --register-mcp antigravity\n'
+        f'"{py_bin}" setup.py --register-mcp cursor\n'
+        f'"{py_bin}" setup.py --register-mcp claude-desktop\n'
+        f'"{py_bin}" setup.py --register-mcp claude-code\n'
+        f'"{py_bin}" setup.py --register-mcp codex\n'
+        f'"{py_bin}" setup.py --register-mcp windsurf\n'
+        f"```\n\n"
+        f"## Two Storage Zones\n\n"
+        f"- **Open User Files (unencrypted):** `data/archive/` and `data/originals/`\n"
+        f"- **Encrypted Analytical Core (AES-256-GCM):** `data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`\n"
+        f"- **Web UI:** `http://127.0.0.1:8765` (start with `./start.sh` on macOS/Linux or `start.bat` on Windows)\n",
         encoding="utf-8",
     )
     return out_dir
@@ -469,13 +564,7 @@ def run_doctor(cfg: HarnessConfig) -> dict[str, Any]:
     mcp_clients: dict[str, dict[str, Any]] = {}
     global_registered = False
     for name, p in paths.items():
-        reg = False
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8") or "{}")
-                reg = "portable-doc-harness" in (data.get("mcpServers") or {})
-            except Exception:
-                pass
+        reg = is_mcp_registered_in_file(p)
         global_registered = global_registered or reg
         mcp_clients[name] = {
             "detected": p.parent.exists() or p.exists(),

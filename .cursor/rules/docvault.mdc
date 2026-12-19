@@ -1,0 +1,14 @@
+---
+description: Canonical DocVault MCP operational, security, and cross-platform rules
+alwaysApply: true
+---
+
+# DocVault — Cursor Agent Protocol
+
+Follow [AGENTS.md](../../AGENTS.md) for all repository and MCP archive tasks:
+
+1. **MCP Startup:** Call `get_harness_status()`, `scan_inboxes_now()`, and `get_daily_brief(detail="compact")` first to discover OS, workspace paths, and review backlog.
+2. **Review & VLM OCR:** Process documents with `get_review_queue()`, `batch_get_passports()`, `get_document_markdown()`, `get_document_tables()`, and `batch_update_document_analysis()`. Transcribe visual scans/charts (`needs_vlm_ocr=True`) using `get_page_image()` + `update_page_markdown()`.
+3. **Graph & Folders:** Manage nested folders via `manage_folders()` preserving canonical keys; audit `proposed` edges via `review_graph_relations()`.
+4. **Evidence-First:** Cite `ev` (`doc_id`, `page`, `quote`, deep-link URL) for every extracted fact, date, amount, or ID.
+5. **Security & Verification:** Never bypass `ingest_file_now()` system/data path guards or read `data/` raw files instead of MCP tools; run `pytest -v tests/test_harness.py` from `.venv-mac` / `.venv-win` / `.venv-linux` after code edits.

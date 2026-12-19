@@ -53,8 +53,19 @@ jobs:
           if [ -d ".agents/rules" ]; then
             cp -R .agents/rules "$STAGE/.agents/rules"
           fi
+          if [ -d ".agents/skills" ]; then
+            cp -R .agents/skills "$STAGE/.agents/skills"
+          fi
+          if [ -d ".cursor/rules" ]; then
+            mkdir -p "$STAGE/.cursor"
+            cp -R .cursor/rules "$STAGE/.cursor/rules"
+          fi
+          if [ -f ".github/copilot-instructions.md" ]; then
+            mkdir -p "$STAGE/.github"
+            cp ".github/copilot-instructions.md" "$STAGE/.github/copilot-instructions.md"
+          fi
 
-          for f in pyproject.toml config.default.toml setup.py AGENTS.md README.md CONTRIBUTING.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CHANGELOG.md install.sh start.sh install.ps1 install.bat start.ps1 start.bat; do
+          for f in pyproject.toml config.default.toml setup.py AGENTS.md CLAUDE.md GEMINI.md README.md CONTRIBUTING.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CHANGELOG.md install.sh start.sh install.ps1 install.bat start.ps1 start.bat; do
             if [ -f "$f" ]; then
               cp "$f" "$STAGE/$f"
             fi
