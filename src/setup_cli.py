@@ -362,7 +362,7 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     root_str = str(cfg.root_dir)
     ocria_str = str(cfg.ocria_cache_dir)
 
-    for stale in ("offline_local_mcp.json", "OFFLINE_MCP_WARNING.txt"):
+    for stale in ("offline_local_mcp.json", "OFFLINE_MCP_WARNING.txt", "generic_mcp_stdio.json"):
         sp = out_dir / stale
         if sp.exists():
             sp.unlink(missing_ok=True)

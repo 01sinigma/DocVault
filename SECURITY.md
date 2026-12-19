@@ -21,7 +21,7 @@ DocVault separates storage into two distinct security zones:
 
 ## Important Operational Notices
 
-- **External MCP AI Agents:** Any connected MCP client has access to all unlocked documents through DocVault's 28 MCP tools. When using a cloud-hosted model, data returned in MCP tool responses is transmitted to that model's provider.
+- **External MCP AI Agents:** Any connected MCP client has access to all unlocked documents through DocVault's 29 MCP tools. When using a cloud-hosted model, data returned in MCP tool responses is transmitted to that model's provider.
 - **Cloud Sync Folders (iCloud Drive / OneDrive / Dropbox / Google Drive):** Do not place the DocVault `data/` directory inside a cloud-synced folder. Concurrent runs across devices can corrupt file state, and open files in `data/archive/` and `data/originals/` will synchronize externally. Run `python setup.py --doctor` to detect synced workspace paths.
 
 ## Reporting a Vulnerability

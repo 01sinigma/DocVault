@@ -20,7 +20,7 @@ Use this skill whenever interacting with the local **DocVault** archive (`portab
    - Pull unreviewed or recheck-flagged documents via `get_review_queue(limit=20, detail="compact")`.
    - Fetch passports in bulk via `batch_get_passports(doc_ids=[...], detail="compact")`.
    - Read paginated text via `get_document_markdown(doc_id, start_page=1, end_page=5, max_chars=8000)` and extracted tables via `get_document_tables(doc_id)`.
-   - Save classifications, summaries, dates, and nested folders (`Contracts/Rent`, `Finance/Taxes`, etc.) via `batch_update_document_analysis(updates=[...])`. Keep canonical root folder names consistent (`manage_folders(action="list")`). Never overwrite `locked_fields`.
+   - Save classifications, summaries, dates, and nested folders (`Contracts/Rent`, `Finance/Taxes`, etc.) via `batch_update_document_analysis(updates=[...])`. Built-in topics map across all 10 UI languages (`resolve_existing_topic()`), or custom folders can be created freely — always check `manage_folders(action="list")` first so naming stays consistent in this user's archive, and never overwrite `locked_fields`.
 3. **Charts, Diagrams & Complex Scans (VLM OCR):**
    - Whenever a passport or `get_daily_brief()` flags `needs_vlm_ocr=True`, call `get_page_image(doc_id, page_num)`, read the rendered PNG visually, extract chart values/series/table contents/headings, and write the enriched Markdown back via `update_page_markdown(doc_id, page_num, markdown_text)`.
 4. **Graph Auditing & Relations:**

@@ -41,7 +41,10 @@ _ALLOWED_ZIP_PREFIXES = (
     "src/",
     "frontend/dist/",
     "tests/",
+    "assets/",
     ".agents/",
+    ".cursor/rules/",
+    ".github/copilot-instructions.md",
 )
 _ALLOWED_ZIP_ROOT_FILES = {
     "pyproject.toml",
@@ -49,6 +52,9 @@ _ALLOWED_ZIP_ROOT_FILES = {
     "config.default.toml",
     "setup.py",
     "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "CONTRIBUTING.md",
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
@@ -61,7 +67,16 @@ _ALLOWED_ZIP_ROOT_FILES = {
     "start.ps1",
     "start.bat",
 }
-_PROTECTED_PREFIXES = ("data/", "INBOX_DROP_HERE/", "models/", ".venv", "config.toml", ".mcp.json")
+_PROTECTED_PREFIXES = (
+    "data/",
+    "INBOX_DROP_HERE/",
+    "models/",
+    ".venv",
+    "config.toml",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".vscode/mcp.json",
+)
 
 
 def _venv_python(root: Path) -> str:
@@ -605,7 +620,7 @@ def _safe_extract_release_zip(zip_path: Path, root_dir: Path, expected_sha256: s
         if raw_names and all("/" in n for n in raw_names):
             first_seg = raw_names[0].split("/", 1)[0]
             if all(n.startswith(first_seg + "/") for n in raw_names):
-                if first_seg not in {"src", "frontend", "tests", ".agents"}:
+                if first_seg not in {"src", "frontend", "tests", ".agents", "assets", ".cursor", ".github"}:
                     common_prefix = first_seg + "/"
 
         for info, raw_name in zip(infos, raw_names):

@@ -5339,7 +5339,13 @@ class HarnessDB:
             "files_removed": files_removed,
         }
 
-    def reset_all_vault_data(self, cfg: Any, *, actor: str = "web_ui_user") -> dict[str, Any]:
+    def reset_all_vault_data(
+        self,
+        cfg: Any,
+        *,
+        actor: str = "web_ui_user",
+        reset_custom_topics: bool = True,
+    ) -> dict[str, Any]:
         """Reset documents, graph, memories, tasks, notebooks, and open/parsed files while keeping config & backups."""
         with self._connect() as conn:
             doc_cnt = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
@@ -5347,9 +5353,12 @@ class HarnessDB:
                 conn.execute("DELETE FROM vec_pages")
                 conn.execute("DELETE FROM vec_chunks")
             conn.execute("DELETE FROM pages_fts")
+            conn.execute("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')")
             if self.trigram_enabled:
                 conn.execute("DELETE FROM pages_fts_trigram")
+                conn.execute("INSERT INTO pages_fts_trigram(pages_fts_trigram) VALUES('rebuild')")
             conn.execute("DELETE FROM chunks_fts")
+            conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
             for tbl in (
                 "chunks",
                 "document_tags",
@@ -5368,8 +5377,19 @@ class HarnessDB:
             ):
                 conn.execute(f"DELETE FROM {tbl}")
             conn.commit()
+            try:
+                conn.execute("VACUUM")
+            except Exception:
+                pass
 
-        for d in (cfg.archive_dir, cfg.originals_dir, cfg.parsed_dir, cfg.quarantine_dir):
+        for d in (
+            cfg.archive_dir,
+            cfg.originals_dir,
+            cfg.parsed_dir,
+            cfg.quarantine_dir,
+            cfg.obsidian_export_dir,
+            *getattr(cfg, "extra_inbox_dirs", []),
+        ):
             if d.is_dir():
                 for child in list(d.iterdir()):
                     if child.name in {".gitkeep", ".metadata_never_index"}:
@@ -5378,15 +5398,8 @@ class HarnessDB:
                         shutil.rmtree(child, ignore_errors=True)
                     else:
                         child.unlink(missing_ok=True)
-        obs_dir = cfg.obsidian_export_dir
-        if obs_dir.is_dir():
-            for child in list(obs_dir.iterdir()):
-                if child.name in {".gitkeep", ".metadata_never_index"}:
-                    continue
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.unlink(missing_ok=True)
+        if reset_custom_topics and hasattr(cfg, "reset_topics_to_defaults"):
+            cfg.reset_topics_to_defaults()
         cfg.ensure_directories()
         self.log_history(event_type="vault_reset", actor=actor, details={"previous_documents": doc_cnt})
         return {"ok": True, "previous_documents": doc_cnt}

@@ -50,6 +50,9 @@ jobs:
           mkdir -p "$STAGE/frontend"
           cp -R frontend/dist "$STAGE/frontend/dist"
           cp -R tests "$STAGE/tests"
+          if [ -d "assets" ]; then
+            cp -R assets "$STAGE/assets"
+          fi
           if [ -d ".agents/rules" ]; then
             cp -R .agents/rules "$STAGE/.agents/rules"
           fi

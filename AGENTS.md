@@ -14,7 +14,7 @@ This file defines the architecture, security boundaries, and MCP operational pro
 2. **Review Queue (Token-Efficient + Batch API):**
    - Fetch unreviewed or recheck-flagged documents via `get_review_queue(limit=20, detail="compact")` (or `list_documents(needs_review_only=True)`).
    - Fetch metadata batches via `batch_get_passports(doc_ids=[...], detail="compact")`; read text with `get_document_markdown(doc_id, start_page=1, end_page=5, max_chars=8000)` and tables via `get_document_tables(doc_id)` as needed.
-   - Persist classifications and summaries in bulk via `batch_update_document_analysis(updates=[...])` (or per document via `update_document_analysis(...)`). Nested folders (e.g., `Договоры/Miete/` or `Медицина/Анализы/`) are created automatically without overwriting user-edited `locked_fields`. Always check `get_document_passport` / existing folder names (`manage_folders(action="list")`) to keep canonical folder keys consistent across UI languages.
+   - Persist classifications and summaries in bulk via `batch_update_document_analysis(updates=[...])` (or per document via `update_document_analysis(...)`). Nested folders (e.g., `Contracts/Rent/`, `Финансы/Налоги/`, `Медицина/Анализы/`) are created automatically without overwriting user-edited `locked_fields`. Built-in topics accept all 10 UI languages via `resolve_existing_topic()`, and agents can organize any custom hierarchy via `manage_folders()` — always inspect `manage_folders(action="list")` and `get_harness_status().topic_categories` first so canonical folder naming stays consistent in this user's archive.
 3. **Folders, Recheck & Graph Auditing:**
    - Nested folders -> `manage_folders(action="list|create|rename|delete", ...)`.
    - Flag for recheck -> `request_recheck(doc_id=..., reason=...)`.
@@ -44,7 +44,10 @@ Every AI IDE and CLI agent shares the exact same rules, MCP server (`portable-do
 - **Generated MCP Snippets:** `setup.py --mcp-configs` updates workspace files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) and client snippets in `generated_mcp_configs/` (`antigravity_mcp.json`, `cursor_mcp.json`, `claude_desktop_mcp.json`, `claude_code_command.txt`, `codex_config.toml`, `windsurf_mcp.json`).
 - **Auto-Registration:** run `python setup.py --register-mcp <antigravity|cursor|claude-desktop|claude-code|codex|windsurf>` to register DocVault globally (never writes secrets/master keys).
 - **MCP Handshake Instructions:** `src/mcp_server.py` also injects OS, workspace path, storage zones, and the 29-tool workflow directly via `FastMCP(..., instructions=...)` and `get_harness_status()`.
-- **Unified Brand Icon & Desktop Shortcut:** the `DV` folded-sheet icon (`assets/docvault-icon.svg`) stays identical across the Web UI header, `/favicon.ico`, OS icon assets (`data/icons/`), and Desktop shortcuts (`~/Desktop/DocVault.app`, `DocVault.lnk`/`.url`, `DocVault.desktop`). Installers and `setup.py --create-shortcut` (or the `MCP & System` tab) create/update the Desktop shortcut.
+- **Unified Brand Icon & Desktop Shortcut:** the Vault Folder `DV` icon (`assets/docvault-icon.svg`) stays identical across the Web UI header, `/favicon.ico`, OS icon assets (`data/icons/`), and Desktop shortcuts (`~/Desktop/DocVault.app`, `DocVault.lnk`/`.url`, `DocVault.desktop`). Installers and `setup.py --create-shortcut` (or the `MCP & System` tab) create/update the Desktop shortcut.
+- **Where Everything Lives (Per-User Portable Layout):**
+  - `config.toml` (auto-created from `config.default.toml`, gitignored) stores each user's UI language, `auto_open_ui`, custom watched folders, and local paths.
+  - `INBOX_DROP_HERE/` & `data/inbox/` monitor dropped files; `data/archive/` & `data/originals/` keep open files; `data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`, `data/logs/` hold the encrypted analytical core and masked logs; `frontend/dist/` holds the prebuilt UI bundle; `tests/` holds `test_harness.py` & `benchmark_corpus.py`.
 
 ## 4. Security & Engineering Discipline
 

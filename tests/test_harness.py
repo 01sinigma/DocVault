@@ -576,9 +576,20 @@ def test_rules_mcp_configs_and_tool_inventory(env):
     assert (out_dir / "codex_config.toml").exists()
     assert not (out_dir / "OFFLINE_MCP_WARNING.txt").exists()
 
+    from src import setup_cli
+
+    stale_generic = out_dir / "generic_mcp_stdio.json"
+    stale_generic.write_text('{"stale": true}\n', encoding="utf-8")
+    setup_cli.generate_mcp_configs(env.cfg)
+    assert not stale_generic.exists()
+
     assert mcp_server.mcp.instructions and "Two Storage Zones" in mcp_server.mcp.instructions
     assert "get_harness_status" in mcp_server.mcp.instructions
     assert "open_web_ui" in mcp_server.mcp.instructions
+    live_instr = mcp_server._build_mcp_instructions()
+    assert "Where Everything Lives" in live_instr
+    assert "10 supported languages" in live_instr
+    assert "open_web_ui" in live_instr
 
     for rule_rel in (
         "AGENTS.md",
@@ -2497,6 +2508,97 @@ def test_brand_icons_desktop_shortcut_and_auto_open_ui(env, monkeypatch):
 
     sc = client.post("/api/system/create-shortcut", json={"mode": "smart"}).json()
     assert sc["ok"] is True and Path(sc["path"]).exists()
+
+
+def test_clean_portable_install_and_updater_zip_rules(tmp_path: Path) -> None:
+    """Verify clean portable first-run config bootstrap and safe Release ZIP extraction."""
+    import hashlib
+    from src import updater
+
+    fresh_root = tmp_path / "fresh_clone"
+    fresh_root.mkdir()
+    shutil.copy2(REPO_ROOT / "config.default.toml", fresh_root / "config.default.toml")
+
+    cfg = HarnessConfig.load(fresh_root / "config.toml")
+    cfg.ensure_directories()
+
+    assert (fresh_root / "config.toml").is_file()
+    assert cfg.archive_dir.is_dir() and cfg.originals_dir.is_dir() and cfg.db_path.parent.is_dir()
+    drop_dir = cfg.extra_inbox_dirs[0]
+    inbox_dirs = {p.name for p in drop_dir.iterdir() if p.is_dir()}
+    expected_drop_topics = {t for t in cfg.topic_categories if t != cfg.default_topic}
+    assert inbox_dirs == expected_drop_topics
+
+    # Protected user MCP & config files must never be overwritten by an update archive.
+    original_cfg_text = (fresh_root / "config.toml").read_text(encoding="utf-8")
+    (fresh_root / ".cursor").mkdir(parents=True, exist_ok=True)
+    (fresh_root / ".vscode").mkdir(parents=True, exist_ok=True)
+    (fresh_root / ".cursor" / "mcp.json").write_text('{"custom_cursor": true}\n', encoding="utf-8")
+    (fresh_root / ".vscode" / "mcp.json").write_text('{"custom_vscode": true}\n', encoding="utf-8")
+
+    rel_zip = tmp_path / "DocVault-v1.1.0.zip"
+    with zipfile.ZipFile(rel_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("DocVault-v1.1.0/assets/docvault-icon.svg", "<svg>dv-updated</svg>")
+        zf.writestr("DocVault-v1.1.0/CLAUDE.md", "# Updated CLAUDE\n")
+        zf.writestr("DocVault-v1.1.0/GEMINI.md", "# Updated GEMINI\n")
+        zf.writestr("DocVault-v1.1.0/.cursor/rules/docvault.mdc", "# Updated cursor rule\n")
+        zf.writestr("DocVault-v1.1.0/.github/copilot-instructions.md", "# Updated copilot\n")
+        zf.writestr("DocVault-v1.1.0/.cursor/mcp.json", '{"overwritten": true}\n')
+        zf.writestr("DocVault-v1.1.0/.vscode/mcp.json", '{"overwritten": true}\n')
+        zf.writestr("DocVault-v1.1.0/config.toml", "[paths]\nroot_dir = 'hacked'\n")
+
+    zip_sha = hashlib.sha256(rel_zip.read_bytes()).hexdigest()
+    extracted = updater._safe_extract_release_zip(rel_zip, fresh_root, zip_sha)
+    assert extracted >= 5
+
+    assert (fresh_root / "assets" / "docvault-icon.svg").read_text(encoding="utf-8") == "<svg>dv-updated</svg>"
+    assert (fresh_root / "CLAUDE.md").read_text(encoding="utf-8") == "# Updated CLAUDE\n"
+    assert (fresh_root / "GEMINI.md").read_text(encoding="utf-8") == "# Updated GEMINI\n"
+    assert (fresh_root / ".cursor" / "rules" / "docvault.mdc").read_text(encoding="utf-8") == "# Updated cursor rule\n"
+    assert (fresh_root / ".github" / "copilot-instructions.md").read_text(encoding="utf-8") == "# Updated copilot\n"
+    assert (fresh_root / ".cursor" / "mcp.json").read_text(encoding="utf-8") == '{"custom_cursor": true}\n'
+    assert (fresh_root / ".vscode" / "mcp.json").read_text(encoding="utf-8") == '{"custom_vscode": true}\n'
+    assert (fresh_root / "config.toml").read_text(encoding="utf-8") == original_cfg_text
+
+
+def test_vault_reset_reclaims_space_and_resets_custom_topics(env) -> None:
+    """Verify vault reset wipes data, VACUUMs SQLite, removes empty custom folders, and restores default topics."""
+    env.cfg.raw["topics"]["categories"].append("CustomTempTopic")
+    env.cfg.save()
+    env.cfg.ensure_directories()
+    env.db.ensure_folder("CustomTempTopic/Nested", created_by="agent")
+    assert "CustomTempTopic" in env.cfg.topic_categories
+    drop_dir = env.cfg.extra_inbox_dirs[0]
+    assert (drop_dir / "CustomTempTopic").is_dir()
+
+    sample_file = drop_dir / "CustomTempTopic" / "reset_me.txt"
+    sample_file.write_text("Temporary test content " * 200, encoding="utf-8")
+    ingest_res = ingest_file(
+        sample_file,
+        cfg=env.cfg,
+        db=env.db,
+        parser=env.parser,
+        embedder=env.embedder,
+        forced_topic="CustomTempTopic",
+    )
+    assert ingest_res["status"] == "ingested"
+    assert len(env.db.list_documents(limit=10)) == 1
+
+    env.cfg.obsidian_export_dir.mkdir(parents=True, exist_ok=True)
+    stale_obs = env.cfg.obsidian_export_dir / "stale.md"
+    stale_obs.write_text("# Old Note\n", encoding="utf-8")
+
+    reset_res = env.db.reset_all_vault_data(env.cfg, actor="pytest_reset", reset_custom_topics=True)
+    assert reset_res["ok"] is True
+    assert "CustomTempTopic" not in env.cfg.topic_categories
+    assert not (drop_dir / "CustomTempTopic").exists()
+    assert not stale_obs.exists()
+    assert env.db.list_documents(limit=10) == []
+    folder_paths = {f["path"] for f in env.db.list_folders_tree()}
+    assert "CustomTempTopic" not in folder_paths
+    assert "CustomTempTopic/Nested" not in folder_paths
+    with env.db._connect() as conn:
+        assert int(conn.execute("PRAGMA freelist_count;").fetchone()[0]) == 0
 
 
 

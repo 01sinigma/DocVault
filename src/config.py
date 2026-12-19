@@ -805,6 +805,35 @@ class HarnessConfig:
                         drop_target.mkdir(parents=True, exist_ok=True)
         return normalized
 
+    def reset_topics_to_defaults(self) -> list[str]:
+        """Restore [topics].categories back to built-in template categories on vault reset."""
+        tpl_path = self.root_dir / "config.default.toml"
+        if not tpl_path.is_file() and DEFAULT_TEMPLATE_PATH.is_file():
+            tpl_path = DEFAULT_TEMPLATE_PATH
+        defaults = [
+            "Договоры",
+            "Финансы",
+            "Госорганы_и_Справки",
+            "Техдокументация",
+            "Кадры",
+            "Переписка",
+            "Справочники",
+            "Без_темы",
+            "Медицина",
+        ]
+        if tpl_path.is_file():
+            try:
+                with tpl_path.open("rb") as fh:
+                    parsed = tomllib.load(fh)
+                cats = parsed.get("topics", {}).get("categories")
+                if isinstance(cats, list) and cats:
+                    defaults = [str(c) for c in cats if str(c).strip()]
+            except Exception:
+                pass
+        self.raw.setdefault("topics", {})["categories"] = list(defaults)
+        self.save()
+        return list(defaults)
+
     def ensure_directories(self) -> None:
         for key in (
             "inbox_dir",

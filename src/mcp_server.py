@@ -58,23 +58,46 @@ from .reranker import LocalReranker
 from .runtime import get_shared_pipeline
 
 def _build_mcp_instructions() -> str:
-    """Build universal cross-agent MCP instructions injected at handshake."""
+    """Build universal cross-agent MCP instructions dynamically from this user's live workspace/config."""
     sys_name = platform.system()
     mach = platform.machine()
-    root_str = str(ROOT_DIR)
+    root = ROOT_DIR
+    archive_dir = root / "data" / "archive"
+    originals_dir = root / "data" / "originals"
+    db_dir = root / "data" / "db"
+    parsed_dir = root / "data" / "parsed"
+    obsidian_dir = root / "data" / "obsidian_vault"
+    backups_dir = root / "data" / "backups"
+    inboxes = f"{root / 'INBOX_DROP_HERE'} & {root / 'data' / 'inbox'}"
+    ui_url = "http://127.0.0.1:8765"
+    ui_lang = "auto"
+    try:
+        cfg = HarnessConfig.load()
+        root = cfg.root_dir
+        archive_dir = cfg.archive_dir
+        originals_dir = cfg.originals_dir
+        db_dir = cfg.db_path.parent
+        parsed_dir = cfg.parsed_dir
+        obsidian_dir = cfg.obsidian_export_dir
+        backups_dir = cfg.backups_dir
+        inboxes = " & ".join(str(p) for p in cfg.all_inbox_dirs)
+        ui_url = ui_base_url(cfg)
+        ui_lang = cfg.effective_locale()
+    except Exception:
+        pass
     return (
-        f"DocVault MCP Server (v{__version__}, OS: {sys_name} {mach}, Workspace: {root_str}).\n"
-        "Architecture (Two Storage Zones):\n"
-        f"- Open user files (unencrypted): {ROOT_DIR / 'data' / 'archive'} (nested topic folders) & {ROOT_DIR / 'data' / 'originals'}.\n"
-        f"- Encrypted core (AES-256-GCM): {ROOT_DIR / 'data' / 'db'}, {ROOT_DIR / 'data' / 'parsed'}, {ROOT_DIR / 'data' / 'obsidian_vault'}, {ROOT_DIR / 'data' / 'backups'}.\n"
-        f"- Drop/inbox folders: {ROOT_DIR / 'INBOX_DROP_HERE'} & {ROOT_DIR / 'data' / 'inbox'}.\n"
-        "Mandatory Workflow (read AGENTS.md for full protocol):\n"
-        "1. First-Message Auto-Open UI & Startup: on the user's first message about documents in a new chat, call get_harness_status() (automatically starts/opens the local Web UI once per session when auto_open_ui=true, with cooldown), scan_inboxes_now(), and get_daily_brief(detail='compact'). Use open_web_ui(doc_id=..., page_num=...) when explicitly opening the UI or jumping to a cited document page.\n"
-        "2. Process queue via get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis().\n"
-        "3. Audit graph edges with get_graph_context() and review_graph_relations(); verify complex scans/charts via get_page_image() + update_page_markdown().\n"
-        "4. Always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
-        "5. Persist decisions/deadlines/tasks via memory_save(), add_event(), manage_todos(), manage_notebooks().\n"
-        "6. Never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested."
+        f"DocVault MCP Server (v{__version__}, 29 tools, OS: {sys_name} {mach}, UI Language: {ui_lang}, Web UI: {ui_url}, Workspace: {root}).\n"
+        "Where Everything Lives (Two Storage Zones):\n"
+        f"- Open user files (unencrypted): {archive_dir} (nested topic folders) & {originals_dir}.\n"
+        f"- Encrypted core (AES-256-GCM, NEVER read .enc directly): {db_dir}, {parsed_dir}, {obsidian_dir}, {backups_dir}.\n"
+        f"- Drop/inbox folders: {inboxes}.\n"
+        f"- Agent docs & skill: {root / 'AGENTS.md'}, CLAUDE.md, GEMINI.md, .cursor/rules/docvault.mdc, .github/copilot-instructions.md, {root / '.agents' / 'skills' / 'docvault-mcp' / 'SKILL.md'}.\n"
+        "Mandatory Workflow:\n"
+        "1. First-Message Auto-Open UI & Startup: on the user's first message about documents in a new chat, call get_harness_status() (starts/opens the local Web UI automatically once per session when auto_open_ui=true, with cooldown), scan_inboxes_now(), and get_daily_brief(detail='compact'). Call open_web_ui(doc_id=..., page_num=...) when explicitly opening the UI or jumping to a cited page.\n"
+        "2. Folders & Localization: call manage_folders(action='list') before classifying. Built-in topics translate across all 10 supported languages (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`) while preserving canonical archive roots; passing `Contracts/Rent` or `Договоры/Miete` or creating custom nested folders works seamlessly.\n"
+        "3. Review Queue & Batch API (token-efficient): use get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis(). Verify complex scans/charts (`needs_vlm_ocr=True`) visually via get_page_image() + update_page_markdown().\n"
+        "4. Graph & Search: audit edges with get_graph_context() and review_graph_relations(); always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
+        "5. Memory, Todos, Events & Safety: persist durable facts/decisions via memory_save(), add_event(), manage_todos(), manage_notebooks(); never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested."
     )
 
 
