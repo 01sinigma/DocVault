@@ -43,10 +43,15 @@ _ALLOWED_ZIP_PREFIXES = (
 )
 _ALLOWED_ZIP_ROOT_FILES = {
     "pyproject.toml",
+    ".docvault_version.json",
     "config.default.toml",
     "setup.py",
     "AGENTS.md",
     "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
     "install.sh",
     "start.sh",
     "install.ps1",

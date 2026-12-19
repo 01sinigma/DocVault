@@ -1,0 +1,106 @@
+name: DocVault Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build Web UI frontend bundle
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package DocVault Release ZIP & SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VER="${TAG#v}"
+
+          STAGE="dist_release/DocVault-${TAG}"
+          rm -rf dist_release
+          mkdir -p "$STAGE/.agents"
+
+          cp -R src "$STAGE/src"
+          mkdir -p "$STAGE/frontend"
+          cp -R frontend/dist "$STAGE/frontend/dist"
+          cp -R tests "$STAGE/tests"
+          if [ -d ".agents/rules" ]; then
+            cp -R .agents/rules "$STAGE/.agents/rules"
+          fi
+
+          for f in pyproject.toml config.default.toml setup.py AGENTS.md README.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CHANGELOG.md install.sh start.sh install.ps1 install.bat start.ps1 start.bat; do
+            if [ -f "$f" ]; then
+              cp "$f" "$STAGE/$f"
+            fi
+          done
+
+          find "$STAGE" -type d -name "__pycache__" -prune -exec rm -rf {} +
+          find "$STAGE" -type f -name "*.pyc" -delete
+
+          printf '{\n  "version": "%s",\n  "tag": "%s"\n}\n' "$VER" "$TAG" > "$STAGE/.docvault_version.json"
+
+          (
+            cd dist_release
+            zip -rq "DocVault-${TAG}.zip" "DocVault-${TAG}"
+            sha256sum "DocVault-${TAG}.zip" > SHA256SUMS.txt
+          )
+
+          SHA="$(awk '{print $1}' dist_release/SHA256SUMS.txt)"
+          {
+            echo "## DocVault ${TAG}"
+            echo ""
+            if [ -f CHANGELOG.md ]; then
+              cat CHANGELOG.md
+              echo ""
+            fi
+            echo "### Checksum (SHA-256)"
+            echo "\`\`\`text"
+            cat dist_release/SHA256SUMS.txt
+            echo "\`\`\`"
+          } > release_notes.md
+
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_SHA=${SHA}" >> "$GITHUB_ENV"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              "dist_release/DocVault-${RELEASE_TAG}.zip" \
+              "dist_release/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              "dist_release/DocVault-${RELEASE_TAG}.zip" \
+              "dist_release/SHA256SUMS.txt" \
+              --title "DocVault ${RELEASE_TAG}" \
+              --notes-file release_notes.md
+          fi

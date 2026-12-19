@@ -89,7 +89,12 @@ def _is_sensitive_system_path(path: Path, cfg: HarnessConfig | None = None) -> s
         return f"Заблокирован системный секретный каталог ({sorted(hit_dir)[0]})"
     for pfx in _SENSITIVE_PREFIXES:
         norm_pfx = pfx.replace("\\", "/")
-        if res_lower == norm_pfx or res_lower.startswith(norm_pfx + "/"):
+        if (
+            raw_lower == norm_pfx
+            or raw_lower.startswith(norm_pfx + "/")
+            or res_lower == norm_pfx
+            or res_lower.startswith(norm_pfx + "/")
+        ):
             return f"Заблокирован системный путь ({pfx})"
     fname = resolved.name.lower()
     if fname == ".env" or fname.startswith(".env.") or fname in _SENSITIVE_FILENAMES or resolved.suffix.lower() in _SENSITIVE_SUFFIXES:

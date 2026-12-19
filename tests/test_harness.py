@@ -1884,7 +1884,7 @@ def test_nested_folders_case_rename_leaf_paths_and_locked_fields(env):
     dedup = env.db.ensure_folder("письма/jobcenter/2026")
     assert dedup["path"] == "Письма/Jobcenter/2026"
 
-    long_name = "очень_длинное_имя_документа_" * 8 + ".txt"
+    long_name = "long_doc_отчет_" * 11 + ".txt"
     f = env.tmp_path / long_name
     f.write_text("Уведомление Jobcenter от 2026-08-01 ИНН 7707083893", encoding="utf-8")
     res = ingest_file(f, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False, forced_topic="Письма/Jobcenter/2026")
