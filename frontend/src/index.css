@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: light;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-alt: #f1f5f9;
@@ -16,9 +17,18 @@
   --warn-bg: #fffbeb;
   --danger: #b91c1c;
   --danger-bg: #fef2f2;
+  --backdrop: rgba(15, 23, 42, 0.52);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 20px 45px -12px rgba(15, 23, 42, 0.24);
+  --scrollbar-track: #f1f5f9;
+  --scrollbar-thumb: #cbd5e1;
+  --scrollbar-thumb-hover: #94a3b8;
+  --focus-ring: #2563eb;
+  --radius-panel: 0.75rem;
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0b0f17;
   --surface: #111827;
   --surface-alt: #182132;
@@ -34,6 +44,13 @@
   --warn-bg: rgba(245, 158, 11, 0.16);
   --danger: #f87171;
   --danger-bg: rgba(239, 68, 68, 0.16);
+  --backdrop: rgba(2, 6, 23, 0.72);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 24px 48px -12px rgba(0, 0, 0, 0.65);
+  --scrollbar-track: #0f172a;
+  --scrollbar-thumb: #334155;
+  --scrollbar-thumb-hover: #475569;
+  --focus-ring: #60a5fa;
 }
 
 html, body, #root {
@@ -46,6 +63,75 @@ body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Keyboard-accessible focus rings */
+:where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Modal backdrop & subtle animations */
+@keyframes dv-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes dv-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dv-backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(3px);
+  animation: dv-fade-in 140ms ease-out;
+}
+
+.dv-modal-panel {
+  box-shadow: var(--shadow-lg);
+  animation: dv-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dv-backdrop,
+  .dv-modal-panel {
+    animation: none;
+  }
 }
 
 code, pre {
@@ -79,6 +165,36 @@ code, pre {
 .doc-prose p { margin: 0.5rem 0; }
 .doc-prose ul { list-style-type: disc; margin: 0.5rem 0; padding-left: 1.45rem; }
 .doc-prose ol { list-style-type: decimal; margin: 0.5rem 0; padding-left: 1.45rem; }
+
+.doc-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.doc-prose blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 0.85rem;
+  color: var(--text-muted);
+  margin: 0.65rem 0;
+}
+
+.doc-prose pre {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  overflow-x: auto;
+  font-size: 0.82rem;
+}
+
+.doc-prose :not(pre) > code {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  padding: 0.1rem 0.3rem;
+  font-size: 0.85em;
+}
 
 .doc-table-scroll {
   width: 100%;

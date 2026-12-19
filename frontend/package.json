@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/frontend_smoke.test.mjs"
   },
   "dependencies": {
     "cytoscape": "^3.31.0",

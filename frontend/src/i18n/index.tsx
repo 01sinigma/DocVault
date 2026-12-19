@@ -1,32 +1,26 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { apiPatch, getActiveLocaleHeader } from '../api';
 import { en } from './en';
-import { de } from './locales/de';
-import { es } from './locales/es';
-import { fr } from './locales/fr';
-import { it } from './locales/it';
-import { ja } from './locales/ja';
-import { ko } from './locales/ko';
-import { pt } from './locales/pt';
-import { ru } from './locales/ru';
-import { zh } from './locales/zh';
 import { LOCALE_OPTIONS, SUPPORTED_LOCALES, type LocaleCode, type TranslationDict, type TranslationKey } from './types';
 
 export { LOCALE_OPTIONS, SUPPORTED_LOCALES, type LocaleCode, type TranslationKey };
 
 const LANG_STORAGE_KEY = 'docvault_lang';
 
-const DICTIONARIES: Record<LocaleCode, TranslationDict> = {
+const LOCALE_LOADERS: Partial<Record<LocaleCode, () => Promise<TranslationDict>>> = {
+  ru: () => import('./locales/ru').then((m) => m.ru),
+  de: () => import('./locales/de').then((m) => m.de),
+  es: () => import('./locales/es').then((m) => m.es),
+  fr: () => import('./locales/fr').then((m) => m.fr),
+  zh: () => import('./locales/zh').then((m) => m.zh),
+  ja: () => import('./locales/ja').then((m) => m.ja),
+  pt: () => import('./locales/pt').then((m) => m.pt),
+  ko: () => import('./locales/ko').then((m) => m.ko),
+  it: () => import('./locales/it').then((m) => m.it),
+};
+
+const LOADED_DICTS: Partial<Record<LocaleCode, TranslationDict>> = {
   en,
-  ru,
-  de,
-  es,
-  fr,
-  zh,
-  ja,
-  pt,
-  ko,
-  it,
 };
 
 const CANONICAL_TOPIC_KEY_MAP: Record<string, TranslationKey> = {
@@ -69,6 +63,36 @@ export function I18nProvider({ children, serverLanguage }: { children: ReactNode
     const cur = normalizeLocaleCode(getActiveLocaleHeader());
     return cur || 'en';
   });
+  const [dict, setDict] = useState<TranslationDict>(() => LOADED_DICTS[locale] || en);
+
+  useEffect(() => {
+    const cached = LOADED_DICTS[locale];
+    if (cached) {
+      setDict(cached);
+      return;
+    }
+    const loader = LOCALE_LOADERS[locale];
+    if (!loader) {
+      setDict(en);
+      return;
+    }
+    let cancelled = false;
+    void loader()
+      .then((loaded) => {
+        LOADED_DICTS[locale] = loaded;
+        if (!cancelled) {
+          setDict(loaded);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDict(en);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [locale]);
 
   useEffect(() => {
     const srv = normalizeLocaleCode(serverLanguage);
@@ -88,8 +112,6 @@ export function I18nProvider({ children, serverLanguage }: { children: ReactNode
     () => LOCALE_OPTIONS.find((o) => o.code === locale)?.bcp47 || 'en-US',
     [locale],
   );
-
-  const dict = DICTIONARIES[locale] || en;
 
   const t = useCallback(
     (key: TranslationKey, vars?: Record<string, string | number>) => {

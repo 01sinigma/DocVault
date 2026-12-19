@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import codecs
 import csv
+import datetime as _dt
 import email
 import html
 import io
+import math
 import os
 import re
+import threading
 from dataclasses import asdict, dataclass, field, is_dataclass
 from email import policy
 from email.utils import parsedate_to_datetime
@@ -17,7 +20,14 @@ from typing import Any
 
 import yaml
 
+from .hardware import get_resource_guard
 from .model_lifecycle import TTLLazyModel
+
+_PDFIUM_LOCK = threading.Lock()
+
+PARSE_PIPELINE_VERSION = 1
+CHUNK_PIPELINE_VERSION = 1
+TAG_RULES_VERSION = 1
 
 
 def decode_text_bytes(raw: bytes) -> str:
@@ -104,6 +114,8 @@ SUPPORTED_EXTENSIONS = {
 }
 
 VISUAL_OCR_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp"}
+_MAX_SHEET_ROWS = 5000
+_MAX_SHEET_COLS = 100
 
 # Deterministic regex patterns for exact extraction (zero LLM hallucination)
 PHONE_RE = re.compile(
@@ -164,7 +176,7 @@ _MONTH_MAP: dict[str, int] = {
 }
 _MONTH_WORDS = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
 DATE_RE = re.compile(
-    rf"(?:\b(?:\d{{2}}\.\d{{2}}\.\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}}"
+    rf"(?:\b(?:\d{{2}}(?:\.\d{{2}}\.|/\d{{2}}/|-\d{{2}}-)\d{{4}}|\d{{4}}(?:-\d{{2}}-|/\d{{2}}/|\.\d{{2}}\.)\d{{2}}"
     rf"|«?\d{{1,2}}»?\s*\.?\s*(?:de\s+|del\s+)?(?:{_MONTH_WORDS})\s+(?:de\s+|del\s+)?\d{{4}}"
     rf"|(?:{_MONTH_WORDS})\s+\d{{1,2}},?\s+\d{{4}})\b"
     rf"|\d{{4}}\s*年\s*\d{{1,2}}\s*月\s*\d{{1,2}}\s*日"
@@ -185,7 +197,9 @@ def normalize_multilingual_date(raw: str) -> str:
             return f"{y:04d}-{mo:02d}-{d:02d}"
     m_iso = re.match(r"^(\d{4})[-./](\d{2})[-./](\d{2})", s)
     if m_iso:
-        return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
+        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
     m_eu = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", s)
     if m_eu:
         d, mo, y = int(m_eu.group(1)), int(m_eu.group(2)), int(m_eu.group(3))
@@ -260,37 +274,153 @@ class ParsedDocument:
     quality_warning: str = ""
 
 
-def _needs_vlm_ocr(text: str, is_visual_doc: bool, min_chars: int = 30) -> bool:
-    """Heuristic detecting low-quality OCR or handwritten/formula pages needing VLM inspection."""
+_MOJIBAKE_RE = re.compile(r"(?:Ã[\x80-\xbf]|Ð[\x80-\xbf]|Ñ[\x80-\xbf]){2,}")
+
+
+def _needs_vlm_ocr(
+    text: str,
+    is_visual_doc: bool,
+    min_chars: int = 30,
+    blocks: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Heuristic detecting low-quality OCR, mojibake, sparse image-heavy pages, or blocks needing VLM."""
     if not is_visual_doc:
         return False
     stripped = text.strip()
     if len(stripped) < min_chars:
         return True
     garbled = sum(1 for ch in stripped if ch in "\ufffd□■▪▫" or (ord(ch) < 32 and ch not in "\n\r\t"))
-    return (garbled / max(1, len(stripped))) > 0.10
+    if (garbled / max(1, len(stripped))) > 0.10:
+        return True
+
+    # Detect UTF-8 mojibake (e.g., Ã¤ / Ð sequences)
+    mojibake_chars = sum(len(m.group(0)) for m in _MOJIBAKE_RE.finditer(stripped))
+    if (mojibake_chars / max(1, len(stripped))) > 0.15:
+        return True
+
+    # Detect OCR noise made mostly of isolated 1-char ASCII tokens or very low alphanumeric ratio
+    tokens = stripped.split()
+    if len(tokens) >= 12:
+        single_noise = sum(1 for tok in tokens if len(tok) == 1 and ord(tok) < 128 and tok not in "|*-•")
+        if (single_noise / len(tokens)) > 0.55:
+            return True
+    if len(stripped) >= 20 and (sum(1 for ch in stripped if ch.isalnum()) / len(stripped)) < 0.20:
+        return True
+
+    if blocks:
+        confs: list[float] = []
+        has_large_image = False
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            raw_conf = blk.get("confidence", blk.get("score"))
+            if isinstance(raw_conf, (int, float)):
+                confs.append(float(raw_conf))
+            kind = str(blk.get("kind") or blk.get("type") or "").lower()
+            if kind in {"figure", "image"}:
+                bbox = blk.get("bbox")
+                w, h = 0.0, 0.0
+                if isinstance(bbox, dict):
+                    if "width" in bbox or "height" in bbox:
+                        w = float(bbox.get("width") or 0.0)
+                        h = float(bbox.get("height") or 0.0)
+                    elif "x1" in bbox and "x0" in bbox:
+                        w = abs(float(bbox.get("x1") or 0.0) - float(bbox.get("x0") or 0.0))
+                        h = abs(float(bbox.get("y1") or 0.0) - float(bbox.get("y0") or 0.0))
+                elif isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+                    w = abs(float(bbox[2]) - float(bbox[0]))
+                    h = abs(float(bbox[3]) - float(bbox[1]))
+                if (w * h >= 20_000.0) or (w >= 150.0 and h >= 150.0) or (bbox is None and kind == "figure"):
+                    has_large_image = True
+        if confs and ((sum(confs) / len(confs)) < 0.55 or (min(confs) < 0.45 and len(stripped) < 250)):
+            return True
+        if has_large_image and len(stripped) < max(min_chars * 4, 150):
+            return True
+
+    return False
 
 
-def render_pdf_page_png(pdf_path: Path, page_num: int, out_path: Path, scale: float = 2.0) -> bool:
+def render_pdf_page_png(
+    pdf_path: Path,
+    page_num: int,
+    out_path: Path,
+    scale: float = 2.0,
+    password: str = "",
+) -> bool:
     """Render a 1-indexed PDF page to PNG using pypdfium2 for external VLM inspection."""
     try:
         import pypdfium2 as pdfium
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        pdf = pdfium.PdfDocument(str(pdf_path))
-        try:
-            idx = page_num - 1
-            if idx < 0 or idx >= len(pdf):
-                return False
-            page = pdf[idx]
-            bitmap = page.render(scale=scale)
-            pil_image = bitmap.to_pil()
-            pil_image.save(str(out_path), format="PNG")
-            return True
-        finally:
-            pdf.close()
+        with _PDFIUM_LOCK:
+            pdf = pdfium.PdfDocument(str(pdf_path), password=password or None)
+            try:
+                idx = page_num - 1
+                if idx < 0 or idx >= len(pdf):
+                    return False
+                page = pdf[idx]
+                try:
+                    bitmap = page.render(scale=scale)
+                    pil_image = bitmap.to_pil()
+                    pil_image.save(str(out_path), format="PNG")
+                    return True
+                finally:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+            finally:
+                pdf.close()
     except Exception:
         return False
+
+
+def render_pdf_pages_to_bytes(
+    pdf_path: Path,
+    page_nums: list[int],
+    *,
+    password: str = "",
+    dpi: int = 150,
+) -> tuple[dict[int, bytes], dict[int, bool]]:
+    """Open a PDF once, render requested 1-indexed pages to PNG bytes in memory, and flag blank pages."""
+    images_by_page: dict[int, bytes] = {}
+    blank_pages_map: dict[int, bool] = {}
+    if not page_nums:
+        return images_by_page, blank_pages_map
+    try:
+        import numpy as np
+        import pypdfium2 as pdfium
+
+        scale = max(0.5, float(dpi) / 72.0)
+        with _PDFIUM_LOCK:
+            pdf = pdfium.PdfDocument(str(pdf_path), password=password or None)
+            try:
+                total = len(pdf)
+                for p_num in sorted({int(p) for p in page_nums}):
+                    idx = p_num - 1
+                    if idx < 0 or idx >= total:
+                        continue
+                    page = pdf[idx]
+                    try:
+                        pil_image = page.render(scale=scale).to_pil()
+                        gray_arr = np.asarray(pil_image.convert("L"))
+                        is_blank = (int(gray_arr.max()) - int(gray_arr.min()) < 8) or (
+                            int(np.count_nonzero(gray_arr < 245)) < 50
+                        )
+                        blank_pages_map[p_num] = bool(is_blank)
+                        buf = io.BytesIO()
+                        pil_image.save(buf, format="PNG")
+                        images_by_page[p_num] = buf.getvalue()
+                    finally:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+            finally:
+                pdf.close()
+    except Exception:
+        pass
+    return images_by_page, blank_pages_map
 
 
 def _rows_to_markdown_table(rows: list[list[str]]) -> str:
@@ -331,7 +461,12 @@ def extract_markdown_tables(text: str, page_num: int) -> list[dict[str, Any]]:
                 for idx, raw_row in enumerate(block_lines):
                     if idx == 1:
                         continue
-                    cells = [c.strip() for c in raw_row.strip().strip("|").split("|")]
+                    inner = raw_row.strip()
+                    if inner.startswith("|"):
+                        inner = inner[1:]
+                    if inner.endswith("|") and not inner.endswith("\\|"):
+                        inner = inner[:-1]
+                    cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", inner)]
                     rows.append(cells)
                 buf = io.StringIO()
                 writer = csv.writer(buf)
@@ -353,10 +488,34 @@ def extract_markdown_tables(text: str, page_num: int) -> list[dict[str, Any]]:
     return tables
 
 
-def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
-    """Deterministic extraction of phones, emails, INN/KPP/OGRN, IBAN, dates, contract numbers, and sums."""
-    entities: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+_ENTITY_CHUNK_SIZE = 200_000
+_ENTITY_CHUNK_OVERLAP = 1_000
+
+
+def _normalize_money_number(raw_num: str) -> str:
+    """Normalize monetary numbers across EU/US thousands and decimal separators."""
+    s = (raw_num or "").replace("\u00a0", "").replace(" ", "").strip()
+    if not s:
+        return ""
+    if "." in s and "," in s:
+        if s.rfind(",") > s.rfind("."):
+            return s.replace(".", "").replace(",", ".")
+        return s.replace(",", "")
+    if "," in s:
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", s):
+            return s.replace(",", "")
+        return s.replace(",", ".")
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}", s):
+        return s.replace(".", "")
+    return s
+
+
+def _extract_entities_chunk(
+    text: str,
+    page_num: int,
+    entities: list[dict[str, Any]],
+    seen: set[tuple[str, str]],
+) -> None:
     mask_chars = list(text)
 
     def _mask_span(start: int, end: int) -> None:
@@ -441,16 +600,28 @@ def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
             _add("doc_number", val, val.lower())
 
     for m in MONEY_RE.finditer(text):
-        raw_num = (m.group("num_post") or m.group("num_pre") or "").replace("\u00a0", "").replace(" ", "")
-        if "." in raw_num and "," in raw_num:
-            if raw_num.rfind(",") > raw_num.rfind("."):
-                norm = raw_num.replace(".", "").replace(",", ".")
-            else:
-                norm = raw_num.replace(",", "")
-        else:
-            norm = raw_num.replace(",", ".")
+        raw_num = m.group("num_post") or m.group("num_pre") or ""
+        norm = _normalize_money_number(raw_num)
         _add("money", m.group(0).strip(), norm)
 
+
+def extract_entities(text: str, page_num: int) -> list[dict[str, Any]]:
+    """Deterministic extraction of phones, emails, INN/KPP/OGRN, IBAN, dates, contract numbers, and sums."""
+    if not text:
+        return []
+    entities: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    if len(text) <= _ENTITY_CHUNK_SIZE:
+        _extract_entities_chunk(text, page_num, entities, seen)
+        return entities
+    step = _ENTITY_CHUNK_SIZE - _ENTITY_CHUNK_OVERLAP
+    pos = 0
+    while pos < len(text):
+        chunk = text[pos : pos + _ENTITY_CHUNK_SIZE]
+        _extract_entities_chunk(chunk, page_num, entities, seen)
+        if pos + _ENTITY_CHUNK_SIZE >= len(text):
+            break
+        pos += step
     return entities
 
 
@@ -487,9 +658,9 @@ DEFAULT_TAG_DEFINITIONS: list[dict[str, Any]] = [
     {"tag_type": "counterparty", "label": "Контрагент", "description": "Поставщики, заказчики, покупатели из таблиц", "regex_pattern": "", "table_column_hints": ["контрагент", "поставщик", "заказчик", "покупатель", "плательщик", "получатель", "vendor", "client", "supplier", "cliente", "fournisseur"], "link_documents": True, "is_builtin": True},
     {"tag_type": "vat", "label": "НДС", "description": "Ставка или сумма НДС", "regex_pattern": r"(?:НДС|без\s+НДС)\s*[:\-]?\s*(\d{1,2}\s*%|\d[\d\s\u00a0]*(?:[.,]\d{2})?|не\s+облагается)", "table_column_hints": ["ндс", "ставка ндс", "сумма ндс"], "link_documents": False, "is_builtin": True},
     {"tag_type": "organization", "label": "Организация / ведомство", "description": "Компании, ведомства, учреждения и отправители", "regex_pattern": "", "table_column_hints": ["организация", "компания", "контрагент", "ведомство", "отправитель", "получатель", "behörde", "firma"], "link_documents": True, "is_builtin": True},
-    {"tag_type": "person", "label": "Персона / ФИО", "description": "Имена сотрудников, руководителей и контактных лиц", "regex_pattern": "", "table_column_hints": ["фио", "сотрудник", "руководитель", "контакт", "клиент", "получатель", "name"], "link_documents": True, "is_builtin": True},
+    {"tag_type": "person", "label": "Персона / ФИО", "description": "Имена сотрудников, руководителей и контактных лиц", "regex_pattern": "", "table_column_hints": ["фио", "полное имя", "сотрудник", "руководитель", "контакт", "клиент", "получатель", "full name", "person name", "contact name"], "link_documents": True, "is_builtin": True},
     {"tag_type": "project", "label": "Проект / тема", "description": "Названия проектов, объектов и направлений", "regex_pattern": "", "table_column_hints": ["проект", "объект", "направление", "project"], "link_documents": True, "is_builtin": True},
-    {"tag_type": "deadline", "label": "Срок / дедлайн", "description": "Крайние сроки исполнения и подачи документов", "regex_pattern": "", "table_column_hints": ["срок", "дедлайн", "до", "frist", "deadline"], "link_documents": False, "is_builtin": True},
+    {"tag_type": "deadline", "label": "Срок / дедлайн", "description": "Крайние сроки исполнения и подачи документов", "regex_pattern": "", "table_column_hints": ["срок", "дедлайн", "frist", "deadline"], "link_documents": False, "is_builtin": True},
     {"tag_type": "doctor", "label": "Врач / специалист", "description": "Лечащие врачи, профильные специалисты", "regex_pattern": "", "table_column_hints": ["врач", "доктор", "терапевт", "специалист", "arzt", "dr.", "doctor"], "link_documents": True, "is_builtin": True},
     {"tag_type": "clinic", "label": "Клиника / праксис", "description": "Медицинские клиники, больницы, лаборатории и праксисы", "regex_pattern": "", "table_column_hints": ["клиника", "поликлиника", "больница", "лаборатория", "praxis", "klinik", "krankenhaus", "mvz"], "link_documents": True, "is_builtin": True},
     {"tag_type": "medication", "label": "Назначение / препарат", "description": "Лекарства, рецепты, схемы и дозировки", "regex_pattern": "", "table_column_hints": ["препарат", "лекарство", "рецепт", "дозировка", "medikament", "rezept", "wirkstoff"], "link_documents": False, "is_builtin": True},
@@ -498,13 +669,96 @@ DEFAULT_TAG_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+def _has_nested_redos_quantifier(pattern: str) -> bool:
+    """Detect nested/multiple unfixed quantifiers inside quantified groups (catastrophic backtracking)."""
+    stack: list[dict[str, Any]] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            # Skip inline comments (?#...)
+            if pattern.startswith("(?#", i):
+                end_c = pattern.find(")", i + 3)
+                if end_c != -1:
+                    i = end_c + 1
+                    continue
+            stack.append({"has_unfixed": False, "unfixed_count": 0})
+            i += 1
+            continue
+        if ch == ")":
+            frame = stack.pop() if stack else {"has_unfixed": False, "unfixed_count": 0}
+            j = i + 1
+            has_outer_quant = False
+            outer_unbounded = False
+            if j < n and pattern[j] in "+*?{":
+                if pattern[j] == "{":
+                    m_q = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[j:])
+                    if m_q:
+                        has_outer_quant = True
+                        lo, hi = int(m_q.group(1)), m_q.group(2)
+                        outer_unbounded = (hi == "") or (hi is not None and int(hi) != lo)
+                        j += len(m_q.group(0))
+                else:
+                    has_outer_quant = True
+                    outer_unbounded = pattern[j] in "+*"
+                    j += 1
+                if j < n and pattern[j] in "?+":
+                    j += 1
+            if has_outer_quant and (frame["has_unfixed"] or (outer_unbounded and frame["unfixed_count"] >= 1)):
+                return True
+            if stack:
+                if frame["has_unfixed"] or outer_unbounded:
+                    stack[-1]["has_unfixed"] = True
+                stack[-1]["unfixed_count"] += frame["unfixed_count"] + (1 if outer_unbounded else 0)
+            i = j
+            continue
+        if ch in "+*":
+            if stack:
+                stack[-1]["has_unfixed"] = True
+                stack[-1]["unfixed_count"] += 1
+            i += 1
+            if i < n and pattern[i] in "?+":
+                i += 1
+            continue
+        if ch == "{":
+            m_q = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[i:])
+            if m_q:
+                lo, hi = int(m_q.group(1)), m_q.group(2)
+                if (hi == "") or (hi is not None and int(hi) != lo):
+                    if stack:
+                        stack[-1]["has_unfixed"] = True
+                        stack[-1]["unfixed_count"] += 1
+                i += len(m_q.group(0))
+                if i < n and pattern[i] in "?+":
+                    i += 1
+                continue
+        i += 1
+    return False
+
+
 def validate_tag_regex(pattern: str) -> re.Pattern[str] | None:
-    """Compile and validate a tag regex, rejecting invalid syntax or empty-string matches."""
+    """Compile and validate a tag regex, rejecting invalid syntax, empty-string matches, or ReDoS."""
     cleaned = (pattern or "").strip()
     if not cleaned:
         return None
     if len(cleaned) > 512:
         raise ValueError("Regex pattern exceeds 512 characters limit.")
+    if _has_nested_redos_quantifier(cleaned):
+        raise ValueError("Регулярное выражение содержит небезопасные вложенные квантификаторы (риск ReDoS).")
     try:
         compiled = re.compile(cleaned, re.IGNORECASE)
     except re.error as exc:
@@ -550,9 +804,9 @@ def normalize_tag_value(tag_type: str, raw_val: str) -> str:
             digits = "7" + digits[1:]
         return digits if 7 <= len(digits) <= 15 else val.lower()
     if tag_type == "money":
-        m = re.search(r"(\d[\d\s\u00a0]*(?:[.,]\d{1,2})?)", val)
+        m = re.search(rf"({_MONEY_NUM})", val)
         if m:
-            return m.group(1).replace("\u00a0", "").replace(" ", "").replace(",", ".")
+            return _normalize_money_number(m.group(1))
     if tag_type in {"inn", "kpp", "ogrn", "bik", "bank_account"}:
         digits = "".join(ch for ch in val if ch.isdigit())
         if digits:
@@ -659,7 +913,8 @@ def extract_dynamic_tags_from_page_and_tables(
             if not hints:
                 continue
             ttype = str(td["tag_type"])
-            matched_cols = [c_i for c_i, hdr in enumerate(headers) if hdr and any(h in hdr for h in hints)]
+            hint_patterns = [re.compile(rf"(?<!\w){re.escape(h)}(?!\w)") for h in hints]
+            matched_cols = [c_i for c_i, hdr in enumerate(headers) if hdr and any(hp.search(hdr) for hp in hint_patterns)]
             if not matched_cols:
                 continue
             for r_idx, row in enumerate(rows[1:], start=1):
@@ -669,8 +924,10 @@ def extract_dynamic_tags_from_page_and_tables(
                     cell_val = row[c_i].strip()
                     if not cell_val or cell_val.lower() in skip_cell_vals:
                         continue
-                    # For numeric identifier types, avoid grabbing non-numeric header/label prose
-                    if ttype in {"inn", "kpp", "ogrn", "bik", "bank_account"} and not any(ch.isdigit() for ch in cell_val):
+                    # For numeric identifier/money types, avoid grabbing non-numeric header prose or bare years
+                    if ttype in {"inn", "kpp", "ogrn", "bik", "bank_account", "money"} and not any(ch.isdigit() for ch in cell_val):
+                        continue
+                    if ttype == "money" and cell_val.isdigit() and len(cell_val) == 4 and 1900 <= int(cell_val) <= 2100:
                         continue
                     norm = normalize_tag_value(ttype, cell_val)
                     _add(t_idx, r_idx, ttype, cell_val, norm, "table_header")
@@ -698,8 +955,8 @@ def _sanitize_broken_md_images(text: str) -> str:
         alt = (match.group(1) or "").strip()
         filename = Path((match.group(2) or "").strip()).name or "image"
         if alt:
-            return f"*[Иллюстрация: {alt}]*"
-        return f"*[Иллюстрация в оригинале: {filename}]*"
+            return f"*[Image: {alt}]*"
+        return f"*[Image in original: {filename}]*"
 
     return _UNRESOLVED_MD_IMG_RE.sub(_repl, text)
 
@@ -749,15 +1006,22 @@ class DocumentParser:
         max_pages: int = 100,
         min_chars_per_page: int = 30,
         ttl_seconds: float = 180.0,
+        num_workers: int | None = None,
+        pool_size: int | None = None,
+        parse_timeout: float | None = None,
     ) -> None:
         self.backend = backend
         self.cache_dir = cache_dir
         self.max_pages = max_pages
         self.min_chars_per_page = min_chars_per_page
+        self.num_workers = int(num_workers) if (num_workers is not None and int(num_workers) > 0) else None
+        self.pool_size = int(pool_size) if (pool_size is not None and int(pool_size) > 0) else None
+        self.parse_timeout = float(parse_timeout) if (parse_timeout is not None and float(parse_timeout) > 0) else None
         self._lazy_parser = TTLLazyModel(
             name=f"ocr:{backend}",
             loader=self._load_liteparse,
             ttl_seconds=ttl_seconds,
+            on_unload=lambda inst: inst.close() if hasattr(inst, "close") else None,
         )
 
     def _load_liteparse(self) -> Any:
@@ -766,20 +1030,42 @@ class DocumentParser:
             os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
         from liteparse import LiteParse
 
+        kwargs: dict[str, Any] = {
+            "ocr_backend": self.backend,
+            "ocr_enabled": True,
+            "max_pages": self.max_pages,
+            "output_format": "markdown",
+            "extract_blocks": True,
+            "quiet": True,
+        }
+        if self.num_workers is not None:
+            kwargs["num_workers"] = self.num_workers
+        if self.pool_size is not None:
+            kwargs["pool_size"] = self.pool_size
+            if self.parse_timeout is not None:
+                kwargs["parse_timeout"] = self.parse_timeout
         try:
-            return LiteParse(
-                ocr_backend=self.backend,
-                ocr_enabled=True,
-                max_pages=self.max_pages,
-                output_format="markdown",
-                extract_blocks=True,
-                quiet=True,
-            )
+            return LiteParse(**kwargs)
         except TypeError:
-            return LiteParse(ocr_backend=self.backend)
+            kwargs.pop("parse_timeout", None)
+            kwargs.pop("pool_size", None)
+            try:
+                return LiteParse(**kwargs)
+            except TypeError:
+                kwargs.pop("num_workers", None)
+                try:
+                    return LiteParse(**kwargs)
+                except TypeError:
+                    return LiteParse(ocr_backend=self.backend)
 
     def _get_liteparse(self) -> Any:
         return self._lazy_parser.get()
+
+    def unload(self) -> bool:
+        return self._lazy_parser.unload_if_idle(force=True)
+
+    def close(self) -> None:
+        self._lazy_parser.unload_if_idle(force=True)
 
     @staticmethod
     def _serialize_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
@@ -813,12 +1099,14 @@ class DocumentParser:
         if ext in {".txt", ".md", ".csv"}:
             raw_text = decode_text_bytes(file_path.read_bytes())
             if ext == ".csv":
-                raw_text = self._csv_to_markdown(raw_text)
+                raw_text, truncated = self._csv_to_markdown_bounded(raw_text)
+                if truncated:
+                    quality_warning = f"CSV обрезан по лимиту ({_MAX_SHEET_ROWS} строк / {_MAX_SHEET_COLS} колонок)."
             elif ext == ".md":
                 doc_type = "note"
                 yaml_meta, wikilinks, raw_text_clean = self._extract_markdown_meta(raw_text)
                 if raw_text_clean.strip():
-                    raw_text = raw_text
+                    raw_text = raw_text_clean
             chunks = self._split_text_pages(raw_text, chars_per_page=3500)
             if len(chunks) > self.max_pages:
                 chunks = chunks[: self.max_pages]
@@ -871,9 +1159,13 @@ class DocumentParser:
 
         elif ext == ".xlsx":
             pages, truncated = self._parse_xlsx(file_path)
+            if truncated:
+                quality_warning = f"Таблица Excel обрезана по лимиту ({self.max_pages} листов / {_MAX_SHEET_ROWS} строк / {_MAX_SHEET_COLS} колонок)."
 
         elif ext == ".xls":
             pages, truncated = self._parse_xls(file_path)
+            if truncated:
+                quality_warning = f"Таблица Excel обрезана по лимиту ({self.max_pages} листов / {_MAX_SHEET_ROWS} строк / {_MAX_SHEET_COLS} колонок)."
 
         elif ext == ".eml":
             doc_type = "email"
@@ -892,6 +1184,7 @@ class DocumentParser:
         elif ext == ".msg":
             doc_type = "email"
             msg_md, attachments, meta = self._parse_msg(file_path)
+            quality_warning = str(meta.pop("quality_warning", "") or "")
             sender = meta.get("sender", "")
             recipient = meta.get("recipient", "")
             subject = meta.get("subject", "")
@@ -912,21 +1205,38 @@ class DocumentParser:
                         os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
                     from liteparse import LiteParse
 
-                    temp_pw_parser = LiteParse(
-                        ocr_backend=self.backend,
-                        ocr_enabled=True,
-                        max_pages=self.max_pages,
-                        output_format="markdown",
-                        extract_blocks=True,
-                        quiet=True,
-                        password=password,
-                    )
-                    parser = temp_pw_parser
+                    pw_kwargs: dict[str, Any] = {
+                        "ocr_backend": self.backend,
+                        "ocr_enabled": True,
+                        "max_pages": self.max_pages,
+                        "output_format": "markdown",
+                        "extract_blocks": True,
+                        "quiet": True,
+                        "password": password,
+                    }
+                    if self.num_workers is not None:
+                        pw_kwargs["num_workers"] = self.num_workers
+                    try:
+                        temp_pw_parser = LiteParse(**pw_kwargs)
+                    except TypeError:
+                        pw_kwargs.pop("num_workers", None)
+                        temp_pw_parser = LiteParse(**pw_kwargs)
+                    res = temp_pw_parser.parse(file_path)
                 else:
-                    parser = self._get_liteparse()
-                res = parser.parse(file_path)
+                    with self._lazy_parser.acquire() as parser:
+                        res = parser.parse(file_path)
+            except Exception as exc:
+                if type(exc).__name__ == "ParseTimeoutError" or "timed out" in str(exc).lower() or "exceeded" in str(exc).lower() and "worker process was killed" in str(exc).lower():
+                    get_resource_guard().record_parse_timeout()
+                    raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
+                raise
             finally:
                 if temp_pw_parser is not None:
+                    if hasattr(temp_pw_parser, "close"):
+                        try:
+                            temp_pw_parser.close()
+                        except Exception:
+                            pass
                     del temp_pw_parser
             raw_pages = getattr(res, "pages", None)
             total_pages = int(getattr(res, "total_pages", 0) or 0)
@@ -945,7 +1255,7 @@ class DocumentParser:
                             "page_num": p_num,
                             "text": p_text,
                             "blocks": p_blocks,
-                            "needs_vlm_ocr": _needs_vlm_ocr(p_text, is_visual, self.min_chars_per_page),
+                            "needs_vlm_ocr": _needs_vlm_ocr(p_text, is_visual, self.min_chars_per_page, blocks=p_blocks),
                         }
                     )
             else:
@@ -958,12 +1268,13 @@ class DocumentParser:
                     truncated = True
                 for idx, p_text in enumerate(split_pages, start=1):
                     cleaned = _sanitize_broken_md_images(p_text.strip())
+                    p_blocks = blocks if idx == 1 else []
                     pages.append(
                         {
                             "page_num": idx,
                             "text": cleaned,
-                            "blocks": blocks if idx == 1 else [],
-                            "needs_vlm_ocr": _needs_vlm_ocr(cleaned, is_visual, self.min_chars_per_page),
+                            "blocks": p_blocks,
+                            "needs_vlm_ocr": _needs_vlm_ocr(cleaned, is_visual, self.min_chars_per_page, blocks=p_blocks),
                         }
                     )
 
@@ -1000,7 +1311,24 @@ class DocumentParser:
         )
 
     @staticmethod
-    def _parse_docx(file_path: Path) -> str:
+    def _docx_table_to_markdown(tbl: Any) -> str:
+        rows: list[list[str]] = []
+        for row in tbl.rows:
+            row_vals: list[str] = []
+            seen_tcs: set[Any] = set()
+            for cell in row.cells:
+                tc = getattr(cell, "_tc", None)
+                if tc is not None:
+                    if tc in seen_tcs:
+                        continue
+                    seen_tcs.add(tc)
+                row_vals.append(cell.text.strip())
+            if any(row_vals):
+                rows.append(row_vals)
+        return _rows_to_markdown_table(rows)
+
+    @classmethod
+    def _parse_docx(cls, file_path: Path) -> str:
         from docx import Document
         from docx.oxml.table import CT_Tbl
         from docx.oxml.text.paragraph import CT_P
@@ -1008,7 +1336,35 @@ class DocumentParser:
         from docx.text.paragraph import Paragraph
 
         doc = Document(str(file_path))
-        blocks_md: list[str] = []
+        header_blocks: list[str] = []
+        footer_blocks: list[str] = []
+        seen_hf_elements: set[Any] = set()
+
+        def _collect_hf(hf: Any, target: list[str]) -> None:
+            if hf is None or getattr(hf, "is_linked_to_previous", False):
+                return
+            el = getattr(hf, "_element", None)
+            if el is not None:
+                if el in seen_hf_elements:
+                    return
+                seen_hf_elements.add(el)
+            for para in getattr(hf, "paragraphs", []) or []:
+                txt = para.text.strip()
+                if txt:
+                    target.append(txt)
+            for tbl in getattr(hf, "tables", []) or []:
+                md_tbl = cls._docx_table_to_markdown(tbl)
+                if md_tbl:
+                    target.append(md_tbl)
+
+        for section in doc.sections:
+            _collect_hf(section.header, header_blocks)
+            _collect_hf(section.footer, footer_blocks)
+            if getattr(section, "different_first_page_header_footer", False):
+                _collect_hf(section.first_page_header, header_blocks)
+                _collect_hf(section.first_page_footer, footer_blocks)
+
+        blocks_md: list[str] = list(header_blocks)
         for child in doc.element.body.iterchildren():
             if isinstance(child, CT_P):
                 para = Paragraph(child, doc)
@@ -1024,22 +1380,32 @@ class DocumentParser:
                     blocks_md.append(txt)
             elif isinstance(child, CT_Tbl):
                 tbl = Table(child, doc)
-                rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
-                md_tbl = _rows_to_markdown_table(rows)
+                md_tbl = cls._docx_table_to_markdown(tbl)
                 if md_tbl:
                     blocks_md.append(md_tbl)
+        blocks_md.extend(footer_blocks)
         return "\n\n".join(blocks_md)
 
     @staticmethod
     def _parse_odt(file_path: Path) -> str:
-        """Parse OpenDocument (.odt) paragraphs, headings, and tables via native ZIP/XML."""
+        """Parse OpenDocument (.odt) paragraphs, headings, nested sections, and tables via native ZIP/XML."""
         import xml.etree.ElementTree as ET
         import zipfile
 
+        max_xml_bytes = 32 * 1024 * 1024
+        max_col_repeat = 64
         with zipfile.ZipFile(file_path, "r") as zf:
-            if "content.xml" not in zf.namelist():
-                raise ValueError(f"Invalid ODT archive (missing content.xml): {file_path.name}")
-            root = ET.fromstring(zf.read("content.xml"))
+            try:
+                info = zf.getinfo("content.xml")
+            except KeyError as exc:
+                raise ValueError(f"Invalid ODT archive (missing content.xml): {file_path.name}") from exc
+            if info.file_size > max_xml_bytes:
+                raise ValueError(f"ODT content.xml exceeds 32 MB limit ({info.file_size} bytes): {file_path.name}")
+            with zf.open(info, "r") as xfh:
+                xml_bytes = xfh.read(max_xml_bytes + 1)
+            if len(xml_bytes) > max_xml_bytes:
+                raise ValueError(f"ODT content.xml exceeds 32 MB limit: {file_path.name}")
+            root = ET.fromstring(xml_bytes)
 
         def _local_tag(tag: str) -> str:
             return tag.split("}", 1)[1] if "}" in tag else tag
@@ -1053,39 +1419,55 @@ class DocumentParser:
             return ""
 
         blocks_md: list[str] = []
-        for child in body:
-            lt = _local_tag(child.tag)
-            if lt == "h":
-                txt = " ".join("".join(child.itertext()).split()).strip()
-                if txt:
-                    lvl_raw = next((v for k, v in child.attrib.items() if k.endswith("outline-level")), "1")
-                    lvl = min(4, max(1, int(lvl_raw))) if str(lvl_raw).isdigit() else 1
-                    blocks_md.append(f"{'#' * lvl} {txt}")
-            elif lt == "p":
-                txt = " ".join("".join(child.itertext()).split()).strip()
-                if txt:
-                    blocks_md.append(txt)
-            elif lt == "table":
-                rows: list[list[str]] = []
-                for tr in child:
-                    if _local_tag(tr.tag) != "table-row":
-                        continue
-                    row_cells: list[str] = []
-                    for tc in tr:
-                        if _local_tag(tc.tag) != "table-cell":
-                            continue
-                        cell_txt = " ".join("".join(tc.itertext()).split()).strip()
-                        row_cells.append(cell_txt)
-                    if any(row_cells):
-                        rows.append(row_cells)
-                md_tbl = _rows_to_markdown_table(rows)
-                if md_tbl:
-                    blocks_md.append(md_tbl)
-            elif lt == "list":
-                for item in child:
-                    txt = " ".join("".join(item.itertext()).split()).strip()
+
+        def _walk_odt(node: ET.Element) -> None:
+            for child in node:
+                lt = _local_tag(child.tag)
+                if lt == "section":
+                    _walk_odt(child)
+                elif lt == "h":
+                    txt = " ".join("".join(child.itertext()).split()).strip()
                     if txt:
-                        blocks_md.append(f"- {txt}")
+                        lvl_raw = next((v for k, v in child.attrib.items() if k.endswith("outline-level")), "1")
+                        lvl = min(4, max(1, int(lvl_raw))) if str(lvl_raw).isdigit() else 1
+                        blocks_md.append(f"{'#' * lvl} {txt}")
+                elif lt == "p":
+                    txt = " ".join("".join(child.itertext()).split()).strip()
+                    if txt:
+                        blocks_md.append(txt)
+                elif lt == "table":
+                    rows: list[list[str]] = []
+                    for tr in child:
+                        if _local_tag(tr.tag) != "table-row":
+                            continue
+                        row_cells: list[str] = []
+                        for tc in tr:
+                            if _local_tag(tc.tag) != "table-cell":
+                                continue
+                            rep_raw = next(
+                                (v for k, v in tc.attrib.items() if _local_tag(k) == "number-columns-repeated"),
+                                "1",
+                            )
+                            try:
+                                rep = min(max_col_repeat, max(1, int(rep_raw)))
+                            except ValueError:
+                                rep = 1
+                            cell_txt = " ".join("".join(tc.itertext()).split()).strip()
+                            row_cells.extend([cell_txt] * rep)
+                        while row_cells and row_cells[-1] == "":
+                            row_cells.pop()
+                        if row_cells:
+                            rows.append(row_cells)
+                    md_tbl = _rows_to_markdown_table(rows)
+                    if md_tbl:
+                        blocks_md.append(md_tbl)
+                elif lt == "list":
+                    for item in child:
+                        txt = " ".join("".join(item.itertext()).split()).strip()
+                        if txt:
+                            blocks_md.append(f"- {txt}")
+
+        _walk_odt(body)
         return "\n\n".join(blocks_md)
 
     @classmethod
@@ -1188,6 +1570,28 @@ class DocumentParser:
             raise ValueError(f"No readable text extracted from .doc: {file_path.name}")
         return text, "Извлечён черновой текст .doc (установите LibreOffice/antiword для точного разбора)."
 
+    @staticmethod
+    def _format_excel_cell(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, _dt.datetime):
+            if val.hour == 0 and val.minute == 0 and val.second == 0:
+                return val.strftime("%d.%m.%Y")
+            return val.strftime("%d.%m.%Y %H:%M")
+        if isinstance(val, _dt.date):
+            return val.strftime("%d.%m.%Y")
+        if isinstance(val, _dt.time):
+            return val.strftime("%H:%M:%S")
+        if isinstance(val, bool):
+            return str(val)
+        if isinstance(val, float):
+            if math.isnan(val) or math.isinf(val):
+                return ""
+            if val.is_integer():
+                return str(int(val))
+            return str(val)
+        return str(val).strip()
+
     def _parse_xlsx(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
         import openpyxl
 
@@ -1201,9 +1605,17 @@ class DocumentParser:
                     break
                 ws = wb[sheet_name]
                 rows: list[list[str]] = []
-                for r in ws.iter_rows(values_only=True):
-                    if any(v is not None and str(v).strip() != "" for v in r):
-                        rows.append(["" if v is None else str(v) for v in r])
+                for r_idx, r in enumerate(ws.iter_rows(values_only=True)):
+                    if r_idx >= _MAX_SHEET_ROWS:
+                        truncated = True
+                        break
+                    if len(r) > _MAX_SHEET_COLS:
+                        if any(v is not None and str(v).strip() != "" for v in r[_MAX_SHEET_COLS:]):
+                            truncated = True
+                        r = r[:_MAX_SHEET_COLS]
+                    formatted = [self._format_excel_cell(v) for v in r]
+                    if any(v != "" for v in formatted):
+                        rows.append(formatted)
                 md_tbl = _rows_to_markdown_table(rows) if rows else "_Пустой лист_"
                 txt = f"# Лист: {sheet_name}\n\n{md_tbl}"
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
@@ -1214,37 +1626,49 @@ class DocumentParser:
         return pages, truncated
 
     def _parse_xls(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
-        import datetime as _dt
         import xlrd
 
         wb = xlrd.open_workbook(str(file_path))
         pages: list[dict[str, Any]] = []
         truncated = False
-        for idx, sheet_name in enumerate(wb.sheet_names(), start=1):
-            if idx > self.max_pages:
-                truncated = True
-                break
-            sh = wb.sheet_by_name(sheet_name)
-            rows: list[list[str]] = []
-            for r_i in range(sh.nrows):
-                row_vals: list[str] = []
-                for c_i in range(sh.ncols):
-                    cell = sh.cell(r_i, c_i)
-                    if cell.ctype == xlrd.XL_CELL_DATE:
-                        dt = xlrd.xldate_as_datetime(cell.value, wb.datemode)
-                        sval = dt.strftime("%d.%m.%Y") if isinstance(dt, _dt.datetime) else str(dt)
-                    elif cell.ctype == xlrd.XL_CELL_NUMBER and isinstance(cell.value, float) and cell.value.is_integer():
-                        sval = str(int(cell.value))
-                    elif cell.ctype == xlrd.XL_CELL_EMPTY:
-                        sval = ""
-                    else:
-                        sval = str(cell.value).strip()
-                    row_vals.append(sval)
-                if any(v != "" for v in row_vals):
-                    rows.append(row_vals)
-            md_tbl = _rows_to_markdown_table(rows) if rows else "_Пустой лист_"
-            txt = f"# Лист: {sheet_name}\n\n{md_tbl}"
-            pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+        try:
+            for idx, sheet_name in enumerate(wb.sheet_names(), start=1):
+                if idx > self.max_pages:
+                    truncated = True
+                    break
+                sh = wb.sheet_by_name(sheet_name)
+                if sh.nrows > _MAX_SHEET_ROWS or sh.ncols > _MAX_SHEET_COLS:
+                    truncated = True
+                max_r = min(sh.nrows, _MAX_SHEET_ROWS)
+                max_c = min(sh.ncols, _MAX_SHEET_COLS)
+                rows: list[list[str]] = []
+                for r_i in range(max_r):
+                    row_vals: list[str] = []
+                    for c_i in range(max_c):
+                        cell = sh.cell(r_i, c_i)
+                        if cell.ctype == xlrd.XL_CELL_DATE:
+                            try:
+                                dt = xlrd.xldate_as_datetime(cell.value, wb.datemode)
+                                sval = dt.strftime("%d.%m.%Y") if isinstance(dt, _dt.datetime) else str(dt)
+                            except Exception:
+                                sval = str(cell.value).strip()
+                        elif cell.ctype == xlrd.XL_CELL_NUMBER and isinstance(cell.value, float) and cell.value.is_integer():
+                            sval = str(int(cell.value))
+                        elif cell.ctype == xlrd.XL_CELL_EMPTY:
+                            sval = ""
+                        else:
+                            sval = str(cell.value).strip()
+                        row_vals.append(sval)
+                    if any(v != "" for v in row_vals):
+                        rows.append(row_vals)
+                md_tbl = _rows_to_markdown_table(rows) if rows else "_Пустой лист_"
+                txt = f"# Лист: {sheet_name}\n\n{md_tbl}"
+                pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+        finally:
+            try:
+                wb.release_resources()
+            except Exception:
+                pass
         if not pages:
             pages.append({"page_num": 1, "text": "_Пустая книга Excel (.xls)_", "blocks": [], "needs_vlm_ocr": False})
         return pages, truncated
@@ -1258,7 +1682,17 @@ class DocumentParser:
         return rtf_to_text(raw_str).strip()
 
     @staticmethod
-    def _parse_eml(file_path: Path) -> tuple[str, list[tuple[str, bytes]], dict[str, Any]]:
+    def _html_to_text(raw_html: str) -> str:
+        cleaned = re.sub(r"<(style|script|head)\b[^>]*>.*?</\1>", "", raw_html or "", flags=re.IGNORECASE | re.DOTALL)
+        cleaned = re.sub(r"</t[dh]\s*>", " | ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"<br\s*/?>|</(?:p|tr|div)\s*>", "\n", cleaned, flags=re.IGNORECASE)
+        stripped = re.sub(r"<[^>]+>", " ", cleaned)
+        unescaped = html.unescape(stripped)
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in unescaped.splitlines()]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+    @classmethod
+    def _parse_eml(cls, file_path: Path) -> tuple[str, list[tuple[str, bytes]], dict[str, Any]]:
         msg = email.message_from_bytes(file_path.read_bytes(), policy=policy.default)
         subject = str(msg.get("Subject", "") or "").strip()
         sender = str(msg.get("From", "") or "").strip()
@@ -1285,7 +1719,10 @@ class DocumentParser:
             headers.append(f"- **Копия:** {cc}")
         plain_parts: list[str] = []
         html_parts: list[str] = []
+        rfc822_parts: list[str] = []
+        rfc822_part_ids: set[int] = set()
         attachments: list[tuple[str, bytes]] = []
+        _img_exts = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico"}
 
         def _safe_part_text(part_obj: Any) -> str:
             try:
@@ -1306,13 +1743,21 @@ class DocumentParser:
             for part in msg.walk():
                 if part is msg:
                     continue
-                disp = part.get_content_disposition()
-                ctype = part.get_content_type()
+                ctype = (part.get_content_type() or "").lower()
+                if id(part) in rfc822_part_ids:
+                    if ctype == "text/plain":
+                        rfc822_parts.append(_safe_part_text(part))
+                    continue
+                disp = (part.get_content_disposition() or "").lower()
                 fname = part.get_filename()
+                cid = str(part.get("Content-ID") or "").strip()
                 if ctype == "message/rfc822":
                     sub_payload = part.get_payload()
                     sub_msgs = sub_payload if isinstance(sub_payload, list) else [sub_payload]
                     for sub in sub_msgs:
+                        if hasattr(sub, "walk"):
+                            for sub_p in sub.walk():
+                                rfc822_part_ids.add(id(sub_p))
                         if hasattr(sub, "as_bytes"):
                             nested_count += 1
                             sub_name = Path(fname).name if fname else f"forwarded_{nested_count}.eml"
@@ -1322,19 +1767,23 @@ class DocumentParser:
                             sub_from = str(sub.get("From", "") or "").strip()
                             if sub_subj or sub_from:
                                 meta_hdr = " | ".join(x for x in (sub_subj, sub_from) if x)
-                                plain_parts.append(f"--- Вложенное письмо ({sub_name}): {meta_hdr} ---")
+                                rfc822_parts.append(f"--- Вложенное письмо ({sub_name}): {meta_hdr} ---")
                             attachments.append((sub_name, sub.as_bytes()))
                     continue
                 if disp == "attachment" or fname:
                     payload = part.get_payload(decode=True)
                     if payload and fname:
+                        is_img = ctype.startswith("image/") or Path(fname).suffix.lower() in _img_exts
+                        is_inline = (disp == "inline") or bool(cid)
+                        if is_img and is_inline and len(payload) < 15360:
+                            continue
                         attachments.append((Path(fname).name, payload))
                 elif ctype == "text/plain":
                     plain_parts.append(_safe_part_text(part))
                 elif ctype == "text/html":
                     html_parts.append(_safe_part_text(part))
         else:
-            ctype = msg.get_content_type()
+            ctype = (msg.get_content_type() or "").lower()
             content = _safe_part_text(msg)
             if ctype == "text/html":
                 html_parts.append(content)
@@ -1343,9 +1792,10 @@ class DocumentParser:
 
         body = "\n\n".join(p.strip() for p in plain_parts if p and p.strip())
         if not body and html_parts:
-            raw_html = "\n".join(html_parts)
-            stripped = re.sub(r"<[^>]+>", " ", raw_html)
-            body = html.unescape(re.sub(r"\s+", " ", stripped)).strip()
+            body = cls._html_to_text("\n".join(html_parts))
+        if rfc822_parts:
+            rfc_block = "\n\n".join(p.strip() for p in rfc822_parts if p and p.strip())
+            body = f"{body}\n\n{rfc_block}".strip() if body else rfc_block
 
         if attachments:
             att_list = ", ".join(name for name, _ in attachments)
@@ -1367,28 +1817,12 @@ class DocumentParser:
             },
         )
 
-    @staticmethod
-    def _parse_msg(file_path: Path) -> tuple[str, list[tuple[str, bytes]], dict[str, Any]]:
+    @classmethod
+    def _parse_msg(cls, file_path: Path) -> tuple[str, list[tuple[str, bytes]], dict[str, Any]]:
         """Parse Outlook .msg via optional extract_msg or built-in OLE/UTF-16LE header & body extractor."""
         try:
             import extract_msg  # type: ignore
-
-            m = extract_msg.Message(str(file_path))
-            subject = str(getattr(m, "subject", "") or "").strip()
-            sender = str(getattr(m, "sender", "") or "").strip()
-            recipient = str(getattr(m, "to", "") or "").strip()
-            raw_date = str(getattr(m, "date", "") or "").strip()
-            body = str(getattr(m, "body", "") or "").strip()
-            atts: list[tuple[str, bytes]] = []
-            for att in getattr(m, "attachments", []) or []:
-                aname = getattr(att, "longFilename", None) or getattr(att, "shortFilename", None)
-                adata = getattr(att, "data", None)
-                if aname and isinstance(adata, (bytes, bytearray)):
-                    atts.append((Path(aname).name, bytes(adata)))
-            iso_date = normalize_multilingual_date(raw_date)
-            md = f"# {subject or '(без темы)'}\n- **От:** {sender}\n- **Кому:** {recipient}\n- **Дата:** {raw_date}\n\n{body or '_Пустое письмо_'}"
-            return md, atts, {"sender": sender, "recipient": recipient, "subject": subject, "email_date": iso_date}
-        except Exception:
+        except ImportError:
             raw = file_path.read_bytes()
             # Fallback extraction over UTF-16LE and UTF-8 readable segments inside OLE2 .msg
             u16_chunks = re.findall(rb"(?:[\x20-\x7e\x0a\x0d]\x00|[\x00-\xff][\x04\x20]){6,}", raw)
@@ -1413,7 +1847,45 @@ class DocumentParser:
             raw_date = m_date.group(1).strip() if m_date else ""
             iso_date = normalize_multilingual_date(raw_date)
             md = f"# {subject}\n- **От:** {sender}\n- **Кому:** {recipient}\n- **Дата:** {raw_date}\n\n{combined}"
-            return md, [], {"sender": sender, "recipient": recipient, "subject": subject, "email_date": iso_date}
+            return (
+                md,
+                [],
+                {
+                    "sender": sender,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "email_date": iso_date,
+                    "quality_warning": "Извлечён черновой текст .msg (установите extract-msg для точного разбора и вложений).",
+                },
+            )
+
+        m = extract_msg.Message(str(file_path))
+        try:
+            subject = str(getattr(m, "subject", "") or "").strip()
+            sender = str(getattr(m, "sender", "") or "").strip()
+            recipient = str(getattr(m, "to", "") or "").strip()
+            raw_date = str(getattr(m, "date", "") or "").strip()
+            body = str(getattr(m, "body", "") or "").strip()
+            if not body:
+                html_body = getattr(m, "htmlBody", None)
+                if isinstance(html_body, bytes):
+                    html_body = decode_text_bytes(html_body)
+                if isinstance(html_body, str) and html_body.strip():
+                    body = cls._html_to_text(html_body)
+            atts: list[tuple[str, bytes]] = []
+            for att in getattr(m, "attachments", []) or []:
+                aname = getattr(att, "longFilename", None) or getattr(att, "shortFilename", None)
+                adata = getattr(att, "data", None)
+                if aname and isinstance(adata, (bytes, bytearray)):
+                    atts.append((Path(aname).name, bytes(adata)))
+            iso_date = normalize_multilingual_date(raw_date)
+            md = f"# {subject or '(без темы)'}\n- **От:** {sender}\n- **Кому:** {recipient}\n- **Дата:** {raw_date}\n\n{body or '_Пустое письмо_'}"
+            return md, atts, {"sender": sender, "recipient": recipient, "subject": subject, "email_date": iso_date}
+        finally:
+            try:
+                m.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _parse_ics(file_path: Path) -> tuple[str, list[dict[str, Any]]]:
@@ -1493,23 +1965,69 @@ class DocumentParser:
     def _split_text_pages(text: str, chars_per_page: int = 3500) -> list[str]:
         if len(text) <= chars_per_page:
             return [text]
+
+        raw_lines = text.splitlines(keepends=True)
+        # Force-split overly long lines without \n so pages stay bounded
+        lines: list[str] = []
+        for ln in raw_lines:
+            if len(ln) <= chars_per_page:
+                lines.append(ln)
+            else:
+                for pos in range(0, len(ln), chars_per_page):
+                    lines.append(ln[pos : pos + chars_per_page])
+
         pages: list[str] = []
-        lines = text.splitlines(keepends=True)
         buf: list[str] = []
         cur_len = 0
-        for line in lines:
+        active_tbl_hdr: tuple[str, str] | None = None
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            s_line = line.strip()
+            # Detect start of Markdown table (header + | --- | separator)
+            if (
+                s_line.startswith("|")
+                and "|" in s_line[1:]
+                and i + 1 < n
+                and re.match(r"^\|[\s:\-\|]+\|$", lines[i + 1].strip())
+            ):
+                hdr_line = line if line.endswith("\n") else line + "\n"
+                sep_line = lines[i + 1] if lines[i + 1].endswith("\n") else lines[i + 1] + "\n"
+                hdr_len = len(hdr_line) + len(sep_line)
+                if buf and cur_len + hdr_len >= chars_per_page:
+                    pages.append("".join(buf).strip())
+                    buf = []
+                    cur_len = 0
+                active_tbl_hdr = (hdr_line, sep_line)
+                buf.extend([hdr_line, sep_line])
+                cur_len += hdr_len
+                i += 2
+                continue
+
+            if active_tbl_hdr is not None and not s_line.startswith("|"):
+                active_tbl_hdr = None
+
             buf.append(line)
             cur_len += len(line)
             if cur_len >= chars_per_page:
                 pages.append("".join(buf).strip())
                 buf = []
                 cur_len = 0
+                if (
+                    active_tbl_hdr is not None
+                    and i + 1 < n
+                    and lines[i + 1].strip().startswith("|")
+                ):
+                    buf.extend([active_tbl_hdr[0], active_tbl_hdr[1]])
+                    cur_len = len(active_tbl_hdr[0]) + len(active_tbl_hdr[1])
+            i += 1
         if buf:
             pages.append("".join(buf).strip())
         return pages
 
     @staticmethod
-    def _csv_to_markdown(raw_csv: str) -> str:
+    def _csv_to_markdown_bounded(raw_csv: str) -> tuple[str, bool]:
         sample = raw_csv[:4096]
         dialect = None
         try:
@@ -1517,10 +2035,25 @@ class DocumentParser:
         except csv.Error:
             dialect = None
         reader = csv.reader(io.StringIO(raw_csv), dialect=dialect) if dialect else csv.reader(io.StringIO(raw_csv))
-        rows = list(reader)
+        rows: list[list[str]] = []
+        truncated = False
+        for r_idx, row in enumerate(reader):
+            if r_idx >= _MAX_SHEET_ROWS:
+                truncated = True
+                break
+            if len(row) > _MAX_SHEET_COLS:
+                if any(str(c).strip() != "" for c in row[_MAX_SHEET_COLS:]):
+                    truncated = True
+                row = row[:_MAX_SHEET_COLS]
+            rows.append(row)
         if not rows:
-            return raw_csv
-        return _rows_to_markdown_table(rows)
+            return raw_csv, truncated
+        return _rows_to_markdown_table(rows), truncated
+
+    @classmethod
+    def _csv_to_markdown(cls, raw_csv: str) -> str:
+        md, _ = cls._csv_to_markdown_bounded(raw_csv)
+        return md
 
 
 def compute_image_dhash(image_or_path: Any, hash_size: int = 8) -> str:
@@ -1611,7 +2144,6 @@ def build_parent_child_chunks(
                 }
             )
             continue
-        parent_text = raw_page[:4000]
         if len(raw_page) <= max_chars:
             chunks.append(
                 {
@@ -1619,7 +2151,7 @@ def build_parent_child_chunks(
                     "chunk_idx": 1,
                     "header": header,
                     "text": raw_page,
-                    "parent_text": parent_text,
+                    "parent_text": raw_page[:4000],
                     "embed_text": f"{header}\n{raw_page}",
                 }
             )
@@ -1627,8 +2159,12 @@ def build_parent_child_chunks(
         pos = 0
         c_idx = 1
         while pos < len(raw_page):
-            slice_txt = raw_page[pos : pos + max_chars].strip()
+            end_pos = min(len(raw_page), pos + max_chars)
+            slice_txt = raw_page[pos:end_pos].strip()
             if slice_txt:
+                p_start = max(0, pos - 600)
+                p_end = min(len(raw_page), end_pos + 600)
+                parent_text = raw_page[p_start:p_end].strip()
                 chunks.append(
                     {
                         "page_num": p_num,
@@ -1640,7 +2176,7 @@ def build_parent_child_chunks(
                     }
                 )
                 c_idx += 1
-            if pos + max_chars >= len(raw_page):
+            if end_pos >= len(raw_page):
                 break
             pos += step
     return chunks

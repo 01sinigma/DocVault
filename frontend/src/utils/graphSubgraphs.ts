@@ -28,6 +28,96 @@ export const SUBGRAPH_PALETTE = [
   '#4f46e5',
 ];
 
+export const DARK_SUBGRAPH_PALETTE = [
+  '#60a5fa',
+  '#34d399',
+  '#fbbf24',
+  '#a78bfa',
+  '#f472b6',
+  '#2dd4bf',
+  '#fb923c',
+  '#818cf8',
+];
+
+export function getSubgraphPalette(theme: 'light' | 'dark' = 'light'): readonly string[] {
+  return theme === 'dark' ? DARK_SUBGRAPH_PALETTE : SUBGRAPH_PALETTE;
+}
+
+export interface FocusNeighborhood {
+  centerId: string;
+  depth: number;
+  nodeIds: Set<string>;
+  hopByNode: Map<string, number>;
+}
+
+/** Compute a bounded BFS k-hop neighborhood matching backend get_graph_context semantics. */
+export function computeFocusNeighborhood(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  centerId: string,
+  depth = 1,
+): FocusNeighborhood {
+  const clampedDepth = Math.max(1, Math.min(3, Math.round(depth)));
+  const hopByNode = new Map<string, number>();
+  const nodeIds = new Set<string>();
+  if (!centerId || nodes.length === 0) {
+    return { centerId, depth: clampedDepth, nodeIds, hopByNode };
+  }
+
+  const validIds = new Set(nodes.map((n) => n.id));
+  if (!validIds.has(centerId)) {
+    return { centerId, depth: clampedDepth, nodeIds, hopByNode };
+  }
+
+  const adj = new Map<string, string[]>();
+  for (const e of edges) {
+    if (!validIds.has(e.source) || !validIds.has(e.target) || e.source === e.target) continue;
+    const sList = adj.get(e.source);
+    if (sList) sList.push(e.target);
+    else adj.set(e.source, [e.target]);
+    const tList = adj.get(e.target);
+    if (tList) tList.push(e.source);
+    else adj.set(e.target, [e.source]);
+  }
+
+  hopByNode.set(centerId, 0);
+  nodeIds.add(centerId);
+  let frontier = [centerId];
+
+  for (let hop = 1; hop <= clampedDepth && frontier.length > 0; hop += 1) {
+    const nextFrontier: string[] = [];
+    for (const cur of frontier) {
+      for (const nb of adj.get(cur) || []) {
+        if (!hopByNode.has(nb)) {
+          hopByNode.set(nb, hop);
+          nodeIds.add(nb);
+          nextFrontier.push(nb);
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  return { centerId, depth: clampedDepth, nodeIds, hopByNode };
+}
+
+/** Build a deterministic, collision-free Cytoscape element ID for a graph edge. */
+export function getGraphEdgeElementId(edge: GraphEdge, seenIds?: Set<string>): string {
+  const base =
+    edge.relation_id > 0
+      ? `rel_${edge.relation_id}_${edge.source}_${edge.target}_${edge.relation_type}`
+      : `hub_${edge.source}_${edge.target}_${edge.relation_type}_${edge.shared_value}`;
+  if (!seenIds) return base;
+  let candidate = base;
+  let seq = 1;
+  while (seenIds.has(candidate)) {
+    candidate = `${base}#${seq}`;
+    seq += 1;
+  }
+  seenIds.add(candidate);
+  return candidate;
+}
+
 function summarizeSubgraphEdges(edges: GraphEdge[]) {
   const relationCounts: Record<string, number> = {};
   let verifiedCount = 0;
@@ -64,6 +154,7 @@ export function computeConnectedSubgraphs(
   nodes: GraphNode[],
   edges: GraphEdge[],
   labels?: SubgraphLabels,
+  theme: 'light' | 'dark' = 'light',
 ): GraphSubgraph[] {
   if (nodes.length === 0) return [];
 
@@ -117,6 +208,7 @@ export function computeConnectedSubgraphs(
       b.memberIds.length - a.memberIds.length,
   );
 
+  const palette = getSubgraphPalette(theme);
   const result: GraphSubgraph[] = rawComponents.map((comp, idx) => {
     const topics = summarizeDocTopics(comp.docNodes);
     const shortTopics = topics
@@ -133,7 +225,7 @@ export function computeConnectedSubgraphs(
       id: `comp:${idx + 1}`,
       title,
       mode: 'component',
-      color: SUBGRAPH_PALETTE[idx % SUBGRAPH_PALETTE.length],
+      color: palette[idx % palette.length],
       nodeIds: comp.memberIds,
       docNodes: comp.docNodes,
       edges: comp.edges,
@@ -148,7 +240,7 @@ export function computeConnectedSubgraphs(
       id: 'comp:isolated',
       title: labels ? labels.isolatedTitle : 'Isolated nodes (no links)',
       mode: 'component',
-      color: '#64748b',
+      color: theme === 'dark' ? '#94a3b8' : '#64748b',
       nodeIds: isolatedDocNodes.map((n) => n.id),
       docNodes: isolatedDocNodes,
       edges: [],
@@ -169,6 +261,7 @@ export function computeFolderSubgraphs(
   nodes: GraphNode[],
   edges: GraphEdge[],
   topicLabelFn?: (rawTopic: string) => string,
+  theme: 'light' | 'dark' = 'light',
 ): GraphSubgraph[] {
   const docGroups = new Map<string, GraphNode[]>();
   for (const n of nodes) {
@@ -192,13 +285,14 @@ export function computeFolderSubgraphs(
     (a, b) => b.docNodes.length - a.docNodes.length || b.internalEdges.length - a.internalEdges.length || a.topic.localeCompare(b.topic),
   );
 
+  const palette = getSubgraphPalette(theme);
   return entries.map((g, idx) => {
     const edgeStats = summarizeSubgraphEdges(g.internalEdges);
     return {
       id: `folder:${g.topic}`,
       title: topicLabelFn ? topicLabelFn(g.topic) : g.topic,
       mode: 'folder',
-      color: SUBGRAPH_PALETTE[idx % SUBGRAPH_PALETTE.length],
+      color: palette[idx % palette.length],
       nodeIds: Array.from(g.docIdSet),
       docNodes: g.docNodes,
       edges: g.internalEdges,

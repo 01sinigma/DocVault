@@ -1,9 +1,11 @@
-import { useState } from 'react';
-import { BookOpen, CheckSquare, Plus, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AlertTriangle, BookOpen, CheckSquare, Eye, Pencil, Plus, Trash2 } from 'lucide-react';
 import { apiDelete, apiPost } from '../api';
 import { useI18n } from '../i18n';
 import type { DocItem, NotebookItem, TodoItem } from '../types';
 import { DocumentPicker } from './DocumentPicker';
+import { Modal } from './Modal';
+import { SafeMarkdown } from './SafeMarkdown';
 
 interface Props {
   todos: TodoItem[];
@@ -14,19 +16,48 @@ interface Props {
   notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
 
+type PendingNotebookNav = { kind: 'select'; nb: NotebookItem } | { kind: 'new' } | null;
+
+type DeleteTarget =
+  | { kind: 'todo'; item: TodoItem }
+  | { kind: 'notebook'; item: NotebookItem }
+  | null;
+
+function getLocalTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onRefresh, notify }: Props) {
   const { t, topicLabel } = useI18n();
+  const todayIso = useMemo(() => getLocalTodayIso(), []);
+  const [busy, setBusy] = useState(false);
+
   const [title, setTitle] = useState('');
   const [priority, setPriority] = useState<'low' | 'normal' | 'high'>('normal');
   const [dueDate, setDueDate] = useState('');
   const [todoDocId, setTodoDocId] = useState('');
   const [todoFilter, setTodoFilter] = useState<'all' | 'open' | 'done'>('all');
 
+  const [editingTodo, setEditingTodo] = useState<TodoItem | null>(null);
+  const [editTodoTitle, setEditTodoTitle] = useState('');
+  const [editTodoPriority, setEditTodoPriority] = useState<'low' | 'normal' | 'high'>('normal');
+  const [editTodoDueDate, setEditTodoDueDate] = useState('');
+  const [editTodoDocId, setEditTodoDocId] = useState('');
+  const [editTodoNotes, setEditTodoNotes] = useState('');
+
   const [nbTitle, setNbTitle] = useState('');
   const [nbTopic, setNbTopic] = useState('');
   const [nbContent, setNbContent] = useState('');
   const [nbDocId, setNbDocId] = useState('');
   const [activeNb, setActiveNb] = useState<NotebookItem | null>(null);
+  const [editorMode, setEditorMode] = useState<'write' | 'preview' | 'split'>('write');
+  const [pendingNav, setPendingNav] = useState<PendingNotebookNav>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
 
   const visibleTodos = todos.filter((td) =>
     todoFilter === 'all' ? true : todoFilter === 'open' ? td.done === 0 : td.done === 1,
@@ -34,9 +65,23 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
   const doneCount = todos.filter((td) => td.done === 1).length;
   const pct = todos.length ? Math.round((doneCount / todos.length) * 100) : 0;
 
+  const isNotebookDirty = useMemo(() => {
+    const baseTitle = activeNb ? activeNb.title : '';
+    const baseTopic = activeNb ? activeNb.topic : '';
+    const baseContent = activeNb ? activeNb.content : '';
+    const baseDocId = activeNb ? activeNb.doc_id || '' : '';
+    return (
+      nbTitle !== baseTitle ||
+      nbTopic !== baseTopic ||
+      nbContent !== baseContent ||
+      nbDocId !== baseDocId
+    );
+  }, [activeNb, nbTitle, nbTopic, nbContent, nbDocId]);
+
   async function handleAddTodo(e: React.FormEvent) {
     e.preventDefault();
-    if (!title.trim()) return;
+    if (!title.trim() || busy) return;
+    setBusy(true);
     try {
       await apiPost('/api/todos', { title: title.trim(), priority, due_date: dueDate, doc_id: todoDocId });
       setTitle('');
@@ -46,6 +91,8 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -58,10 +105,42 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
     }
   }
 
-  async function handleSaveNotebook(e: React.FormEvent) {
+  function openEditTodo(td: TodoItem) {
+    setEditingTodo(td);
+    setEditTodoTitle(td.title);
+    setEditTodoPriority(td.priority);
+    setEditTodoDueDate(td.due_date || '');
+    setEditTodoDocId(td.doc_id || '');
+    setEditTodoNotes(td.notes || '');
+  }
+
+  async function handleUpdateTodo(e: React.FormEvent) {
     e.preventDefault();
-    if (!nbTitle.trim()) return;
+    if (!editingTodo || !editTodoTitle.trim() || busy) return;
+    setBusy(true);
+    try {
+      await apiPost(`/api/todos/${editingTodo.id}`, {
+        title: editTodoTitle.trim(),
+        priority: editTodoPriority,
+        due_date: editTodoDueDate,
+        doc_id: editTodoDocId,
+        notes: editTodoNotes.trim(),
+      });
+      const updatedTitle = editTodoTitle.trim();
+      setEditingTodo(null);
+      notify(`${t('editItem')}: ${updatedTitle}`, 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveNotebookCore(): Promise<boolean> {
+    if (!nbTitle.trim()) return false;
     const topicVal = nbTopic.trim() || t('notesDefaultTopic');
+    setBusy(true);
     try {
       if (activeNb) {
         await apiPost(`/api/notebooks/${activeNb.id}`, {
@@ -80,19 +159,78 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
         });
         notify(t('notebookCreatedOk'), 'ok');
       }
-      setActiveNb(null);
-      setNbTitle('');
-      setNbTopic('');
-      setNbContent('');
-      setNbDocId('');
+      resetNotebookEditor();
+      await onRefresh();
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveNotebook(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    await saveNotebookCore();
+  }
+
+  function resetNotebookEditor() {
+    setActiveNb(null);
+    setNbTitle('');
+    setNbTopic('');
+    setNbContent('');
+    setNbDocId('');
+  }
+
+  function applyNotebookNav(nav: PendingNotebookNav) {
+    if (!nav) return;
+    if (nav.kind === 'new') {
+      resetNotebookEditor();
+    } else {
+      setActiveNb(nav.nb);
+      setNbTitle(nav.nb.title);
+      setNbTopic(nav.nb.topic);
+      setNbContent(nav.nb.content);
+      setNbDocId(nav.nb.doc_id || '');
+    }
+  }
+
+  function requestNotebookSwitch(nav: Exclude<PendingNotebookNav, null>) {
+    if (nav.kind === 'select' && activeNb?.id === nav.nb.id) return;
+    if (isNotebookDirty) {
+      setPendingNav(nav);
+      return;
+    }
+    applyNotebookNav(nav);
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget || busy) return;
+    const target = deleteTarget;
+    setDeleteTarget(null);
+    setBusy(true);
+    try {
+      if (target.kind === 'todo') {
+        await apiDelete(`/api/todos/${target.item.id}`);
+      } else {
+        await apiDelete(`/api/notebooks/${target.item.id}`);
+        if (activeNb?.id === target.item.id) {
+          resetNotebookEditor();
+        }
+      }
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBusy(false);
     }
   }
 
   return (
     <div className="grid gap-5 lg:grid-cols-2">
+      {/* Tasks / Todos Panel */}
       <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -128,7 +266,11 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
           <div className="h-full transition-all" style={{ width: `${pct}%`, background: 'var(--ok)' }} />
         </div>
 
-        <form onSubmit={handleAddTodo} className="mb-4 space-y-2 rounded-lg border p-3" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+        <form
+          onSubmit={handleAddTodo}
+          className="mb-4 space-y-2 rounded-lg border p-3"
+          style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+        >
           <input
             type="text"
             value={title}
@@ -159,7 +301,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
           <DocumentPicker documents={documents} value={todoDocId} onChange={setTodoDocId} />
           <button
             type="submit"
-            disabled={!title.trim()}
+            disabled={busy || !title.trim()}
             className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
             style={{ background: 'var(--accent)' }}
           >
@@ -169,54 +311,88 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
         </form>
 
         <div className="max-h-[460px] space-y-1.5 overflow-auto">
-          {visibleTodos.map((td) => (
-            <div
-              key={td.id}
-              className="flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
-              style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
-            >
-              <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
-                <input
-                  type="checkbox"
-                  checked={td.done === 1}
-                  onChange={() => void handleToggleTodo(td)}
-                  className="mt-0.5"
-                />
-                <div className="min-w-0">
-                  <div className={td.done === 1 ? 'line-through opacity-60' : 'font-medium'}>{td.title}</div>
-                  <div className="mt-0.5 flex flex-wrap gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {td.priority === 'high' && <span style={{ color: 'var(--danger)' }}>{t('todoUrgent')}</span>}
-                    {td.due_date && <span>{t('todoDuePrefix', { date: td.due_date })}</span>}
-                    {td.doc_id && (
-                      <button
-                        type="button"
-                        onClick={(ev) => {
-                          ev.preventDefault();
-                          onOpenDoc(td.doc_id);
-                        }}
-                        className="underline"
-                        style={{ color: 'var(--accent)' }}
+          {visibleTodos.map((td) => {
+            const isOverdue = td.done === 0 && Boolean(td.due_date) && td.due_date < todayIso;
+            return (
+              <div
+                key={td.id}
+                className="flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                style={{
+                  borderColor: isOverdue ? 'var(--danger)' : 'var(--border)',
+                  background: 'var(--bg)',
+                }}
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={td.done === 1}
+                    onChange={() => void handleToggleTodo(td)}
+                    className="mt-0.5 cursor-pointer"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        onClick={() => void handleToggleTodo(td)}
+                        className={`cursor-pointer ${td.done === 1 ? 'line-through opacity-60' : 'font-medium'}`}
                       >
-                        {td.doc_filename || td.doc_id.slice(0, 8)}
-                      </button>
+                        {td.title}
+                      </span>
+                      {isOverdue && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          {t('overdueBadge')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {td.priority === 'high' && <span style={{ color: 'var(--danger)' }}>{t('todoUrgent')}</span>}
+                      {td.due_date && <span>{t('todoDuePrefix', { date: td.due_date })}</span>}
+                      {td.doc_id && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenDoc(td.doc_id)}
+                          className="underline"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {td.doc_filename || td.doc_id.slice(0, 8)}
+                        </button>
+                      )}
+                    </div>
+                    {td.notes && (
+                      <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {td.notes}
+                      </div>
                     )}
                   </div>
                 </div>
-              </label>
-              <button
-                type="button"
-                aria-label={t('deleteTodoAria')}
-                onClick={async () => {
-                  await apiDelete(`/api/todos/${td.id}`);
-                  await onRefresh();
-                }}
-                className="rounded p-1 hover:bg-black/10"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label={t('editItem')}
+                    title={t('editItem')}
+                    onClick={() => openEditTodo(td)}
+                    className="rounded p-1 hover:bg-black/10"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t('deleteItem')}
+                    title={t('deleteItem')}
+                    onClick={() => setDeleteTarget({ kind: 'todo', item: td })}
+                    className="rounded p-1 hover:bg-black/10"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
           {visibleTodos.length === 0 && (
             <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
               {t('noTodosMatch')}
@@ -225,22 +401,24 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
         </div>
       </section>
 
+      {/* Notebooks Panel */}
       <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <BookOpen className="h-4 w-4" style={{ color: 'var(--accent)' }} />
             <h2 className="text-sm font-semibold">{t('notebooksHeader', { count: notebooks.length })}</h2>
+            {isNotebookDirty && (
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ background: 'var(--warn)' }}
+                title={t('unsavedChangesConfirm')}
+              />
+            )}
           </div>
           {activeNb && (
             <button
               type="button"
-              onClick={() => {
-                setActiveNb(null);
-                setNbTitle('');
-                setNbTopic('');
-                setNbContent('');
-                setNbDocId('');
-              }}
+              onClick={() => requestNotebookSwitch({ kind: 'new' })}
               className="text-xs underline"
               style={{ color: 'var(--accent)' }}
             >
@@ -249,7 +427,11 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
           )}
         </div>
 
-        <form onSubmit={handleSaveNotebook} className="mb-4 space-y-2 rounded-lg border p-3" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+        <form
+          onSubmit={handleSaveNotebook}
+          className="mb-4 space-y-2 rounded-lg border p-3"
+          style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+        >
           <div className="grid gap-2 sm:grid-cols-2">
             <input
               type="text"
@@ -269,17 +451,72 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
             />
           </div>
           <DocumentPicker documents={documents} value={nbDocId} onChange={setNbDocId} />
-          <textarea
-            rows={4}
-            value={nbContent}
-            onChange={(e) => setNbContent(e.target.value)}
-            placeholder={t('notebookContentPlaceholder')}
-            className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
-            style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
-          />
+
+          {/* Write / Preview / Split Mode Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-1 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setEditorMode('write')}
+                className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium"
+                style={{
+                  background: editorMode === 'write' ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                  color: editorMode === 'write' ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              >
+                <Pencil className="h-3 w-3" />
+                {t('writeTab')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditorMode('preview')}
+                className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium"
+                style={{
+                  background: editorMode === 'preview' ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                  color: editorMode === 'preview' ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              >
+                <Eye className="h-3 w-3" />
+                {t('previewMode')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditorMode('split')}
+                className="hidden items-center gap-1 rounded px-2 py-1 font-medium xl:inline-flex"
+                style={{
+                  background: editorMode === 'split' ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                  color: editorMode === 'split' ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+              >
+                {t('splitView')}
+              </button>
+            </div>
+          </div>
+
+          <div className={editorMode === 'split' ? 'grid gap-2 xl:grid-cols-2' : ''}>
+            {(editorMode === 'write' || editorMode === 'split') && (
+              <textarea
+                rows={6}
+                value={nbContent}
+                onChange={(e) => setNbContent(e.target.value)}
+                placeholder={t('notebookContentPlaceholder')}
+                className="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+              />
+            )}
+            {(editorMode === 'preview' || editorMode === 'split') && (
+              <div
+                className="doc-prose min-h-[138px] max-h-64 overflow-auto rounded-md border p-3 text-xs"
+                style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+              >
+                <SafeMarkdown text={nbContent.trim() ? nbContent : t('noTextDetected')} />
+              </div>
+            )}
+          </div>
+
           <button
             type="submit"
-            disabled={!nbTitle.trim()}
+            disabled={busy || !nbTitle.trim()}
             className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
             style={{ background: 'var(--accent)' }}
           >
@@ -292,33 +529,31 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
             <div
               key={nb.id}
               className="rounded-lg border p-3 text-xs"
-              style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+              style={{
+                borderColor: activeNb?.id === nb.id ? 'var(--accent)' : 'var(--border)',
+                background: 'var(--bg)',
+              }}
             >
               <div className="flex items-start justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveNb(nb);
-                    setNbTitle(nb.title);
-                    setNbTopic(nb.topic);
-                    setNbContent(nb.content);
-                    setNbDocId(nb.doc_id || '');
-                  }}
+                  onClick={() => requestNotebookSwitch({ kind: 'select', nb })}
                   className="text-left font-semibold hover:underline"
                 >
                   {nb.title}
                 </button>
                 <div className="flex items-center gap-1.5">
-                  <span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10px]"
+                    style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                  >
                     {topicLabel(nb.topic)}
                   </span>
                   <button
                     type="button"
-                    aria-label={t('deleteNotebookAria')}
-                    onClick={async () => {
-                      await apiDelete(`/api/notebooks/${nb.id}`);
-                      await onRefresh();
-                    }}
+                    aria-label={t('deleteItem')}
+                    title={t('deleteItem')}
+                    onClick={() => setDeleteTarget({ kind: 'notebook', item: nb })}
                     className="rounded p-1 hover:bg-black/10"
                     style={{ color: 'var(--text-muted)' }}
                   >
@@ -345,6 +580,161 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
           ))}
         </div>
       </section>
+
+      {/* Edit Todo Modal */}
+      <Modal
+        open={editingTodo !== null}
+        onClose={() => setEditingTodo(null)}
+        title={t('editItem')}
+      >
+        <form onSubmit={handleUpdateTodo} className="space-y-3 p-4 text-xs">
+          <input
+            type="text"
+            autoFocus
+            value={editTodoTitle}
+            onChange={(e) => setEditTodoTitle(e.target.value)}
+            placeholder={t('todoPlaceholder')}
+            className="w-full rounded-md border px-2.5 py-1.5 outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+          />
+          <div className="grid gap-2 sm:grid-cols-2">
+            <select
+              value={editTodoPriority}
+              onChange={(e) => setEditTodoPriority(e.target.value as 'low' | 'normal' | 'high')}
+              className="rounded-md border px-2 py-1.5"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+            >
+              <option value="high">{t('priorityHigh')}</option>
+              <option value="normal">{t('priorityNormal')}</option>
+              <option value="low">{t('priorityLow')}</option>
+            </select>
+            <input
+              type="date"
+              value={editTodoDueDate}
+              onChange={(e) => setEditTodoDueDate(e.target.value)}
+              className="rounded-md border px-2 py-1.5"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+            />
+          </div>
+          <DocumentPicker documents={documents} value={editTodoDocId} onChange={setEditTodoDocId} />
+          <textarea
+            rows={2}
+            value={editTodoNotes}
+            onChange={(e) => setEditTodoNotes(e.target.value)}
+            placeholder={t('evNotesPlaceholder')}
+            className="w-full rounded-md border px-2.5 py-1.5 outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingTodo(null)}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            <button
+              type="submit"
+              disabled={busy || !editTodoTitle.trim()}
+              className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+              style={{ background: 'var(--accent)' }}
+            >
+              {t('saveBtn')}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Unsaved Notebook Changes Confirmation Modal */}
+      <Modal
+        open={pendingNav !== null}
+        onClose={() => setPendingNav(null)}
+        title={t('notebooksHeader', { count: notebooks.length })}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4 p-4 text-xs">
+          <p className="leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            {t('unsavedChangesConfirm')}
+          </p>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPendingNav(null)}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            {nbTitle.trim() && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  const nav = pendingNav;
+                  const ok = await saveNotebookCore();
+                  if (ok) {
+                    setPendingNav(null);
+                    applyNotebookNav(nav);
+                  }
+                }}
+                className="rounded-lg px-3 py-1.5 font-medium text-white disabled:opacity-40"
+                style={{ background: 'var(--accent)' }}
+              >
+                {t('saveBtn')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const nav = pendingNav;
+                setPendingNav(null);
+                applyNotebookNav(nav);
+              }}
+              className="rounded-lg px-3 py-1.5 font-medium text-white"
+              style={{ background: 'var(--danger)' }}
+            >
+              {t('cancelEditBtn')}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Delete Todo / Notebook Confirmation Modal */}
+      <Modal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        title={t('deleteItem')}
+        maxWidth="max-w-sm"
+      >
+        {deleteTarget && (
+          <div className="space-y-4 p-4 text-xs">
+            <p className="leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {deleteTarget.item.title}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-lg border px-3 py-1.5"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                {t('cancelBtn')}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirmDelete()}
+                className="inline-flex items-center gap-1 rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+                style={{ background: 'var(--danger)' }}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t('deleteItem')}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

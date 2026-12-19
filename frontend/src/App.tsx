@@ -1,25 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowUpCircle,
   Brain,
   CheckSquare,
   FileText,
   FolderSync,
   Globe,
+  Loader2,
   Moon,
   Network,
+  Radio,
+  RefreshCw,
+  Search,
   Server,
+  Sparkles,
   Sun,
   Upload,
+  X,
 } from 'lucide-react';
-import { apiGet, apiPost, VaultLockedError } from './api';
+import { ApiError, apiGet, apiPost, VaultLockedError } from './api';
 import { DocVaultLogo } from './components/DocVaultLogo';
-import { GraphView } from './components/GraphView';
-import { DocumentsView } from './components/DocumentsView';
-import { MemoryEventsView } from './components/MemoryEventsView';
-import { SystemMcpView } from './components/SystemMcpView';
-import { TodosNotebooksView } from './components/TodosNotebooksView';
-import { UploadStageModal } from './components/UploadStageModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { Modal } from './components/Modal';
 import { VaultUnlockBanner } from './components/VaultUnlockBanner';
+import { useLiveSync } from './hooks/useLiveSync';
 import { LOCALE_OPTIONS, normalizeLocaleCode, useI18n, type LocaleCode } from './i18n';
 import {
   collectDataTransferFiles,
@@ -32,6 +37,7 @@ import type {
   DocItem,
   EventItem,
   FolderNode,
+  JobStatus,
   MemoryItem,
   NotebookItem,
   QuarantineItem,
@@ -42,9 +48,72 @@ import type {
   VaultStatus,
 } from './types';
 
+const DocumentsView = lazy(() =>
+  import('./components/DocumentsView').then((m) => ({ default: m.DocumentsView })),
+);
+const GraphView = lazy(() =>
+  import('./components/GraphView').then((m) => ({ default: m.GraphView })),
+);
+const SystemMcpView = lazy(() =>
+  import('./components/SystemMcpView').then((m) => ({ default: m.SystemMcpView })),
+);
+const MemoryEventsView = lazy(() =>
+  import('./components/MemoryEventsView').then((m) => ({ default: m.MemoryEventsView })),
+);
+const TodosNotebooksView = lazy(() =>
+  import('./components/TodosNotebooksView').then((m) => ({ default: m.TodosNotebooksView })),
+);
+const UploadStageModal = lazy(() =>
+  import('./components/UploadStageModal').then((m) => ({ default: m.UploadStageModal })),
+);
+
+const DOCS_PAGE_SIZE = 200;
+
+interface PaginatedDocsResponse {
+  items: DocItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  next_cursor: string | null;
+}
+
+function getInitialLocationState(): {
+  tab: TabId;
+  docId: string;
+  pageNum: number;
+  innerTab: DocInnerTab;
+} {
+  if (typeof window === 'undefined') {
+    return { tab: 'docs', docId: '', pageNum: 1, innerTab: 'overview' };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const docParam = params.get('doc') || '';
+  const pageRaw = Number(params.get('page') || '1');
+  const pageNum = !Number.isNaN(pageRaw) && pageRaw > 0 ? pageRaw : 1;
+  return {
+    tab: 'docs',
+    docId: docParam,
+    pageNum,
+    innerTab: docParam && pageNum > 1 ? 'markdown' : 'overview',
+  };
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div
+      className="flex min-h-[260px] items-center justify-center rounded-xl border p-8"
+      style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+    >
+      <Loader2 className="h-5 w-5 animate-spin" style={{ color: 'var(--accent)' }} />
+    </div>
+  );
+}
+
 export function App() {
   const { locale, setLocale, t } = useI18n();
-  const [tab, setTab] = useState<TabId>('docs');
+  const initialLoc = useMemo(() => getInitialLocationState(), []);
+
+  const [tab, setTab] = useState<TabId>(initialLoc.tab);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('docvault_theme');
     return saved === 'dark' ? 'dark' : 'light';
@@ -54,6 +123,8 @@ export function App() {
   const [status, setStatus] = useState<StatusInfo | null>(null);
   const [folders, setFolders] = useState<FolderNode[]>([]);
   const [docs, setDocs] = useState<DocItem[]>([]);
+  const [totalDocsCount, setTotalDocsCount] = useState<number>(0);
+  const [nextDocsCursor, setNextDocsCursor] = useState<string | null>(null);
   const [tagDefs, setTagDefs] = useState<TagDefinition[]>([]);
   const [quarantine, setQuarantine] = useState<QuarantineItem[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -61,22 +132,54 @@ export function App() {
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [notebooks, setNotebooks] = useState<NotebookItem[]>([]);
 
-  const [selectedDocId, setSelectedDocId] = useState<string>('');
-  const [focusPageNum, setFocusPageNum] = useState<number>(1);
-  const [docInitialTab, setDocInitialTab] = useState<DocInnerTab>('overview');
+  const [selectedDocId, setSelectedDocId] = useState<string>(initialLoc.docId);
+  const [focusPageNum, setFocusPageNum] = useState<number>(initialLoc.pageNum);
+  const [docInitialTab, setDocInitialTab] = useState<DocInnerTab>(initialLoc.innerTab);
   const [activeFolderPath, setActiveFolderPath] = useState<string>('');
 
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [incomingUploadBatch, setIncomingUploadBatch] = useState<{ id: number; items: RawUploadItem[] } | null>(null);
   const uploadBatchIdRef = useRef(0);
 
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [restartRequired, setRestartRequired] = useState(false);
+  const [systemInitialSubTab, setSystemInitialSubTab] = useState<'quickstart' | 'folders' | 'vault' | 'diagnostics'>(
+    'quickstart',
+  );
+  const [systemSubTabNonce, setSystemSubTabNonce] = useState(0);
+  const [restarting, setRestarting] = useState(false);
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [upgradeBusy, setUpgradeBusy] = useState(false);
+  const [confirmFullRescanOpen, setConfirmFullRescanOpen] = useState(false);
+  const [upgradeBannerDismissed, setUpgradeBannerDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem('docvault_upgrade_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const restartPollRef = useRef<number | null>(null);
+  const notifiedDoneJobsRef = useRef<Set<string>>(new Set());
+
   const [draggingOver, setDraggingOver] = useState(false);
   const dragDepthRef = useRef(0);
   const [scanBusy, setScanBusy] = useState(false);
   const [toast, setToast] = useState<{ msg: string; kind: 'info' | 'ok' | 'err' } | null>(null);
 
+  const docsCountRef = useRef(0);
+  docsCountRef.current = docs.length;
+  const loadingMoreDocsRef = useRef(false);
+  const debounceRefreshRef = useRef<number | null>(null);
+  const tabRef = useRef<TabId>(tab);
+  tabRef.current = tab;
+
+  const hasMoreDocs = Boolean(nextDocsCursor);
+
   const supportedExtensions = useMemo(
-    () => (status?.supported_extensions && status.supported_extensions.length > 0 ? status.supported_extensions : DEFAULT_SUPPORTED_EXTENSIONS),
+    () =>
+      status?.supported_extensions && status.supported_extensions.length > 0
+        ? status.supported_extensions
+        : DEFAULT_SUPPORTED_EXTENSIONS,
     [status?.supported_extensions],
   );
 
@@ -87,7 +190,7 @@ export function App() {
 
   const notify = useCallback((msg: string, kind: 'info' | 'ok' | 'err' = 'info') => {
     setToast({ msg, kind });
-    window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
+    globalThis.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
   }, []);
 
   const openUploadWithItems = useCallback((rawItems: RawUploadItem[] = []) => {
@@ -96,89 +199,224 @@ export function App() {
     setUploadModalOpen(true);
   }, []);
 
-  const refreshData = useCallback(async (targetTab: TabId = tab) => {
+  const fetchDocsFirstPage = useCallback(async () => {
+    const page = await apiGet<PaginatedDocsResponse>(`/api/documents?paginated=1&limit=${DOCS_PAGE_SIZE}`);
+    setDocs(page.items || []);
+    setTotalDocsCount(Number(page.total ?? (page.items ? page.items.length : 0)));
+    setNextDocsCursor(page.next_cursor ?? null);
+    return page.items || [];
+  }, []);
+
+  const handleLoadMoreDocs = useCallback(async () => {
+    if (!nextDocsCursor || loadingMoreDocsRef.current) return;
+    loadingMoreDocsRef.current = true;
     try {
-      const vs = await apiGet<VaultStatus>('/api/vault/status');
-      setVaultStatus(vs);
-      if (vs.vault_locked) return;
-
-      const [st, fTree] = await Promise.all([
-        apiGet<StatusInfo>('/api/status'),
-        apiGet<FolderNode[]>('/api/folders'),
-      ]);
-      setStatus(st);
-      setFolders(fTree);
-
-      if (!localStorage.getItem('docvault_lang') && st.ui_language && st.ui_language !== 'auto') {
-        const srvNorm = normalizeLocaleCode(st.ui_language);
-        if (srvNorm && srvNorm !== locale) {
-          setLocale(srvNorm, false);
-        }
-      }
-
-      if (targetTab === 'docs') {
-        const [dList, tDefs, qList] = await Promise.all([
-          apiGet<DocItem[]>('/api/documents?limit=500'),
-          apiGet<TagDefinition[]>('/api/tag-definitions'),
-          apiGet<QuarantineItem[]>('/api/quarantine'),
-        ]);
-        setDocs(dList);
-        setTagDefs(tDefs);
-        setQuarantine(qList);
-      } else if (targetTab === 'tasks') {
-        const [tdList, nbList, dList] = await Promise.all([
-          apiGet<TodoItem[]>('/api/todos'),
-          apiGet<NotebookItem[]>('/api/notebooks'),
-          docs.length > 0 ? Promise.resolve(docs) : apiGet<DocItem[]>('/api/documents?limit=500'),
-        ]);
-        setTodos(tdList);
-        setNotebooks(nbList);
-        setDocs(dList);
-      } else if (targetTab === 'memory') {
-        const [mList, eList, dList] = await Promise.all([
-          apiGet<MemoryItem[]>('/api/memory'),
-          apiGet<EventItem[]>('/api/events?include_past=true'),
-          docs.length > 0 ? Promise.resolve(docs) : apiGet<DocItem[]>('/api/documents?limit=500'),
-        ]);
-        setMemories(mList);
-        setEvents(eList);
-        setDocs(dList);
-      }
+      const page = await apiGet<PaginatedDocsResponse>(
+        `/api/documents?paginated=1&limit=${DOCS_PAGE_SIZE}&cursor=${encodeURIComponent(nextDocsCursor)}`,
+      );
+      setDocs((prev) => {
+        const seen = new Set(prev.map((d) => d.doc_id));
+        const extra = (page.items || []).filter((d) => !seen.has(d.doc_id));
+        return [...prev, ...extra];
+      });
+      setTotalDocsCount(Number(page.total ?? 0));
+      setNextDocsCursor(page.next_cursor ?? null);
     } catch (err) {
       if (err instanceof VaultLockedError) {
-        setVaultStatus((prev) => (prev ? { ...prev, vault_locked: true } : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true }));
+        setVaultStatus((prev) =>
+          prev
+            ? { ...prev, vault_locked: true }
+            : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true },
+        );
         return;
       }
       notify(t('refreshError', { error: err instanceof Error ? err.message : String(err) }), 'err');
+    } finally {
+      loadingMoreDocsRef.current = false;
     }
-  }, [tab, docs.length, locale, setLocale, notify, t]);
+  }, [nextDocsCursor, notify, t]);
+
+  const refreshData = useCallback(
+    async (targetTab: TabId = tabRef.current, forceDocs = false) => {
+      try {
+        const vs = await apiGet<VaultStatus>('/api/vault/status');
+        setVaultStatus(vs);
+        if (vs.vault_locked) return;
+
+        const [st, fTree] = await Promise.all([
+          apiGet<StatusInfo>('/api/status'),
+          apiGet<FolderNode[]>('/api/folders'),
+        ]);
+        setStatus(st);
+        setFolders(fTree);
+        setRestartRequired(Boolean(st.restart_required));
+
+        if (!localStorage.getItem('docvault_lang') && st.ui_language && st.ui_language !== 'auto') {
+          const srvNorm = normalizeLocaleCode(st.ui_language);
+          if (srvNorm && srvNorm !== locale) {
+            setLocale(srvNorm, false);
+          }
+        }
+
+        if (targetTab === 'docs') {
+          const [, tDefs, qList] = await Promise.all([
+            fetchDocsFirstPage(),
+            apiGet<TagDefinition[]>('/api/tag-definitions'),
+            apiGet<QuarantineItem[]>('/api/quarantine'),
+          ]);
+          setTagDefs(tDefs);
+          setQuarantine(qList);
+        } else if (targetTab === 'tasks') {
+          const [tdList, nbList] = await Promise.all([
+            apiGet<TodoItem[]>('/api/todos'),
+            apiGet<NotebookItem[]>('/api/notebooks'),
+            forceDocs || docsCountRef.current === 0 ? fetchDocsFirstPage() : Promise.resolve(null),
+          ]);
+          setTodos(tdList);
+          setNotebooks(nbList);
+        } else if (targetTab === 'memory') {
+          const [mList, eList] = await Promise.all([
+            apiGet<MemoryItem[]>('/api/memory'),
+            apiGet<EventItem[]>('/api/events?include_past=true'),
+            forceDocs || docsCountRef.current === 0 ? fetchDocsFirstPage() : Promise.resolve(null),
+          ]);
+          setMemories(mList);
+          setEvents(eList);
+        }
+      } catch (err) {
+        if (err instanceof VaultLockedError) {
+          setVaultStatus((prev) =>
+            prev
+              ? { ...prev, vault_locked: true }
+              : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true },
+          );
+          return;
+        }
+        notify(t('refreshError', { error: err instanceof Error ? err.message : String(err) }), 'err');
+      }
+    },
+    [fetchDocsFirstPage, locale, setLocale, notify, t],
+  );
+
+  const handleOpenDoc = useCallback(
+    (docId: string, page = 1, targetInnerTab: DocInnerTab = page > 1 ? 'markdown' : 'overview') => {
+      setSelectedDocId(docId);
+      setFocusPageNum(page);
+      setDocInitialTab(targetInnerTab);
+      setTab('docs');
+    },
+    [],
+  );
+
+  const handleJobProgress = useCallback(
+    (job: JobStatus) => {
+      if (job.kind === 'archive_upgrade' && job.status === 'done' && !notifiedDoneJobsRef.current.has(job.job_id)) {
+        notifiedDoneJobsRef.current.add(job.job_id);
+        notify(
+          t('upgradeCompletedNotify', {
+            count: Number(job.result?.documents_updated ?? job.current ?? 0),
+          }),
+          'ok',
+        );
+      }
+    },
+    [notify, t],
+  );
+
+  const { connected: liveConnected, activeJobs } = useLiveSync({
+    enabled: true,
+    vaultLocked: Boolean(vaultStatus?.vault_locked),
+    onStateChanged: (data) => {
+      if (data.kind === 'system_update' && data.restart_required === true) {
+        setRestartRequired(true);
+      }
+      if (data.reason === 'vault_unlocked') {
+        setVaultStatus((prev) => (prev ? { ...prev, vault_locked: false } : prev));
+        void refreshData(tabRef.current, true);
+        return;
+      }
+      const docKinds = new Set([
+        'upload',
+        'inbox_scan',
+        'document',
+        'bulk_action',
+        'watched_sync',
+        'vault_reset',
+        'backup_restored',
+        'folder',
+        'tag',
+        'tag_definition',
+        'relation',
+        'relations',
+        'reanalyze',
+        'reconcile',
+        'page_markdown',
+        'quarantine_retry',
+        'quick_note',
+        'archive_upgrade',
+        'update_check',
+      ]);
+      const forceDocs = docKinds.has(String(data.kind || ''));
+      if (debounceRefreshRef.current !== null) {
+        globalThis.clearTimeout(debounceRefreshRef.current);
+      }
+      debounceRefreshRef.current = globalThis.setTimeout(() => {
+        debounceRefreshRef.current = null;
+        void refreshData(tabRef.current, forceDocs);
+      }, 320);
+    },
+    onJobProgress: handleJobProgress,
+    onNavigate: (docId, pageNum) => {
+      handleOpenDoc(docId, pageNum, pageNum > 1 ? 'markdown' : 'overview');
+    },
+    onVaultLocked: () => {
+      setVaultStatus((prev) =>
+        prev
+          ? { ...prev, vault_locked: true }
+          : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true },
+      );
+    },
+  });
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const docParam = params.get('doc') || '';
-    const pageParam = Number(params.get('page') || '1');
-    if (docParam) {
-      setSelectedDocId(docParam);
-      if (!Number.isNaN(pageParam) && pageParam > 0) {
-        setFocusPageNum(pageParam);
-        if (pageParam > 1) setDocInitialTab('markdown');
+    return () => {
+      if (debounceRefreshRef.current !== null) {
+        globalThis.clearTimeout(debounceRefreshRef.current);
       }
-      setTab('docs');
-    }
-    void refreshData('docs');
+      if (restartPollRef.current !== null) {
+        globalThis.clearInterval(restartPollRef.current);
+        restartPollRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
     void refreshData(tab);
-  }, [tab]);
+  }, [tab, refreshData]);
 
   useEffect(() => {
     const onLocked = () => {
-      setVaultStatus((prev) => (prev ? { ...prev, vault_locked: true } : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true }));
+      setVaultStatus((prev) =>
+        prev
+          ? { ...prev, vault_locked: true }
+          : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true },
+      );
     };
     window.addEventListener('docvault:locked', onLocked);
     return () => window.removeEventListener('docvault:locked', onLocked);
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (vaultStatus?.vault_locked) return;
+        e.preventDefault();
+        setSearchModalOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [vaultStatus?.vault_locked]);
 
   useEffect(() => {
     const resetDrag = () => {
@@ -209,13 +447,105 @@ export function App() {
     return () => window.removeEventListener('paste', onPaste);
   }, [openUploadWithItems]);
 
+  const activeUpgradeJob = useMemo(
+    () => activeJobs.find((j) => j.kind === 'archive_upgrade' && (j.status === 'queued' || j.status === 'running')),
+    [activeJobs],
+  );
+
+  const handleRestartServer = useCallback(async () => {
+    if (activeJobs.length > 0) {
+      notify(t('restartBlockedActiveJobs'), 'err');
+      return;
+    }
+    setRestartBusy(true);
+    let reloading = false;
+    try {
+      const res = await apiPost<{ ok: boolean; restarting: boolean; mode?: string; message?: string }>(
+        '/api/system/restart',
+        { force: false },
+      );
+      if (res.restarting) {
+        reloading = true;
+        setRestarting(true);
+        if (restartPollRef.current !== null) {
+          globalThis.clearInterval(restartPollRef.current);
+        }
+        const startedAt = Date.now();
+        let inFlight = false;
+        restartPollRef.current = globalThis.setInterval(() => {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 1200 || inFlight) return;
+          if (elapsed >= 35000) {
+            if (restartPollRef.current !== null) {
+              globalThis.clearInterval(restartPollRef.current);
+              restartPollRef.current = null;
+            }
+            setRestarting(false);
+            setRestartBusy(false);
+            notify(t('restartManualHint'), 'info');
+            return;
+          }
+          inFlight = true;
+          void fetch('/api/vault/status', { cache: 'no-store', credentials: 'same-origin' })
+            .then((r) => {
+              if (r.ok) {
+                if (restartPollRef.current !== null) {
+                  globalThis.clearInterval(restartPollRef.current);
+                  restartPollRef.current = null;
+                }
+                window.location.reload();
+              }
+            })
+            .catch(() => {
+              // Server is restarting; keep polling until it responds
+            })
+            .finally(() => {
+              inFlight = false;
+            });
+        }, 900);
+        return;
+      }
+      notify(res.message || t('restartManualHint'), 'info');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        notify(t('restartBlockedActiveJobs'), 'err');
+      } else {
+        notify(err instanceof Error ? err.message : String(err), 'err');
+      }
+    } finally {
+      if (!reloading) {
+        setRestartBusy(false);
+      }
+    }
+  }, [activeJobs.length, notify, t]);
+
+  const handleStartArchiveUpgrade = useCallback(
+    async (scope: 'missing_only' | 'all', includeQuarantine = false) => {
+      if (upgradeBusy || activeUpgradeJob) return;
+      setUpgradeBusy(true);
+      try {
+        await apiPost('/api/system/upgrade-archive?async=1', {
+          scope,
+          include_quarantine: includeQuarantine,
+        });
+        notify(t('upgradeStartedNotify'), 'ok');
+        await refreshData(tabRef.current, false);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'err');
+      } finally {
+        setUpgradeBusy(false);
+      }
+    },
+    [activeUpgradeJob, notify, refreshData, t, upgradeBusy],
+  );
+
   async function handleScanInbox() {
     if (scanBusy) return;
     setScanBusy(true);
     try {
       const res = await apiPost<{ processed: number }>('/api/inbox/scan');
       notify(t('inboxScannedNotify', { count: res.processed }), 'ok');
-      await refreshData(tab);
+      await refreshData(tab, true);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
@@ -223,16 +553,9 @@ export function App() {
     }
   }
 
-  function handleOpenDoc(docId: string, page = 1, targetInnerTab: DocInnerTab = page > 1 ? 'markdown' : 'overview') {
-    setSelectedDocId(docId);
-    setFocusPageNum(page);
-    setDocInitialTab(targetInnerTab);
-    setTab('docs');
-  }
-
   function handleLocaleChange(next: LocaleCode) {
     setLocale(next, true);
-    window.setTimeout(() => {
+    globalThis.setTimeout(() => {
       void refreshData(tab);
     }, 60);
   }
@@ -244,6 +567,8 @@ export function App() {
     { id: 'memory', label: t('tabMemory'), icon: Brain },
     { id: 'system', label: t('tabSystem'), icon: Server },
   ];
+
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
   return (
     <div
@@ -297,6 +622,30 @@ export function App() {
                     {t('docsBadge', { count: status.stats.documents })}
                   </span>
                 )}
+                {liveConnected && !vaultStatus?.vault_locked && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}
+                    title={t('liveSyncedBadge')}
+                  >
+                    <Radio className="h-2.5 w-2.5" />
+                    <span className="hidden sm:inline">{t('liveSyncedBadge')}</span>
+                  </span>
+                )}
+                {activeJobs.length > 0 && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    title={activeJobs[0].label || activeJobs[0].kind}
+                  >
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    <span>
+                      {activeJobs[0].total > 0
+                        ? `${activeJobs[0].current}/${activeJobs[0].total}`
+                        : activeJobs.length}
+                    </span>
+                  </span>
+                )}
               </div>
               <div className="hidden text-[11px] sm:block" style={{ color: 'var(--text-muted)' }}>
                 {status?.stats?.needs_review ? t('queueAiPrefix', { count: status.stats.needs_review }) : ''}
@@ -323,13 +672,55 @@ export function App() {
                 >
                   <Icon className="h-3.5 w-3.5" />
                   <span>{tb.label}</span>
+                  {tb.id === 'system' && Boolean(status?.update_available || status?.restart_required || restartRequired) && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ background: status?.restart_required || restartRequired ? 'var(--warn)' : 'var(--accent)' }}
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Actions + 10-Language Switcher + Theme */}
+          {/* Actions + Global Search + 10-Language Switcher + Theme */}
           <div className="flex items-center gap-1.5">
+            {status?.update_available && !restartRequired && !restarting && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSystemInitialSubTab('diagnostics');
+                  setSystemSubTabNonce((n) => n + 1);
+                  setTab('system');
+                }}
+                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-opacity hover:opacity-90"
+                style={{ borderColor: 'var(--border)', background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                title={t('updateAvailableTitle')}
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{t('updateAvailablePill', { version: status.update_remote_version || 'new' })}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSearchModalOpen(true)}
+              disabled={Boolean(vaultStatus?.vault_locked)}
+              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
+              title={t('searchGlobalPlaceholder')}
+              aria-label={t('searchGlobalPlaceholder')}
+            >
+              <Search className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
+              <kbd
+                className="hidden rounded border px-1 py-0.5 text-[10px] font-sans md:inline"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+              >
+                {isMac ? '⌘K' : 'Ctrl+K'}
+              </kbd>
+            </button>
+
             <button
               type="button"
               onClick={() => openUploadWithItems([])}
@@ -393,73 +784,197 @@ export function App() {
         </div>
       </header>
 
+      {/* Pending Restart Banner */}
+      {restarting && (
+        <div
+          role="status"
+          className="border-b px-4 py-2 text-xs"
+          style={{ background: 'var(--accent-soft)', borderColor: 'var(--border)', color: 'var(--accent)' }}
+        >
+          <div className="mx-auto flex max-w-[1480px] items-center gap-2 font-medium">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            <span>{t('restartingBanner')}</span>
+          </div>
+        </div>
+      )}
+
+      {restartRequired && !restarting && (
+        <div
+          role="status"
+          className="border-b px-4 py-2 text-xs"
+          style={{ background: 'var(--warn-bg)', borderColor: 'var(--border)', color: 'var(--warn)' }}
+        >
+          <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>{t('restartRequiredBanner')}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={restartBusy}
+                onClick={() => void handleRestartServer()}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
+                style={{ background: 'var(--accent)' }}
+              >
+                <RefreshCw className={`h-3 w-3 ${restartBusy ? 'animate-spin' : ''}`} />
+                <span>{t('restartNowBtn')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRestartRequired(false)}
+                aria-label={t('closeBtnAria')}
+                className="rounded p-0.5 hover:opacity-80"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Post-Update Archive Upgrade Banner */}
+      {!restartRequired &&
+        !restarting &&
+        !vaultStatus?.vault_locked &&
+        status?.upgrade_summary?.needs_upgrade &&
+        !upgradeBannerDismissed && (
+          <div
+            role="status"
+            className="border-b px-4 py-2.5 text-xs"
+            style={{ background: 'var(--accent-soft)', borderColor: 'var(--border)', color: 'var(--text)' }}
+          >
+            <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent)' }}>
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {t('upgradeBannerTitle', {
+                      count: status.upgrade_summary.total_affected_docs,
+                      total: status.upgrade_summary.total_documents,
+                    })}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {t('upgradeBannerGuarantee')}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={upgradeBusy || Boolean(activeUpgradeJob)}
+                  onClick={() => void handleStartArchiveUpgrade('missing_only')}
+                  className="rounded-md px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
+                  style={{ background: 'var(--accent)' }}
+                >
+                  {t('upgradeMissingBtn')}
+                </button>
+                <button
+                  type="button"
+                  disabled={upgradeBusy || Boolean(activeUpgradeJob)}
+                  onClick={() => setConfirmFullRescanOpen(true)}
+                  className="rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+                >
+                  {t('upgradeAllSafeBtn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      sessionStorage.setItem('docvault_upgrade_banner_dismissed', '1');
+                    } catch {
+                      // Ignore storage unavailability
+                    }
+                    setUpgradeBannerDismissed(true);
+                  }}
+                  className="rounded-md px-2 py-1 text-[11px] font-medium hover:opacity-80"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {t('upgradeLaterBtn')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
       {/* Main Content */}
       <main className="mx-auto w-full max-w-[1480px] flex-1 px-3 py-4 sm:px-5">
-        {tab === 'docs' && (
-          <DocumentsView
-            docs={docs}
-            folders={folders}
-            tagDefs={tagDefs}
-            quarantine={quarantine}
-            status={status}
-            supportedExtensions={supportedExtensions}
-            selectedDocId={selectedDocId}
-            focusPageNum={focusPageNum}
-            initialInnerTab={docInitialTab}
-            activeFolderPath={activeFolderPath}
-            onSelectFolder={setActiveFolderPath}
-            onSelectDoc={(id, pg = 1) => {
-              setSelectedDocId(id);
-              setFocusPageNum(pg);
-              setDocInitialTab(pg > 1 ? 'markdown' : 'overview');
-            }}
-            onOpenUpload={(initial = []) => openUploadWithItems(initial)}
-            onRefresh={() => refreshData('docs')}
-            notify={notify}
-          />
-        )}
+        <Suspense fallback={<ViewLoadingFallback />}>
+          {tab === 'docs' && (
+            <DocumentsView
+              docs={docs}
+              folders={folders}
+              tagDefs={tagDefs}
+              quarantine={quarantine}
+              status={status}
+              supportedExtensions={supportedExtensions}
+              selectedDocId={selectedDocId}
+              focusPageNum={focusPageNum}
+              initialInnerTab={docInitialTab}
+              activeFolderPath={activeFolderPath}
+              onSelectFolder={setActiveFolderPath}
+              onSelectDoc={(id, pg = 1) => {
+                setSelectedDocId(id);
+                setFocusPageNum(pg);
+                setDocInitialTab(pg > 1 ? 'markdown' : 'overview');
+              }}
+              onOpenUpload={(initial = []) => openUploadWithItems(initial)}
+              onRefresh={() => refreshData('docs', true)}
+              notify={notify}
+              hasMoreDocs={hasMoreDocs}
+              totalDocsCount={totalDocsCount}
+              onLoadMoreDocs={handleLoadMoreDocs}
+            />
+          )}
 
-        {tab === 'graph' && (
-          <GraphView
-            status={status}
-            folders={folders}
-            focusDocId={selectedDocId}
-            theme={theme}
-            onOpenDoc={handleOpenDoc}
-            notify={notify}
-          />
-        )}
+          {tab === 'graph' && (
+            <GraphView
+              status={status}
+              folders={folders}
+              focusDocId={selectedDocId}
+              theme={theme}
+              onOpenDoc={handleOpenDoc}
+              notify={notify}
+            />
+          )}
 
-        {tab === 'tasks' && (
-          <TodosNotebooksView
-            todos={todos}
-            notebooks={notebooks}
-            documents={docs}
-            onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
-            onRefresh={() => refreshData('tasks')}
-            notify={notify}
-          />
-        )}
+          {tab === 'tasks' && (
+            <TodosNotebooksView
+              todos={todos}
+              notebooks={notebooks}
+              documents={docs}
+              onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
+              onRefresh={() => refreshData('tasks')}
+              notify={notify}
+            />
+          )}
 
-        {tab === 'memory' && (
-          <MemoryEventsView
-            memories={memories}
-            events={events}
-            documents={docs}
-            onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
-            onRefresh={() => refreshData('memory')}
-            notify={notify}
-          />
-        )}
+          {tab === 'memory' && (
+            <MemoryEventsView
+              memories={memories}
+              events={events}
+              documents={docs}
+              onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
+              onRefresh={() => refreshData('memory')}
+              notify={notify}
+            />
+          )}
 
-        {tab === 'system' && (
-          <SystemMcpView
-            status={status}
-            vaultStatus={vaultStatus}
-            onRefresh={() => refreshData('system')}
-            notify={notify}
-          />
-        )}
+          {tab === 'system' && (
+            <SystemMcpView
+              status={status}
+              vaultStatus={vaultStatus}
+              initialSubTab={systemInitialSubTab}
+              subTabNonce={systemSubTabNonce}
+              activeJobs={activeJobs}
+              restartBusy={restartBusy}
+              onTriggerRestart={handleRestartServer}
+              onRefresh={() => refreshData('system')}
+              notify={notify}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Large Fullscreen Drag-and-Drop Overlay */}
@@ -496,35 +1011,88 @@ export function App() {
 
       {/* Upload Preview Manifest Modal */}
       {uploadModalOpen && (
-        <UploadStageModal
-          incomingBatch={incomingUploadBatch}
-          folders={folders}
-          supportedExtensions={supportedExtensions}
-          defaultTopic={activeFolderPath}
-          onClose={() => {
-            setUploadModalOpen(false);
-            setIncomingUploadBatch(null);
-          }}
-          onCompleted={async (_cnt, lastDocId) => {
-            await refreshData('docs');
-            if (lastDocId) {
-              setSelectedDocId(lastDocId);
-              setFocusPageNum(1);
-              setDocInitialTab('overview');
-              setTab('docs');
-            }
-          }}
-          notify={notify}
-        />
+        <Suspense fallback={null}>
+          <UploadStageModal
+            incomingBatch={incomingUploadBatch}
+            folders={folders}
+            supportedExtensions={supportedExtensions}
+            defaultTopic={activeFolderPath}
+            onClose={() => {
+              setUploadModalOpen(false);
+              setIncomingUploadBatch(null);
+            }}
+            onCompleted={async (_cnt, lastDocId) => {
+              await refreshData('docs', true);
+              if (lastDocId) {
+                setSelectedDocId(lastDocId);
+                setFocusPageNum(1);
+                setDocInitialTab('overview');
+                setTab('docs');
+              }
+            }}
+            notify={notify}
+          />
+        </Suspense>
       )}
+
+      {/* Global Search Modal (Cmd/Ctrl+K) */}
+      <GlobalSearchModal
+        open={searchModalOpen}
+        folders={folders}
+        initialTopic={activeFolderPath}
+        onClose={() => setSearchModalOpen(false)}
+        onSelectHit={(docId, pageNum) =>
+          handleOpenDoc(docId, pageNum, pageNum > 1 ? 'markdown' : 'overview')
+        }
+      />
 
       {/* Vault Unlock Prompt */}
       {vaultStatus?.vault_locked && (
         <VaultUnlockBanner
-          onUnlocked={() => refreshData(tab)}
+          onUnlocked={() => refreshData(tab, true)}
           notify={notify}
         />
       )}
+
+      {/* Safe Full Archive Rescan Confirmation Modal */}
+      <Modal
+        open={confirmFullRescanOpen}
+        onClose={() => setConfirmFullRescanOpen(false)}
+        title={t('upgradeConfirmAllTitle')}
+      >
+        <div className="space-y-3 p-4 text-xs">
+          <p className="leading-relaxed" style={{ color: 'var(--text)' }}>
+            {t('upgradeConfirmAllBody', {
+              total: status?.upgrade_summary?.total_documents ?? status?.stats.documents ?? 0,
+            })}
+          </p>
+          <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            {t('upgradeBannerGuarantee')}
+          </p>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setConfirmFullRescanOpen(false)}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            <button
+              type="button"
+              disabled={upgradeBusy || Boolean(activeUpgradeJob)}
+              onClick={() => {
+                setConfirmFullRescanOpen(false);
+                void handleStartArchiveUpgrade('all');
+              }}
+              className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+              style={{ background: 'var(--accent)' }}
+            >
+              {t('upgradeConfirmAllSubmit')}
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Toast Notification */}
       {toast && (

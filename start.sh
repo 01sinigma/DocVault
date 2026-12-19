@@ -29,4 +29,16 @@ export PYTHONPATH="$ROOT_DIR"
 export LITEPARSE_MODEL_DIR="$ROOT_DIR/models/ocria-nano"
 
 echo "DocVault Web UI: http://127.0.0.1:8765"
-exec "$PY_BIN" -m src.launcher "$@"
+export DOCVAULT_SUPERVISED=1
+while true; do
+  set +e
+  "$PY_BIN" -m src.launcher "$@"
+  RC=$?
+  set -e
+  if [ "$RC" -eq 42 ]; then
+    echo "[DocVault] Restarting server..."
+    sleep 0.5
+    continue
+  fi
+  exit "$RC"
+done

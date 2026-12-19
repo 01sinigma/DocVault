@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import os
 import re
 from pathlib import Path
 from typing import Any
 
-from .config import HarnessConfig, normalize_folder_path, resolve_path
-from .crypto_vault import encrypt_bytes, read_protected_text
+from . import crypto_vault
+from .config import HarnessConfig, normalize_folder_path
+from .crypto_vault import encrypt_bytes
 from .db import HarnessDB
 from .logging_utils import log_event
 
@@ -44,25 +47,54 @@ def _topic_slug_path(topic: str) -> str:
     return "/".join(_safe_note_name(p) for p in parts)
 
 
+def _yaml_str(val: Any) -> str:
+    return json.dumps(str(val if val is not None else ""), ensure_ascii=False)
+
+
+def _encrypt_obsidian_bundle(raw_bytes: bytes, passphrase: str) -> bytes:
+    if "fast_kdf" in inspect.signature(encrypt_bytes).parameters:
+        return encrypt_bytes(raw_bytes, passphrase, kind="obsidian_bundle", fast_kdf=True)
+    return encrypt_bytes(raw_bytes, passphrase, kind="obsidian_bundle")
+
+
+def _atomic_write_bundle(bundle_file: Path, data: bytes) -> None:
+    atomic_fn = getattr(crypto_vault, "_atomic_write_bytes", None)
+    if callable(atomic_fn):
+        atomic_fn(bundle_file, data)
+        return
+    bundle_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_b = bundle_file.with_suffix(bundle_file.suffix + f".{os.getpid()}.part")
+    tmp_b.write_bytes(data)
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_b, 0o600)
+        except OSError:
+            pass
+    tmp_b.replace(bundle_file)
+
+
 def export_obsidian_vault(
     cfg: HarnessConfig,
     db: HarnessDB,
     *,
     allow_local_only: bool | None = None,  # Deprecated no-op
     export_plain: bool = False,
+    max_docs: int | None = None,
 ) -> dict[str, Any]:
     """Generate clean Markdown Obsidian vault (encrypted vault_bundle.enc by default; plain .md on export_plain=True)."""
     _ = allow_local_only
     vault_dir = cfg.obsidian_export_dir
     vault_dir.mkdir(parents=True, exist_ok=True)
 
-    bulk = db.get_bulk_export_data(limit=5000)
+    bulk = db.get_bulk_export_data(limit=max_docs)
     docs: list[dict[str, Any]] = bulk["documents"]
     tags_by_doc: dict[str, list[dict[str, Any]]] = bulk["tags_by_doc"]
     rels_by_doc: dict[str, list[dict[str, Any]]] = bulk["rels_by_doc"]
     memories: list[dict[str, Any]] = bulk["memories"]
     notebooks: list[dict[str, Any]] = bulk["notebooks"]
     todos: list[dict[str, Any]] = bulk["todos"]
+
+    pages_by_doc = db.get_bulk_pages_text([d["doc_id"] for d in docs])
 
     stems: dict[str, str] = {d["doc_id"]: _doc_note_stem(d["filename"], d["doc_id"]) for d in docs}
     by_topic: dict[str, list[dict[str, Any]]] = {}
@@ -82,13 +114,7 @@ def export_obsidian_vault(
 
         tags = tags_by_doc.get(did, [])
         rels = rels_by_doc.get(did, [])
-
-        md_rel = str(d.get("md_path") or "")
-        abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{did}.md")
-        try:
-            body_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
-        except Exception:
-            body_md = ""
+        body_md = pages_by_doc.get(did, "")
 
         tag_lines: list[str] = []
         seen_tags: set[tuple[str, str]] = set()
@@ -100,7 +126,8 @@ def export_obsidian_vault(
                 continue
             seen_tags.add(key)
             if ttype in _ENTITY_LINK_TYPES and tval.strip():
-                ent_slug = _safe_note_name(f"{ttype}_{tval}")[:90]
+                ent_hash = hashlib.sha256(f"{ttype}\x00{tval}".encode("utf-8")).hexdigest()[:6]
+                ent_slug = f"{_safe_note_name(f'{ttype}_{tval}')[:82]}_{ent_hash}"
                 hub = entity_hubs.setdefault(key, {"slug": ent_slug, "label": t.get("label") or ttype, "docs": []})
                 hub["docs"].append((did, d["filename"]))
                 tag_lines.append(f"- **{t.get('label') or ttype}**: [[Entities/{ent_slug}|{tval}]] (`{t.get('status', 'auto')}`)")
@@ -121,15 +148,14 @@ def export_obsidian_vault(
                 verified_rels.append(line)
             links_written += 1
 
-        safe_fn = str(d["filename"]).replace('"', "")
         a_status = str(d.get("analysis_status") or "raw")
         content = [
             "---",
-            f"doc_id: {did}",
-            f'filename: "{safe_fn}"',
-            f'topic: "{topic}"',
-            f'analysis_status: "{a_status}"',
-            f'quality_tier: "{d.get("quality_tier", "")}"',
+            f"doc_id: {_yaml_str(did)}",
+            f"filename: {_yaml_str(d['filename'])}",
+            f"topic: {_yaml_str(topic)}",
+            f"analysis_status: {_yaml_str(a_status)}",
+            f"quality_tier: {_yaml_str(d.get('quality_tier', ''))}",
             f"is_active: {str(bool(d.get('is_active', 1))).lower()}",
             "tags: [document]",
             "---",
@@ -161,6 +187,7 @@ def export_obsidian_vault(
             [
                 "---",
                 "type: topic-hub",
+                f"topic: {_yaml_str(topic)}",
                 "tags: [topic]",
                 "---",
                 f"# Раздел: {topic}",
@@ -181,7 +208,7 @@ def export_obsidian_vault(
             [
                 "---",
                 "type: entity-hub",
-                f"entity_type: {ttype}",
+                f"entity_type: {_yaml_str(ttype)}",
                 "tags: [entity]",
                 "---",
                 f"# {hub['label']}: {tval}",
@@ -244,7 +271,8 @@ def export_obsidian_vault(
             [
                 "---",
                 "type: notebook",
-                f'topic: "{nb.get("topic", "Заметки")}"',
+                f"title: {_yaml_str(nb['title'])}",
+                f"topic: {_yaml_str(nb.get('topic', 'Заметки'))}",
                 "tags: [notebook]",
                 "---",
                 f"# {nb['title']}",
@@ -312,9 +340,11 @@ def export_obsidian_vault(
                         d_empty.rmdir()
                 if not any(sub_d.iterdir()):
                     sub_d.rmdir()
-        tmp_b = bundle_file.with_suffix(bundle_file.suffix + f".{os.getpid()}.part")
-        tmp_b.write_bytes(encrypt_bytes(json.dumps(files_map, ensure_ascii=False).encode("utf-8"), passphrase, kind="obsidian_bundle"))
-        tmp_b.replace(bundle_file)
+        enc_blob = _encrypt_obsidian_bundle(
+            json.dumps(files_map, ensure_ascii=False).encode("utf-8"),
+            passphrase,
+        )
+        _atomic_write_bundle(bundle_file, enc_blob)
         encrypted = True
     else:
         vault_res = vault_dir.resolve()

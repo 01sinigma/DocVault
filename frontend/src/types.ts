@@ -26,9 +26,69 @@ export interface WatchedFolderRule {
   target_topic: string;
   mode: 'copy' | 'move';
   recursive: boolean;
+  preserve_subfolders?: boolean;
   enabled: boolean;
   exists?: boolean;
   error?: string;
+}
+
+export interface HardwareProfileInfo {
+  os_name: string;
+  arch: string;
+  is_mac: boolean;
+  is_apple_silicon: boolean;
+  logical_cores: number;
+  physical_cores: number;
+  total_ram_mb: number;
+  available_ram_mb: number;
+  ort_providers: string[];
+  gpu_detected: boolean;
+  gpu_vendor: string;
+  gpu_name: string;
+  gpu_count: number;
+  vram_total_mb: number;
+  vram_free_mb: number;
+  gpu_runtime_available: boolean;
+  gpu_provider: string;
+  gpu_detected_without_runtime: boolean;
+  vram_tier: string;
+}
+
+export interface ComputePlanInfo {
+  profile: 'auto' | 'max' | 'balanced' | 'eco' | string;
+  requested_device: 'auto' | 'cpu' | 'gpu' | string;
+  active_device: 'cpu' | 'gpu' | string;
+  vram_tier: string;
+  onnx_provider_name: string;
+  onnx_threads: number;
+  ingest_workers: number;
+  ocr_pool_size: number;
+  ocr_workers: number;
+  embed_batch_size: number;
+  rerank_batch_size: number;
+  embed_concurrency: number;
+  reranker_on_gpu: boolean;
+  ner_on_gpu: boolean;
+  vram_limit_ratio: number;
+  vram_limit_mb: number;
+  min_free_ram_mb: number;
+  large_file_mb: number;
+  large_file_concurrency: number;
+  parse_timeout_sec: number;
+  gpu_oom_fallback: boolean;
+  batch_cooldown_ms: number;
+  reserve_cores: number;
+  budget_cores: number;
+}
+
+export interface GuardStatusInfo {
+  total_ram_mb: number;
+  available_ram_mb: number;
+  gpu_circuit_open: boolean;
+  gpu_circuit_reason: string;
+  gpu_oom_count: number;
+  ram_throttle_count: number;
+  parse_timeout_count: number;
 }
 
 export interface FolderNode {
@@ -93,6 +153,11 @@ export interface StatusInfo {
   archive_dir: string;
   pending_inbox_files: number;
   watched_folders_count?: number;
+  auto_watch_archive?: boolean;
+  fallback_scan_interval_sec?: number;
+  hardware?: HardwareProfileInfo;
+  compute_plan?: ComputePlanInfo;
+  guard_status?: GuardStatusInfo;
   auto_sort_by_keywords: boolean;
   obsidian_export_dir: string;
   encrypt_vault: boolean;
@@ -102,6 +167,13 @@ export interface StatusInfo {
   ui_url?: string;
   auto_open_ui?: boolean;
   auto_open_ui_cooldown_sec?: number;
+  restart_required?: boolean;
+  app_version?: string;
+  update_available?: boolean;
+  update_remote_version?: string;
+  updates_auto_check?: boolean;
+  updates_check_interval_hours?: number;
+  upgrade_summary?: UpgradePlanInfo;
   desktop_shortcut?: {
     exists: boolean;
     path: string;
@@ -143,6 +215,7 @@ export interface DocItem {
   created_at: string;
   updated_at: string;
   needs_vlm_pages_count?: number;
+  needs_vlm_pages?: number[];
 }
 
 export interface DocPage {
@@ -187,6 +260,7 @@ export interface DocTag {
 export interface TagDefinition {
   tag_type: string;
   label: string;
+  display_label?: string;
   description: string;
   regex_pattern: string;
   table_column_hints: string[];
@@ -262,7 +336,7 @@ export interface DocDetail extends DocItem {
   notebooks?: NotebookItem[];
   tables: DocTable[];
   pages: DocPage[];
-  full_markdown: string;
+  full_markdown?: string;
   analysis_stages?: AnalysisStages;
   extraction_stats?: ExtractionStats;
 }
@@ -458,9 +532,104 @@ export interface SystemUpdateInfo {
   commits_ahead?: number;
   changelog: string[];
   suggest_reanalyze?: boolean;
+  restart_required?: boolean;
   schema_version: number;
   vault_locked?: boolean;
   fetch_error?: string;
   message: string;
   error?: string;
+}
+
+export interface SearchHit {
+  doc_id: string;
+  filename: string;
+  topic: string;
+  doc_date?: string | null;
+  page_num: number;
+  snippet: string;
+  score?: number;
+  rerank_score?: number | null;
+  reranked?: boolean;
+  status?: string;
+}
+
+export interface SearchResponse {
+  query: string;
+  mode: 'hybrid' | 'exact' | 'date';
+  hits: SearchHit[];
+  total: number;
+}
+
+export interface JobStatus {
+  job_id: string;
+  kind: string;
+  label?: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  phase?: string;
+  current: number;
+  total: number;
+  detail?: string;
+  error?: string | null;
+  result?: Record<string, unknown> | null;
+}
+
+export interface UpgradeCounts {
+  stale_parse: number;
+  missing_chunks: number;
+  stale_tags: number;
+  stale_embeddings: number;
+  missing_parsed_files: number;
+  truncated_docs: number;
+  quarantine_retryable: number;
+}
+
+export interface UpgradeSampleDoc {
+  doc_id: string;
+  filename: string;
+  topic: string;
+  reasons: string[];
+}
+
+export interface UpgradePlanInfo {
+  ok: boolean;
+  needs_upgrade: boolean;
+  total_documents: number;
+  total_affected_docs: number;
+  recommended_mode: 'missing_only' | 'none';
+  current_versions?: {
+    schema_version: number;
+    parse_version: number;
+    chunk_version: number;
+    tag_version: number;
+    embed_signature: string;
+    embedding_model?: string;
+    embedding_dim?: number;
+  };
+  counts: UpgradeCounts;
+  affected_doc_ids?: Record<string, string[]>;
+  quarantine_retryable_files?: string[];
+  sample_docs?: UpgradeSampleDoc[];
+  guarantees?: Record<string, boolean>;
+}
+
+export interface ArchiveUpgradeResult {
+  ok: boolean;
+  scope: 'missing_only' | 'all';
+  cancelled?: boolean;
+  documents_total: number;
+  documents_updated: number;
+  reparsed: number;
+  embeddings_updated: number;
+  chunks_updated: number;
+  parsed_cache_rebuilt: number;
+  preserved_vlm_pages: number;
+  quarantine_retried?: number;
+  quarantine_succeeded?: number;
+  errors?: Array<Record<string, unknown>>;
+  plan_after?: UpgradePlanInfo;
+}
+
+export interface LiveEvent {
+  type: 'state_changed' | 'job_progress' | 'navigate' | 'vault_locked';
+  data: Record<string, unknown>;
 }

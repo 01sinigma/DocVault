@@ -1,23 +1,28 @@
-"""FastMCP server exposing 29 compact & batch-capable tools for DocVault external AI agents."""
+"""FastMCP server exposing 36 compact & batch-capable tools, 3 resources, and 3 prompts for DocVault AI agents."""
 
 from __future__ import annotations
 
+import difflib
+import json
 import os
 import platform
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.utilities.types import Image
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__
 from .config import (
     ROOT_DIR,
     HarnessConfig,
     check_sensitive_system_path,
-    normalize_folder_path,
     resolve_path,
     to_portable_relpath,
 )
@@ -26,7 +31,6 @@ from .crypto_vault import (
     read_protected_bytes,
     read_protected_text,
     refresh_active_vault_session,
-    resolve_runtime_db_path,
     seal_active_vault_session,
     write_protected_bytes,
     write_protected_text,
@@ -40,6 +44,8 @@ from .desktop_integration import (
 )
 from .embedder import LocalEmbedder
 from .evidence import attach_evidence_to_items, build_compact_evidence, build_evidence
+from .hardware import detect_hardware, get_compute_plan
+from .i18n import resolve_locale, t as i18n_t, tag_display_name, topic_display_name
 from .ingest import (
     _detect_inbox_hints,
     build_canonical_filename,
@@ -48,14 +54,112 @@ from .ingest import (
     ingest_pending_inbox,
     list_quarantine_files,
     move_to_topic_folder,
+    scan_all_sources,
 )
-from .i18n import t as i18n_t
 from .logging_utils import log_event
 from .model_lifecycle import get_loaded_models_status
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
 from .parser import extract_entities, extract_markdown_tables, render_pdf_page_png
 from .reranker import LocalReranker
-from .runtime import get_shared_pipeline
+from .runtime import get_model_manager, get_shared_pipeline
+from .vault_ipc import notify_coordinator_change
+
+_ORIG_LOCAL_EMBEDDER = LocalEmbedder
+
+_READ_ONLY = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_WRITE_IDEMPOTENT = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_WRITE_APPEND = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+_WRITE_DESTRUCTIVE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+
+
+class OutlineItem(BaseModel):
+    """Structured document outline heading entry."""
+
+    level: int = Field(default=1, ge=1, le=6, description="Heading depth 1..6")
+    title: str = Field(min_length=1, description="Section heading text")
+    page: int = Field(default=1, ge=1, description="1-based page number")
+
+
+class TagInputItem(BaseModel):
+    """Tag entry to attach or verify on a document."""
+
+    tag_type: str = Field(min_length=1, description="Tag type slug (e.g. phone, inn, iban, money, counterparty)")
+    value: str = Field(default="", description="Tag value text")
+    page_num: int = Field(default=1, ge=1, description="1-based page number")
+    table_idx: int = Field(default=0, ge=0, description="0 for body text or 1-based table index")
+    row_idx: int = Field(default=0, ge=0, description="0-based table row index")
+    status: Literal["auto", "proposed", "verified", "needs_review", "rejected"] = Field(
+        default="verified", description="Verification status"
+    )
+    note: str = Field(default="", description="Optional verification note")
+    label: str = Field(default="", description="Optional human-readable label for custom tag types")
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0, description="Optional confidence 0.0..1.0")
+    source: str | None = Field(default=None, description="Optional source tagger identifier")
+
+
+class TagReviewItem(BaseModel):
+    """Review decision for an existing extracted document tag."""
+
+    tag_id: int = Field(ge=1, description="Target document_tags.id")
+    status: Literal["auto", "proposed", "verified", "needs_review", "rejected"] = Field(
+        default="verified", description="Target verification status"
+    )
+    new_value: str | None = Field(default=None, description="Optional corrected tag value")
+    note: str | None = Field(default=None, description="Optional review note")
+
+
+class GraphRelationReviewItem(BaseModel):
+    """Audit decision for an existing graph edge or creation of a verified edge."""
+
+    action: Literal["verify", "reject", "reset", "add"] = Field(
+        default="verify", description="Review action on an existing relation or 'add' to create a verified link"
+    )
+    relation_id: int | None = Field(default=None, ge=1, description="Existing relation ID (required for verify/reject/reset)")
+    source_doc_id: str | None = Field(default=None, description="Source doc_id (required when action='add')")
+    target_doc_id: str | None = Field(default=None, description="Target doc_id (required when action='add')")
+    relation_type: str = Field(default="agent_related", description="Edge type when action='add'")
+    shared_value: str = Field(default="verified", description="Shared identifier/label when action='add'")
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="Edge confidence 0.0..1.0 when action='add'")
+    evidence_note: str = Field(default="", description="Verification or rejection note")
+
+
+class DocumentUpdateItem(BaseModel):
+    """Batch document classification, metadata, and tag update payload."""
+
+    doc_id: str = Field(min_length=1, description="Target 64-char document ID")
+    topic: str | None = Field(default=None, description="Target folder/subfolder path (supports all 10 UI languages)")
+    summary: str | None = Field(default=None, description="Concise verified document summary")
+    outline: list[OutlineItem] | None = Field(default=None, description="Verified section outline items")
+    doc_date: str | None = Field(default=None, description="Normalized YYYY-MM-DD document date")
+    canonical_name: str | None = Field(default=None, description="Optional clean canonical filename stem")
+    tags: list[TagInputItem] | None = Field(default=None, description="Verified or proposed document tags")
+    related_doc_ids: list[str] | None = Field(default=None, description="Document IDs to link via agent_related edges")
+    force_overwrite_locked: bool = Field(default=False, description="Override user-locked fields if explicitly requested")
+
+
+def _as_dict(item: BaseModel | dict[str, Any]) -> dict[str, Any]:
+    return item.model_dump() if isinstance(item, BaseModel) else dict(item)
+
 
 def _build_mcp_instructions() -> str:
     """Build universal cross-agent MCP instructions dynamically from this user's live workspace/config."""
@@ -86,18 +190,22 @@ def _build_mcp_instructions() -> str:
     except Exception:
         pass
     return (
-        f"DocVault MCP Server (v{__version__}, 29 tools, OS: {sys_name} {mach}, UI Language: {ui_lang}, Web UI: {ui_url}, Workspace: {root}).\n"
+        f"DocVault MCP Server (v{__version__}, 36 tools, 3 resources, 3 prompts, OS: {sys_name} {mach}, UI Language: {ui_lang}, Web UI: {ui_url}, Workspace: {root}).\n"
         "Where Everything Lives (Two Storage Zones):\n"
         f"- Open user files (unencrypted): {archive_dir} (nested topic folders) & {originals_dir}.\n"
         f"- Encrypted core (AES-256-GCM, NEVER read .enc directly): {db_dir}, {parsed_dir}, {obsidian_dir}, {backups_dir}.\n"
         f"- Drop/inbox folders: {inboxes}.\n"
         f"- Agent docs & skill: {root / 'AGENTS.md'}, CLAUDE.md, GEMINI.md, .cursor/rules/docvault.mdc, .github/copilot-instructions.md, {root / '.agents' / 'skills' / 'docvault-mcp' / 'SKILL.md'}.\n"
+        "Resources & Prompts:\n"
+        "- Resources: `docvault://status`, `docvault://folders`, `docvault://doc/{doc_id}/passport`.\n"
+        "- Prompts: `triage_inbox`, `audit_graph`, `vlm_ocr_queue`.\n"
         "Mandatory Workflow:\n"
         "1. First-Message Auto-Open UI & Startup: on the user's first message about documents in a new chat, call get_harness_status() (starts/opens the local Web UI automatically once per session when auto_open_ui=true, with cooldown), scan_inboxes_now(), and get_daily_brief(detail='compact'). Call open_web_ui(doc_id=..., page_num=...) when explicitly opening the UI or jumping to a cited page.\n"
         "2. Folders & Localization: call manage_folders(action='list') before classifying. Built-in topics translate across all 10 supported languages (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`) while preserving canonical archive roots; passing `Contracts/Rent` or `Договоры/Miete` or creating custom nested folders works seamlessly.\n"
-        "3. Review Queue & Batch API (token-efficient): use get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis(). Verify complex scans/charts (`needs_vlm_ocr=True`) visually via get_page_image() + update_page_markdown().\n"
-        "4. Graph & Search: audit edges with get_graph_context() and review_graph_relations(); always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
-        "5. Memory, Todos, Events & Safety: persist durable facts/decisions via memory_save(), add_event(), manage_todos(), manage_notebooks(); never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested."
+        "3. Review Queue & Batch API (token-efficient): use get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis(). Check `needs_vlm_pages` and verify complex scans/charts visually via get_page_image() + update_page_markdown(). Inspect failed files with list_quarantine().\n"
+        "4. Graph, Tags, Diffs & Search: audit edges with get_graph_context() and review_graph_relations(), review extracted tags via review_document_tags(), compare document revisions via compare_documents(), and always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
+        "5. Memory, Events, Todos & Safety: manage durable facts with memory_save() / memory_search() / manage_memory(), calendar events with add_event() / manage_events(), checklists with manage_todos(), and notes with manage_notebooks(); never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested.\n"
+        "6. Non-Destructive Updates & Upgrades: check `upgrade_pending` and `restart_required` from get_harness_status(); never run mass archive upgrades silently—report the summary to the user and offer `missing_only` (default), `all`, or later via get_upgrade_plan() and run_archive_upgrade()."
     )
 
 
@@ -141,11 +249,32 @@ def _is_sensitive_system_path(path: Path, cfg: HarnessConfig | None = None) -> s
     return check_sensitive_system_path(path, cfg=cfg, for_watched_dir=False)
 
 
+def _create_embedder(cfg: HarnessConfig) -> LocalEmbedder:
+    if LocalEmbedder is not _ORIG_LOCAL_EMBEDDER:
+        return LocalEmbedder(
+            cfg.embedding_model_name,
+            cfg.embedder_cache_dir,
+            ttl_seconds=cfg.model_idle_ttl_sec,
+        )
+    return get_model_manager().get_embedder(cfg)
+
+
 def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
     global _CFG, _CFG_MTIME, _DB, _EMBEDDER, _RERANKER
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if _CFG is not None and _DB is not None and _CFG_MTIME == 0.0:
+        if _CFG.encrypt_vault:
+            refresh_active_vault_session(_CFG)
+        if _EMBEDDER is None:
+            _EMBEDDER = _create_embedder(_CFG)
+        return _CFG, _DB, _EMBEDDER
+
+    prev_cfg = _CFG
+    cfg_reloaded = False
     if _CFG is None:
-        _CFG = HarnessConfig.load()
+        _CFG = HarnessConfig.load() if in_pytest else HarnessConfig.load_cached()
         _CFG.ensure_directories()
+        cfg_reloaded = True
         try:
             _CFG_MTIME = _CFG.config_path.stat().st_mtime
         except OSError:
@@ -154,53 +283,89 @@ def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
         try:
             cur_mt = _CFG.config_path.stat().st_mtime
             if cur_mt > _CFG_MTIME:
-                _CFG = HarnessConfig.load(_CFG.config_path)
+                _CFG = HarnessConfig.load(_CFG.config_path) if in_pytest else HarnessConfig.load_cached(_CFG.config_path)
                 _CFG.ensure_directories()
                 _CFG_MTIME = cur_mt
                 _RERANKER = None
+                cfg_reloaded = True
         except OSError:
             pass
 
-    if _DB is None:
-        _DB = HarnessDB(resolve_runtime_db_path(_CFG), embedding_dim=_CFG.embedding_dimensions)
+    if in_pytest and not cfg_reloaded and _CFG is not None and _DB is not None:
+        if _CFG.encrypt_vault:
+            refresh_active_vault_session(_CFG)
+        if _EMBEDDER is None:
+            _EMBEDDER = _create_embedder(_CFG)
+        return _CFG, _DB, _EMBEDDER
+
+    db_target_changed = (
+        cfg_reloaded
+        and prev_cfg is not None
+        and (
+            bool(prev_cfg.encrypt_vault) != bool(_CFG.encrypt_vault)
+            or prev_cfg.db_path != _CFG.db_path
+            or int(prev_cfg.embedding_dimensions) != int(_CFG.embedding_dimensions)
+        )
+    )
+    if _DB is None or db_target_changed:
+        _DB = get_model_manager().get_db(_CFG)
     elif _CFG.encrypt_vault:
         refresh_active_vault_session(_CFG)
-    if _EMBEDDER is None:
-        _EMBEDDER = LocalEmbedder(
-            _CFG.embedding_model_name,
-            _CFG.embedder_cache_dir,
-            ttl_seconds=_CFG.model_idle_ttl_sec,
+
+    embedder_changed = (
+        cfg_reloaded
+        and prev_cfg is not None
+        and (
+            prev_cfg.embedding_model_name != _CFG.embedding_model_name
+            or prev_cfg.embedder_cache_dir != _CFG.embedder_cache_dir
         )
-    _trigger_session_auto_open(_CFG)
+    )
+    if _EMBEDDER is None or embedder_changed:
+        _EMBEDDER = _create_embedder(_CFG)
     return _CFG, _DB, _EMBEDDER
 
 
-def _seal_vault_if_needed(cfg: HarnessConfig) -> None:
+def _notify_ui_change(cfg: HarnessConfig, tool_name: str) -> None:
+    if not tool_name:
+        return
+    try:
+        notify_coordinator_change(cfg, {"source": "mcp", "tool": tool_name})
+    except Exception:
+        pass
+
+
+def _seal_vault_if_needed(cfg: HarnessConfig, tool_name: str = "") -> None:
     if cfg.encrypt_vault:
         seal_active_vault_session(cfg)
+    if tool_name:
+        _notify_ui_change(cfg, tool_name)
 
 
 def _get_reranker(cfg: HarnessConfig) -> LocalReranker:
-    global _RERANKER
-    if _RERANKER is None:
-        _RERANKER = LocalReranker(
-            enabled=cfg.reranker_enabled,
-            backend=cfg.reranker_backend,
-            model_name=cfg.reranker_model_name,
-            cache_dir=cfg.reranker_cache_dir,
-            llama_url=cfg.reranker_llama_url,
-            ttl_seconds=cfg.model_idle_ttl_sec,
-            allow_download=False,
-        )
-    return _RERANKER
+    if _RERANKER is not None:
+        return _RERANKER
+    return get_model_manager().get_reranker(cfg)
 
 
-def _vault_locked_error(exc: VaultKeyError) -> dict[str, Any]:
+def _vault_locked_error(exc: VaultKeyError, cfg: HarnessConfig | None = None) -> dict[str, Any]:
+    eff_cfg = cfg or _CFG
+    loc = resolve_locale(cfg=eff_cfg)
+    ui_url = ui_base_url(eff_cfg) if eff_cfg is not None else "http://127.0.0.1:8765"
     return {
         "ok": False,
         "vault_locked": True,
-        "error": str(exc),
+        "error": i18n_t("vault_locked_error", loc),
+        "hint": i18n_t("vault_locked_hint", loc),
+        "detail": str(exc),
+        "ui_url": ui_url,
     }
+
+
+def _resolve_topic_arg(cfg: HarnessConfig, raw: str | None) -> str | None:
+    clean = str(raw or "").strip()
+    if not clean:
+        return None
+    return cfg.resolve_existing_topic(clean)
 
 
 def _project_fields(item: dict[str, Any], fields: list[str] | None) -> dict[str, Any]:
@@ -212,8 +377,23 @@ def _project_fields(item: dict[str, Any], fields: list[str] | None) -> dict[str,
     return {k: v for k, v in item.items() if k in wanted}
 
 
-def _cleanup_old_temp_vlm_images(max_age_sec: int = 1800) -> None:
+def _cleanup_old_temp_vlm_images(
+    max_age_sec: int = 1800,
+    *,
+    doc_id: str = "",
+    page_num: int | None = None,
+) -> None:
     tmp_root = Path(tempfile.gettempdir())
+    if doc_id and page_num is not None:
+        pattern = f"dv_vlm_{doc_id[:8]}_p{int(page_num)}_*.png"
+        try:
+            for f in tmp_root.glob(pattern):
+                if f.is_file():
+                    f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+
     cutoff = time.time() - max_age_sec
     try:
         for f in tmp_root.glob("dv_vlm_*.png"):
@@ -271,206 +451,28 @@ def _compact_doc_row(row: dict[str, Any], detail: str) -> dict[str, Any]:
     return out
 
 
-@mcp.tool()
-def get_harness_status() -> dict[str, Any]:
-    """Return DocVault archive stats, folder tree summary, vault encryption status, and agent workflow guide."""
-    try:
-        cfg, db, _ = _get_runtime()
-    except VaultKeyError as exc:
-        if _CFG is not None:
-            _trigger_session_auto_open(_CFG)
-        return _vault_locked_error(exc)
-    _trigger_session_auto_open(cfg)
-    folders = db.list_folders_tree()
-    return {
-        "name": "DocVault",
-        "version": __version__,
-        "os": platform.system(),
-        "machine": platform.machine(),
-        "root_dir": str(cfg.root_dir),
-        "archive_dir": str(cfg.archive_dir),
-        "originals_dir": str(cfg.originals_dir),
-        "instructions_file": str(cfg.root_dir / "AGENTS.md"),
-        "ui_url": ui_base_url(cfg),
-        "auto_open_ui": bool(cfg.auto_open_ui),
-        "auto_open_ui_cooldown_sec": int(cfg.auto_open_ui_cooldown_sec),
-        "desktop_shortcut": get_desktop_shortcut_status(cfg),
-        "default_quality_tier": "raw:no_llm",
-        "ocr_backend": cfg.ocr_backend,
-        "max_pages": cfg.max_pages,
-        "encrypt_vault": bool(cfg.encrypt_vault),
-        "vault_locked": False,
-        "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
-        "mcp_data_notice": i18n_t("mcp_data_notice", cfg.effective_locale()),
-        "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
-        "pending_inbox_files": count_pending_inbox_files(cfg),
-        "quarantine_count": len(list_quarantine_files(cfg)),
-        "obsidian_export_dir": str(cfg.obsidian_export_dir),
-        "topic_categories": cfg.topic_categories,
-        "folders_count": len(folders),
-        "reranker_enabled": cfg.reranker_enabled,
-        "loaded_models": get_loaded_models_status(),
-        "stats": db.get_stats(),
-        "recommended_workflow": "get_review_queue -> batch_get_passports -> get_document_markdown -> batch_update_document_analysis",
-    }
-
-
-@mcp.tool()
-def scan_inboxes_now() -> dict[str, Any]:
-    """Scan INBOX_DROP_HERE/ and data/inbox/, parse, extract entities/tags, and auto-sort all pending files."""
-    try:
-        cfg, _, _ = _get_runtime()
-    except VaultKeyError as exc:
-        return _vault_locked_error(exc)
-    results = ingest_pending_inbox(cfg)
-    log_event(cfg.logs_dir, "mcp", "scan_inboxes_now", {"processed": len(results)})
-    return {
-        "ok": True,
-        "processed": len(results),
-        "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
-        "results": results,
-    }
-
-
-@mcp.tool()
-def ingest_file_now(file_path: str) -> dict[str, Any]:
-    """Immediately parse and index a local file using OCRia-nano/Office/EML/ZIP + FTS5 + vectors."""
-    try:
-        cfg_rt, db_rt, _ = _get_runtime()
-    except VaultKeyError as exc:
-        return _vault_locked_error(exc)
-    target = Path(file_path)
-    if cfg_rt.restrict_ingest_sensitive_paths:
-        reason = _is_sensitive_system_path(target, cfg_rt)
-        if reason:
-            log_event(
-                cfg_rt.logs_dir,
-                "mcp",
-                "ingest_blocked_sensitive_path",
-                {"path": str(target.name), "reason": reason},
-                level="WARNING",
-            )
-            return {"ok": False, "status": "blocked", "error": reason}
-    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
-    _ = db_rt
-    topic_hint, _ = _detect_inbox_hints(target, cfg)
-    return run_ingest_file(
-        target,
-        cfg,
-        db,
-        parser,
-        embedder,
-        move_from_inbox=False,
-        forced_topic=topic_hint,
-    )
-
-
-@mcp.tool()
-def list_documents(
-    topic: str | None = None,
-    include_subfolders: bool = True,
-    analysis_status: str | None = None,
-    needs_review_only: bool = False,
-    query: str | None = None,
-    limit: int = 40,
-    offset: int = 0,
-    cursor: str | None = None,
-    detail: str = "compact",
-    fields: list[str] | None = None,
-    paginated: bool = False,
-) -> list[dict[str, Any]] | dict[str, Any]:
-    """List indexed documents (supports nested topics, review status filter, compact detail, cursor pagination)."""
-    try:
-        cfg, db, _ = _get_runtime()
-    except VaultKeyError as exc:
-        return _vault_locked_error(exc) if paginated else [_vault_locked_error(exc)]
-
-    if needs_review_only and not analysis_status and not topic and not query and cursor is None and offset == 0:
-        rows = db.list_needs_review(limit=limit, include_subfolders=include_subfolders)
-    else:
-        rows = db.list_documents(
-            topic=topic,
-            include_subfolders=include_subfolders,
-            analysis_status=analysis_status,
-            needs_review_only=needs_review_only,
-            query=query,
-            limit=limit + (1 if (paginated or cursor is not None) else 0),
-            offset=offset,
-            cursor=cursor,
-        )
-
-    has_more = False
-    if (paginated or cursor is not None) and len(rows) > limit:
-        has_more = True
-        rows = rows[:limit]
-
-    formatted = [_project_fields(_compact_doc_row(r, detail), fields) for r in rows]
-    if paginated or cursor is not None:
-        next_c = f"{rows[-1]['updated_at']}|{rows[-1]['doc_id']}" if (has_more and rows) else None
-        return {
-            "ok": True,
-            "items": formatted,
-            "count": len(formatted),
-            "next_cursor": next_c,
-            "has_more": has_more,
-        }
-    return formatted
-
-
-@mcp.tool()
-def get_review_queue(
-    limit: int = 20,
-    cursor: str | None = None,
-    topic: str | None = None,
-    include_subfolders: bool = True,
-    include_recheck: bool = True,
-    detail: str = "compact",
-) -> dict[str, Any]:
-    """Get paginated queue of documents needing AI verification (raw:no_llm, draft, truncated, or recheck requested)."""
-    try:
-        cfg, db, _ = _get_runtime()
-    except VaultKeyError as exc:
-        return _vault_locked_error(exc)
-    rows = db.list_needs_review(
-        limit=limit + 1,
-        topic=topic,
-        include_subfolders=include_subfolders,
-        include_recheck=include_recheck,
-        cursor=cursor,
-    )
-    has_more = len(rows) > limit
-    rows = rows[:limit]
-    total_pending = db.count_documents(topic=topic, include_subfolders=include_subfolders, needs_review_only=True)
-    items = [_compact_doc_row(r, detail) for r in rows]
-    next_c = f"{rows[-1]['updated_at']}|{rows[-1]['doc_id']}" if (has_more and rows) else None
-    return {
-        "ok": True,
-        "items": items,
-        "count": len(items),
-        "total_pending": total_pending,
-        "next_cursor": next_c,
-        "has_more": has_more,
-    }
-
-
-@mcp.tool()
-def get_document_passport(
+def _build_passport(
+    cfg: HarnessConfig,
+    db: HarnessDB,
     doc_id: str,
+    *,
     detail: str = "compact",
     fields: list[str] | None = None,
     include_proposed: bool = False,
 ) -> dict[str, Any]:
-    """Get document metadata, outline, tags, relations, and citation evidence (compact by default; 'full' for all arrays)."""
-    try:
-        cfg, db, _ = _get_runtime()
-    except VaultKeyError as exc:
-        return _vault_locked_error(exc)
     passport = db.get_document_passport(doc_id, include_proposed=include_proposed)
     if not passport:
         return {"ok": False, "error": f"Document {doc_id} not found"}
 
+    loc = resolve_locale(cfg=cfg)
     mode = str(detail or "compact").lower()
     if mode == "full":
+        for t in passport.get("tags") or []:
+            t["display_name"] = tag_display_name(
+                str(t.get("tag_type") or ""),
+                loc,
+                str(t.get("label") or ""),
+            )
         passport["evidence"] = build_evidence(
             cfg,
             doc_id=doc_id,
@@ -482,6 +484,21 @@ def get_document_passport(
             quote=str(passport.get("summary") or passport.get("filename") or ""),
         )
         return _project_fields(passport, fields)
+
+    compact_tags: list[dict[str, Any]] = []
+    for t in (passport.get("tags") or [])[:40]:
+        ttype = str(t.get("tag_type") or "")
+        dname = tag_display_name(ttype, loc, str(t.get("label") or ""))
+        tag_entry: dict[str, Any] = {
+            "id": t["id"],
+            "tag_type": ttype,
+            "value": t["value"],
+            "status": t["status"],
+            "page_num": t["page_num"],
+        }
+        if dname and dname.lower() != ttype.lower():
+            tag_entry["display_name"] = dname
+        compact_tags.append(tag_entry)
 
     compact_out: dict[str, Any] = {
         "doc_id": passport["doc_id"],
@@ -496,6 +513,10 @@ def get_document_passport(
         "subject": passport.get("subject") or "",
         "summary": passport.get("summary") or "",
         "page_count": int(passport.get("page_count") or 0),
+        "status": passport.get("status") or "ok",
+        "parent_doc_id": passport.get("parent_doc_id") or "",
+        "table_count": int(passport.get("table_count") or 0),
+        "needs_vlm_pages": list(passport.get("needs_vlm_pages") or []),
         "quality_tier": passport.get("quality_tier") or "raw:no_llm",
         "analysis_status": passport.get("analysis_status") or "raw",
         "locked_fields": passport.get("locked_fields") or [],
@@ -506,10 +527,7 @@ def get_document_passport(
         "archive_path": passport.get("archive_path") or "",
         "md_path": passport.get("md_path") or "",
         "outline": (passport.get("outline") or [])[:25],
-        "tags": [
-            {"id": t["id"], "tag_type": t["tag_type"], "value": t["value"], "status": t["status"], "page_num": t["page_num"]}
-            for t in (passport.get("tags") or [])[:40]
-        ],
+        "tags": compact_tags,
         "related_documents": [
             {
                 "relation_id": r["relation_id"],
@@ -538,42 +556,334 @@ def get_document_passport(
     return _project_fields(compact_out, fields)
 
 
-@mcp.tool()
+def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]:
+    from .updater import _read_app_version, get_cached_update_status, get_pending_restart
+    from .upgrade_engine import compute_upgrade_plan
+
+    loc = resolve_locale(cfg=cfg)
+    folders = db.list_folders_tree()
+    cached_upd = get_cached_update_status(cfg)
+    pending_restart = bool(get_pending_restart(cfg))
+    up_plan = compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=False)
+    return {
+        "name": "DocVault",
+        "version": __version__,
+        "app_version": _read_app_version(cfg.root_dir),
+        "restart_required": pending_restart,
+        "update_available": bool(cached_upd.get("update_available")),
+        "upgrade_pending": {
+            "needs_upgrade": bool(up_plan.get("needs_upgrade")),
+            "total_affected_docs": int(up_plan.get("total_affected_docs") or 0),
+            "counts": up_plan.get("counts") or {},
+        },
+        "os": platform.system(),
+        "machine": platform.machine(),
+        "root_dir": str(cfg.root_dir),
+        "archive_dir": str(cfg.archive_dir),
+        "originals_dir": str(cfg.originals_dir),
+        "instructions_file": str(cfg.root_dir / "AGENTS.md"),
+        "ui_url": ui_base_url(cfg),
+        "ui_language": cfg.ui_language,
+        "effective_language": loc,
+        "auto_open_ui": bool(cfg.auto_open_ui),
+        "auto_open_ui_cooldown_sec": int(cfg.auto_open_ui_cooldown_sec),
+        "desktop_shortcut": get_desktop_shortcut_status(cfg),
+        "default_quality_tier": "raw:no_llm",
+        "ocr_backend": cfg.ocr_backend,
+        "max_pages": cfg.max_pages,
+        "encrypt_vault": bool(cfg.encrypt_vault),
+        "vault_locked": False,
+        "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
+        "mcp_data_notice": i18n_t("mcp_data_notice", loc),
+        "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
+        "pending_inbox_files": count_pending_inbox_files(cfg),
+        "watched_folders_count": len([w for w in cfg.watched_folders if w.get("enabled", True)]),
+        "auto_watch_archive": bool(cfg.auto_watch_archive),
+        "fallback_scan_interval_sec": int(cfg.fallback_scan_interval_sec),
+        "hardware": detect_hardware().to_dict(),
+        "compute_plan": get_compute_plan(cfg).to_dict(),
+        "quarantine_count": len(list_quarantine_files(cfg)),
+        "obsidian_export_dir": str(cfg.obsidian_export_dir),
+        "topic_categories": cfg.topic_categories,
+        "topic_display_names": {t_path: topic_display_name(t_path, loc) for t_path in cfg.topic_categories},
+        "folders_count": len(folders),
+        "reranker_enabled": cfg.reranker_enabled,
+        "loaded_models": get_loaded_models_status(),
+        "stats": db.get_stats(),
+        "recommended_workflow": "get_review_queue -> batch_get_passports -> get_document_markdown -> batch_update_document_analysis",
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_harness_status() -> dict[str, Any]:
+    """Return DocVault archive stats, folder tree summary, localization info, vault encryption status, and workflow."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        cfg_err = _CFG
+        if cfg_err is None:
+            try:
+                cfg_err = HarnessConfig.load() if os.environ.get("PYTEST_CURRENT_TEST") else HarnessConfig.load_cached()
+            except Exception:
+                cfg_err = None
+        if cfg_err is not None:
+            _trigger_session_auto_open(cfg_err)
+        return _vault_locked_error(exc, cfg_err)
+    _trigger_session_auto_open(cfg)
+    return _collect_status_payload(cfg, db)
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def scan_inboxes_now(
+    include_watched: Annotated[bool, Field(description="Also sync enabled external watched folders")] = True,
+    include_archive: Annotated[bool, Field(description="Also index untracked files dropped directly into data/archive/")] = True,
+) -> dict[str, Any]:
+    """Scan INBOX_DROP_HERE/, data/inbox/, watched folders, and untracked data/archive/ drops in parallel."""
+    try:
+        cfg, _, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    res = scan_all_sources(
+        cfg,
+        include_inboxes=True,
+        include_watched=bool(include_watched),
+        include_archive=bool(include_archive),
+        locale=cfg.effective_locale(),
+    )
+    if res["processed"] > 0:
+        _notify_ui_change(cfg, "scan_inboxes_now")
+    log_event(
+        cfg.logs_dir,
+        "mcp",
+        "scan_inboxes_now",
+        {
+            "processed": res["processed"],
+            "inbox_processed": res["inbox_processed"],
+            "watched_processed": res["watched_processed"],
+            "archive_processed": res["archive_processed"],
+        },
+    )
+    return {
+        "ok": True,
+        "processed": res["processed"],
+        "inbox_processed": res["inbox_processed"],
+        "watched_processed": res["watched_processed"],
+        "archive_processed": res["archive_processed"],
+        "watched_folders_checked": res["watched_folders_checked"],
+        "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
+        "errors": res["errors"],
+        "results": res["results"],
+    }
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def ingest_file_now(
+    file_path: Annotated[str, Field(description="Absolute or workspace-relative path to a local file to ingest")],
+) -> dict[str, Any]:
+    """Immediately parse and index a local file using OCRia-nano/Office/EML/ZIP + FTS5 + vectors."""
+    try:
+        cfg_rt, db_rt, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    target = Path(file_path)
+    if cfg_rt.restrict_ingest_sensitive_paths:
+        reason = _is_sensitive_system_path(target, cfg_rt)
+        if reason:
+            log_event(
+                cfg_rt.logs_dir,
+                "mcp",
+                "ingest_blocked_sensitive_path",
+                {"path": str(target.name), "reason": reason},
+                level="WARNING",
+            )
+            return {"ok": False, "status": "blocked", "error": reason}
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    _ = db_rt
+    topic_hint, _ = _detect_inbox_hints(target, cfg)
+    res = run_ingest_file(
+        target,
+        cfg,
+        db,
+        parser,
+        embedder,
+        move_from_inbox=False,
+        forced_topic=topic_hint,
+    )
+    if res.get("status") in {"ingested", "quarantined"}:
+        _notify_ui_change(cfg, "ingest_file_now")
+    return res
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_documents(
+    topic: Annotated[str | None, Field(description="Optional folder/topic filter (all 10 UI languages resolved)")] = None,
+    include_subfolders: Annotated[bool, Field(description="Include descendant subfolders under topic")] = True,
+    analysis_status: Annotated[Literal["raw", "verified_agent", "needs_recheck"] | None, Field(description="Filter by verification status")] = None,
+    needs_review_only: Annotated[bool, Field(description="Only return documents awaiting AI review or recheck")] = False,
+    query: Annotated[str | None, Field(description="Optional case-insensitive filename/summary/topic substring filter")] = None,
+    limit: Annotated[int, Field(description="Max documents to return per page", ge=1, le=500)] = 40,
+    offset: Annotated[int, Field(description="Offset when paginated=False and cursor is None", ge=0)] = 0,
+    cursor: Annotated[str | None, Field(description="Keyset cursor ('updated_at|doc_id') from a prior paginated call")] = None,
+    detail: Annotated[Literal["compact", "standard", "full"], Field(description="Response verbosity")] = "compact",
+    fields: Annotated[list[str] | None, Field(description="Optional projection of returned fields")] = None,
+    paginated: Annotated[bool, Field(description="When True, return {ok, items, count, next_cursor, has_more} instead of list")] = False,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """List indexed documents (supports nested topics, review status filter, compact detail, cursor pagination)."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc) if paginated else [_vault_locked_error(exc)]
+
+    resolved_topic = _resolve_topic_arg(cfg, topic)
+    use_pagination = bool(paginated or cursor is not None)
+    req_limit = limit + (1 if use_pagination else 0)
+    if needs_review_only and not analysis_status and not resolved_topic and not query and offset == 0:
+        rows = db.list_needs_review(
+            limit=req_limit,
+            include_subfolders=include_subfolders,
+            cursor=cursor,
+        )
+    else:
+        rows = db.list_documents(
+            topic=resolved_topic,
+            include_subfolders=include_subfolders,
+            analysis_status=analysis_status,
+            needs_review_only=needs_review_only,
+            query=query,
+            limit=req_limit,
+            offset=offset,
+            cursor=cursor,
+        )
+
+    has_more = False
+    if use_pagination and len(rows) > limit:
+        has_more = True
+        rows = rows[:limit]
+
+    formatted = [_project_fields(_compact_doc_row(r, detail), fields) for r in rows]
+    if use_pagination:
+        next_c = f"{rows[-1]['updated_at']}|{rows[-1]['doc_id']}" if (has_more and rows) else None
+        return {
+            "ok": True,
+            "items": formatted,
+            "count": len(formatted),
+            "next_cursor": next_c,
+            "has_more": has_more,
+        }
+    return formatted
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_review_queue(
+    limit: Annotated[int, Field(description="Max queue items to return", ge=1, le=200)] = 20,
+    cursor: Annotated[str | None, Field(description="Keyset cursor from previous page")] = None,
+    topic: Annotated[str | None, Field(description="Optional folder/topic filter (all 10 UI languages resolved)")] = None,
+    include_subfolders: Annotated[bool, Field(description="Include descendant subfolders under topic")] = True,
+    include_recheck: Annotated[bool, Field(description="Include user-flagged recheck items")] = True,
+    detail: Annotated[Literal["compact", "standard", "full"], Field(description="Response verbosity")] = "compact",
+) -> dict[str, Any]:
+    """Get paginated queue of documents needing AI verification (raw:no_llm, draft, truncated, or recheck requested)."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    resolved_topic = _resolve_topic_arg(cfg, topic)
+    rows = db.list_needs_review(
+        limit=limit + 1,
+        topic=resolved_topic,
+        include_subfolders=include_subfolders,
+        include_recheck=include_recheck,
+        cursor=cursor,
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    total_pending = db.count_documents(topic=resolved_topic, include_subfolders=include_subfolders, needs_review_only=True)
+    items = [_compact_doc_row(r, detail) for r in rows]
+    next_c = f"{rows[-1]['updated_at']}|{rows[-1]['doc_id']}" if (has_more and rows) else None
+    return {
+        "ok": True,
+        "items": items,
+        "count": len(items),
+        "total_pending": total_pending,
+        "next_cursor": next_c,
+        "has_more": has_more,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_document_passport(
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    detail: Annotated[Literal["compact", "standard", "full"], Field(description="Response verbosity")] = "compact",
+    fields: Annotated[list[str] | None, Field(description="Optional field projection list")] = None,
+    include_proposed: Annotated[bool, Field(description="Include proposed draft relations alongside verified/auto links")] = False,
+) -> dict[str, Any]:
+    """Get document metadata, outline, tags, relations, and citation evidence (compact by default; 'full' for all arrays)."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    return _build_passport(cfg, db, doc_id, detail=detail, fields=fields, include_proposed=include_proposed)
+
+
+@mcp.tool(annotations=_READ_ONLY)
 def batch_get_passports(
-    doc_ids: list[str],
-    detail: str = "compact",
-    max_snippet_chars: int = 400,
+    doc_ids: Annotated[list[str], Field(description="Up to 30 document IDs to inspect in one call")],
+    detail: Annotated[Literal["compact", "standard", "full"], Field(description="Response verbosity")] = "compact",
+    max_snippet_chars: Annotated[int, Field(description="Leading text snippet length per doc (0 to omit)", ge=0, le=4000)] = 400,
+    fields: Annotated[list[str] | None, Field(description="Optional field projection list")] = None,
+    include_proposed: Annotated[bool, Field(description="Include proposed draft relations alongside verified/auto links")] = False,
 ) -> dict[str, Any]:
     """Fetch passports and leading page snippets for up to 30 documents in a single round-trip."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
-    clean_ids = [str(d).strip() for d in doc_ids if str(d).strip()][:30]
+    all_clean_ids = list(dict.fromkeys(str(d).strip() for d in doc_ids if str(d).strip()))
+    dropped_count = max(0, len(all_clean_ids) - 30)
+    truncated = dropped_count > 0
+    clean_ids = all_clean_ids[:30]
+    bulk_texts = db.get_bulk_pages_text(clean_ids) if (clean_ids and max_snippet_chars > 0) else {}
+
     items: list[dict[str, Any]] = []
     missing: list[str] = []
     for did in clean_ids:
-        p = get_document_passport(did, detail=detail)
+        p = _build_passport(
+            cfg,
+            db,
+            did,
+            detail=detail,
+            fields=None,
+            include_proposed=include_proposed,
+        )
         if p.get("ok") is False and "not found" in str(p.get("error", "")):
             missing.append(did)
             continue
         if max_snippet_chars > 0:
-            pages = db.read_pages(did, start_page=1, end_page=1)
-            p["snippet"] = (pages[0]["text"][:max_snippet_chars] if pages else "")
-        items.append(p)
-    return {"ok": True, "count": len(items), "missing": missing, "items": items}
+            raw_txt = bulk_texts.get(did, "")
+            if raw_txt.startswith("<!-- Page 1 -->\n"):
+                raw_txt = raw_txt[len("<!-- Page 1 -->\n") :]
+            p["snippet"] = raw_txt[:max_snippet_chars]
+        items.append(_project_fields(p, fields))
+    return {
+        "ok": True,
+        "count": len(items),
+        "missing": missing,
+        "truncated": truncated,
+        "dropped_count": dropped_count,
+        "items": items,
+    }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_document_markdown(
-    doc_id: str,
-    start_page: int = 1,
-    end_page: int | None = None,
-    max_chars: int = 8000,
-    return_full_markdown: bool = False,
-    detail: str = "compact",
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    start_page: Annotated[int, Field(description="1-based start page", ge=1)] = 1,
+    end_page: Annotated[int | None, Field(description="Optional 1-based end page (inclusive)", ge=1)] = None,
+    max_chars: Annotated[int, Field(description="Cumulative character budget across returned pages", ge=200)] = 8000,
+    return_full_markdown: Annotated[bool, Field(description="When True, bypass max_chars and include full_markdown")] = False,
+    detail: Annotated[Literal["compact", "full"], Field(description="'compact' strips blocks/screenshot_path; 'full' includes them")] = "compact",
 ) -> dict[str, Any]:
-    """Read extracted Markdown for a document (bounded by max_chars or specific start_page..end_page range)."""
+    """Read extracted Markdown across start_page..end_page enforcing cumulative max_chars budget."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
@@ -582,49 +892,118 @@ def get_document_markdown(
     if not passport:
         return {"ok": False, "error": f"Document {doc_id} not found"}
 
+    page_count = max(1, int(passport.get("page_count") or 1))
+    lo = max(1, int(start_page))
+    hi = max(lo, int(end_page)) if end_page is not None else page_count
     limit = max(200, int(max_chars))
-    if end_page is not None or start_page > 1:
-        hi = end_page if end_page is not None else max(start_page, int(passport.get("page_count") or start_page))
-        pages = db.read_pages(doc_id, start_page=start_page, end_page=hi)
-        _attach_detail_evidence(cfg, db, pages, quote_fields=("text",), forced_doc_id=doc_id, detail=detail)
-        return {
-            "ok": True,
-            "doc_id": doc_id,
-            "filename": passport["filename"],
-            "start_page": start_page,
-            "end_page": hi,
-            "pages": pages,
-        }
+    compact_mode = str(detail or "compact").lower() != "full"
 
     md_rel = str(passport.get("md_path") or "")
     abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
-    passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
-    try:
-        full_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
-    except FileNotFoundError:
-        pages = db.read_pages(doc_id, start_page=1, end_page=max(1, int(passport.get("page_count") or 100)))
-        full_md = "\n\n".join(f"<!-- Page {p['page_num']} -->\n{p['text']}" for p in pages)
+    pages = db.read_pages(doc_id, start_page=lo, end_page=hi)
 
-    total_chars = len(full_md)
-    effective_limit = total_chars if return_full_markdown and limit == 8000 else limit
+    bounded_pages: list[dict[str, Any]] = []
+    md_parts: list[str] = []
+    used_chars = 0
+    truncated = False
+    next_page: int | None = None
+
+    if pages:
+        for p in pages:
+            p_num = int(p["page_num"])
+            p_text = str(p.get("text") or "")
+            header = f"<!-- Page {p_num} -->\n"
+            sep_cost = 2 if bounded_pages else 0
+            chunk = header + p_text
+
+            if not return_full_markdown:
+                remaining = limit - used_chars - sep_cost
+                if remaining <= 0:
+                    truncated = True
+                    next_page = p_num
+                    break
+                if len(chunk) > remaining:
+                    if bounded_pages:
+                        truncated = True
+                        next_page = p_num
+                        break
+                    take = max(0, remaining - len(header))
+                    p_text = p_text[:take]
+                    chunk = header + p_text
+                    truncated = True
+                    next_page = (p_num + 1) if p_num < page_count else None
+
+            page_item = dict(p)
+            page_item["text"] = p_text
+            if compact_mode:
+                page_item.pop("blocks", None)
+                page_item.pop("screenshot_path", None)
+            bounded_pages.append(page_item)
+            md_parts.append(chunk)
+            used_chars += sep_cost + len(chunk)
+            if truncated:
+                break
+
+        if not truncated and end_page is not None and bounded_pages:
+            last_p = int(bounded_pages[-1]["page_num"])
+            if last_p < page_count:
+                next_page = last_p + 1
+
+        assembled_md = "\n\n".join(md_parts)
+        raw_total = sum(len(f"<!-- Page {int(p['page_num'])} -->\n{p.get('text') or ''}") for p in pages) + max(0, 2 * (len(pages) - 1))
+    else:
+        assembled_md = ""
+        raw_total = 0
+        if lo == 1:
+            passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+            try:
+                disk_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
+            except FileNotFoundError:
+                disk_md = ""
+            raw_total = len(disk_md)
+            if return_full_markdown:
+                assembled_md = disk_md
+            else:
+                truncated = len(disk_md) > limit
+                assembled_md = disk_md[:limit]
+
+    _attach_detail_evidence(cfg, db, bounded_pages, quote_fields=("text",), forced_doc_id=doc_id, detail=detail)
     out: dict[str, Any] = {
         "ok": True,
         "doc_id": doc_id,
         "filename": passport["filename"],
-        "page_count": int(passport.get("page_count") or 1),
-        "total_chars": total_chars,
-        "truncated": total_chars > effective_limit,
-        "markdown": full_md[:effective_limit],
-        "ev": build_compact_evidence(doc_id=doc_id, page_num=1, quote=full_md[:140]),
+        "page_count": page_count,
+        "start_page": lo,
+        "end_page": int(bounded_pages[-1]["page_num"]) if bounded_pages else lo,
+        "total_chars": raw_total,
+        "truncated": truncated,
+        "next_page": next_page,
+        "markdown": assembled_md,
+        "pages": bounded_pages,
+        "ev": build_compact_evidence(doc_id=doc_id, page_num=lo, quote=assembled_md[:140]),
     }
-    if str(detail).lower() == "full":
+
+    if return_full_markdown:
+        passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+        try:
+            full_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
+        except FileNotFoundError:
+            all_pages = pages if (lo == 1 and hi >= page_count) else db.read_pages(doc_id, start_page=1, end_page=page_count)
+            full_md = "\n\n".join(f"<!-- Page {p['page_num']} -->\n{p['text']}" for p in all_pages)
+        out["full_markdown"] = full_md
+        out["total_chars"] = len(full_md)
+
+    if not compact_mode:
         out["md_path"] = md_rel
         out["abs_md_path"] = str(abs_md)
     return out
 
 
-@mcp.tool()
-def get_document_tables(doc_id: str, detail: str = "compact") -> list[dict[str, Any]]:
+@mcp.tool(annotations=_READ_ONLY)
+def get_document_tables(
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
+) -> list[dict[str, Any]]:
     """Retrieve all extracted tables from a document in Markdown and CSV formats."""
     try:
         cfg, db, _ = _get_runtime()
@@ -634,9 +1013,22 @@ def get_document_tables(doc_id: str, detail: str = "compact") -> list[dict[str, 
     return _attach_detail_evidence(cfg, db, tables, quote_fields=("markdown", "csv_text"), forced_doc_id=doc_id, detail=detail)
 
 
-@mcp.tool()
-def get_page_image(doc_id: str, page_num: int = 1) -> dict[str, Any]:
-    """Decrypt/render PDF or image page into a temporary readable PNG for visual VLM inspection."""
+def _image_media_format(ext: str) -> str:
+    clean = ext.lstrip(".").lower()
+    if clean == "jpg":
+        return "jpeg"
+    if clean in {"tif", "tiff"}:
+        return "tiff"
+    return clean or "png"
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_page_image(
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    page_num: Annotated[int, Field(description="1-based page number", ge=1)] = 1,
+    inline_image: Annotated[bool, Field(description="When True, return MCP Image content instead of file path dict")] = False,
+) -> dict[str, Any] | Image:
+    """Decrypt/render PDF or image page into a temporary readable PNG (or MCP Image if inline_image=True)."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
@@ -644,6 +1036,10 @@ def get_page_image(doc_id: str, page_num: int = 1) -> dict[str, Any]:
     passport = db.get_document_passport(doc_id)
     if not passport:
         return {"ok": False, "error": f"Document {doc_id} not found"}
+
+    page_count = max(1, int(passport.get("page_count") or 1))
+    if page_num < 1 or page_num > page_count:
+        return {"ok": False, "error": f"page_num must be between 1 and {page_count} (got {page_num})"}
 
     _cleanup_old_temp_vlm_images()
     ev = build_evidence(
@@ -662,10 +1058,25 @@ def get_page_image(doc_id: str, page_num: int = 1) -> dict[str, Any]:
     if existing_rel:
         existing_abs = resolve_path(existing_rel, cfg.root_dir)
         enc_abs = existing_abs.with_name(existing_abs.name + ".enc")
-        if existing_abs.is_file():
-            return {"ok": True, "doc_id": doc_id, "page_num": page_num, "image_path": str(existing_abs), "evidence": ev}
-        if enc_abs.is_file() and cfg.encrypt_vault:
-            raw_png = read_protected_bytes(existing_abs, encrypt=True, passphrase=passphrase, kind="parsed_png")
+        if existing_abs.is_file() or (enc_abs.is_file() and cfg.encrypt_vault):
+            if inline_image:
+                raw_png = read_protected_bytes(
+                    existing_abs,
+                    encrypt=cfg.encrypt_vault,
+                    passphrase=passphrase,
+                    kind="parsed_png",
+                    fallback_kinds=("parsed_bin", "generic"),
+                )
+                return Image(data=raw_png, format="png")
+            if existing_abs.is_file():
+                return {"ok": True, "doc_id": doc_id, "page_num": page_num, "image_path": str(existing_abs), "evidence": ev}
+            raw_png = read_protected_bytes(
+                existing_abs,
+                encrypt=True,
+                passphrase=passphrase,
+                kind="parsed_png",
+                fallback_kinds=("parsed_bin", "generic"),
+            )
             with tempfile.NamedTemporaryFile(prefix=f"dv_vlm_{doc_id[:8]}_p{int(page_num)}_", suffix=".png", delete=False) as tf:
                 tmp_png = Path(tf.name)
                 tf.write(raw_png)
@@ -687,6 +1098,8 @@ def get_page_image(doc_id: str, page_num: int = 1) -> dict[str, Any]:
 
     ext = src_abs.suffix.lower()
     if ext in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}:
+        if inline_image:
+            return Image(data=src_abs.read_bytes(), format=_image_media_format(ext))
         return {"ok": True, "doc_id": doc_id, "page_num": 1, "image_path": str(src_abs), "evidence": ev}
     if ext != ".pdf":
         return {"ok": False, "error": f"Page rendering is supported for PDF/images, got {ext}"}
@@ -700,6 +1113,19 @@ def get_page_image(doc_id: str, page_num: int = 1) -> dict[str, Any]:
 
     png_bytes = render_dst.read_bytes()
     write_protected_bytes(plain_shot, png_bytes, encrypt=cfg.encrypt_vault, passphrase=passphrase, kind="parsed_png")
+
+    rel_shot = to_portable_relpath(plain_shot, cfg.root_dir)
+    with db._connect() as conn:
+        conn.execute("UPDATE pages SET screenshot_path = ? WHERE doc_id = ? AND page_num = ?", (rel_shot, doc_id, int(page_num)))
+        conn.commit()
+    _seal_vault_if_needed(cfg)
+
+    if inline_image:
+        render_dst.unlink(missing_ok=True)
+        if cfg.encrypt_vault:
+            plain_shot.unlink(missing_ok=True)
+        return Image(data=png_bytes, format="png")
+
     if cfg.encrypt_vault:
         plain_shot.unlink(missing_ok=True)
         returned_path = str(render_dst)
@@ -710,18 +1136,17 @@ def get_page_image(doc_id: str, page_num: int = 1) -> dict[str, Any]:
         os.chmod(returned_path, 0o600)
     except OSError:
         pass
-
-    rel_shot = to_portable_relpath(plain_shot, cfg.root_dir)
-    with db._connect() as conn:
-        conn.execute("UPDATE pages SET screenshot_path = ? WHERE doc_id = ? AND page_num = ?", (rel_shot, doc_id, int(page_num)))
-        conn.commit()
-    _seal_vault_if_needed(cfg)
     return {"ok": True, "doc_id": doc_id, "page_num": page_num, "image_path": returned_path, "evidence": ev}
 
 
-@mcp.tool()
-def find_exact(query: str, limit: int = 20, detail: str = "compact", fields: list[str] | None = None) -> dict[str, Any]:
-    """Exact search for phone numbers, contract/invoice numbers, INN/KPP, IBAN, dates, emails, or Russian trigram substrings."""
+@mcp.tool(annotations=_READ_ONLY)
+def find_exact(
+    query: Annotated[str, Field(min_length=1, description="Exact identifier, phone, INN, IBAN, contract number, or phrase")],
+    limit: Annotated[int, Field(description="Max matches per category", ge=1, le=200)] = 20,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
+    fields: Annotated[list[str] | None, Field(description="Optional field projection list")] = None,
+) -> dict[str, Any]:
+    """Exact search for phone numbers, contract/invoice numbers, INN/KPP, IBAN, dates, emails, or trigram substrings."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
@@ -744,15 +1169,15 @@ def find_exact(query: str, limit: int = 20, detail: str = "compact", fields: lis
     return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def find_by_date(
-    date_from: str = "",
-    date_to: str = "",
-    exact_date: str = "",
-    include_events: bool = True,
-    include_documents: bool = True,
-    limit: int = 30,
-    detail: str = "compact",
+    date_from: Annotated[str, Field(description="Inclusive start date YYYY-MM-DD")] = "",
+    date_to: Annotated[str, Field(description="Inclusive end date YYYY-MM-DD")] = "",
+    exact_date: Annotated[str, Field(description="Exact date YYYY-MM-DD (overrides range if set)")] = "",
+    include_events: Annotated[bool, Field(description="Include calendar events in timeline")] = True,
+    include_documents: Annotated[bool, Field(description="Include documents and date mentions in timeline")] = True,
+    limit: Annotated[int, Field(description="Max matches per category", ge=1, le=200)] = 30,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
 ) -> dict[str, Any]:
     """Search normalized YYYY-MM-DD timeline across events, documents.doc_date, and extracted date entities."""
     try:
@@ -779,29 +1204,30 @@ def find_by_date(
     return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def search_documents(
-    query: str,
-    topic: str | None = None,
-    include_subfolders: bool = True,
-    limit: int = 10,
-    include_inactive: bool = False,
-    use_reranker: bool = True,
-    detail: str = "compact",
-    fields: list[str] | None = None,
-    max_snippet_chars: int = 400,
+    query: Annotated[str, Field(min_length=1, description="Natural language or keyword search query")],
+    topic: Annotated[str | None, Field(description="Optional folder/topic filter (all 10 UI languages resolved)")] = None,
+    include_subfolders: Annotated[bool, Field(description="Include descendant subfolders under topic")] = True,
+    limit: Annotated[int, Field(description="Max ranked hits to return", ge=1, le=100)] = 10,
+    include_inactive: Annotated[bool, Field(description="Include superseded documents")] = False,
+    use_reranker: Annotated[bool, Field(description="Apply bge-reranker over top hybrid candidates")] = True,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
+    fields: Annotated[list[str] | None, Field(description="Optional field projection list")] = None,
+    max_snippet_chars: Annotated[int, Field(description="Max parent chunk characters in compact mode (0 to omit)", ge=0, le=2000)] = 400,
 ) -> list[dict[str, Any]]:
     """Hybrid search: FTS5 + trigram + sqlite-vec KNN over chunks -> RRF -> optional CrossEncoder reranker -> evidence."""
     try:
         cfg, db, embedder = _get_runtime()
     except VaultKeyError as exc:
         return [_vault_locked_error(exc)]
+    resolved_topic = _resolve_topic_arg(cfg, topic)
     q_vec = embedder.embed_query(query)
     reranker = _get_reranker(cfg) if use_reranker else None
     hits = db.search_hybrid(
         query=query,
         query_embedding=q_vec,
-        topic=topic,
+        topic=resolved_topic,
         include_subfolders=include_subfolders,
         limit=limit,
         include_inactive=include_inactive,
@@ -813,7 +1239,12 @@ def search_documents(
     if mode == "compact":
         slim: list[dict[str, Any]] = []
         for h in hits:
-            item = {
+            snip_raw = str(h.get("snippet") or "")[:240]
+            snip_norm = " ".join(snip_raw.split())
+            ev_obj = h.get("ev")
+            ev_q = str(ev_obj.get("q") or "") if isinstance(ev_obj, dict) else ""
+
+            item: dict[str, Any] = {
                 "doc_id": h["doc_id"],
                 "page_num": h["page_num"],
                 "filename": h["filename"],
@@ -822,13 +1253,19 @@ def search_documents(
                 "score": round(float(h.get("score") or 0.0), 4),
                 "analysis_status": h.get("analysis_status", "raw"),
                 "is_active": h.get("is_active", True),
-                "snippet": str(h.get("snippet") or "")[:240],
-                "ev": h.get("ev"),
+                "ev": ev_obj,
             }
+            if snip_norm and snip_norm != ev_q:
+                item["snippet"] = snip_raw
             if max_snippet_chars > 0:
-                item["parent_text"] = str(h.get("parent_text") or "")[: min(max_snippet_chars, 500)]
+                parent_raw = str(h.get("parent_text") or "")[: min(max_snippet_chars, 500)]
+                parent_norm = " ".join(parent_raw.split())
+                if parent_norm and parent_norm not in {snip_norm, ev_q}:
+                    item["parent_text"] = parent_raw
             if h.get("reranked"):
                 item["reranked"] = True
+            if h.get("rerank_score") is not None:
+                item["rerank_score"] = round(float(h["rerank_score"]), 6)
             slim.append(_project_fields(item, fields))
         out = slim
     else:
@@ -837,19 +1274,19 @@ def search_documents(
         cfg.logs_dir,
         "mcp",
         "search_documents",
-        {"query": query[:64], "topic": topic or "", "hits": len(out), "detail": mode},
+        {"query": query[:64], "topic": resolved_topic or "", "hits": len(out), "detail": mode},
     )
     return out
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_graph_context(
-    doc_id: str,
-    depth: int = 2,
-    max_nodes: int = 25,
-    max_edges: int = 40,
-    include_proposed: bool = False,
-    detail: str = "compact",
+    doc_id: Annotated[str, Field(description="Center 64-char document ID")],
+    depth: Annotated[int, Field(description="Graph hop depth (1..3)", ge=1, le=3)] = 2,
+    max_nodes: Annotated[int, Field(description="Max neighbor nodes returned", ge=1, le=100)] = 25,
+    max_edges: Annotated[int, Field(description="Max edges returned", ge=1, le=200)] = 40,
+    include_proposed: Annotated[bool, Field(description="Include proposed draft edges alongside verified/auto links")] = False,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
 ) -> dict[str, Any]:
     """Return 1-2 hop neighborhood around doc_id (verified+auto edges by default; include_proposed=True adds drafts)."""
     try:
@@ -915,8 +1352,8 @@ def get_graph_context(
     for e in ctx.get("edges", []):
         ce: dict[str, Any] = {
             "id": e.get("relation_id"),
-            "src": str(e.get("source_doc_id") or "")[:12],
-            "dst": str(e.get("target_doc_id") or "")[:12],
+            "source_doc_id": str(e.get("source_doc_id") or ""),
+            "target_doc_id": str(e.get("target_doc_id") or ""),
             "relation_type": e.get("relation_type"),
         }
         sval = str(e.get("shared_value") or "").strip()
@@ -951,6 +1388,25 @@ def get_graph_context(
     return out_ctx
 
 
+def _normalize_update_payload(
+    outline: list[OutlineItem] | list[dict[str, Any]] | None,
+    tags: list[TagInputItem] | list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+    clean_outline: list[dict[str, Any]] | None = None
+    if outline is not None:
+        clean_outline = [
+            (o.model_dump() if isinstance(o, BaseModel) else OutlineItem.model_validate(o).model_dump())
+            for o in outline
+        ]
+    clean_tags: list[dict[str, Any]] | None = None
+    if tags is not None:
+        clean_tags = [
+            (t.model_dump() if isinstance(t, BaseModel) else TagInputItem.model_validate(t).model_dump())
+            for t in tags
+        ]
+    return clean_outline, clean_tags
+
+
 def _apply_single_document_update(
     cfg: HarnessConfig,
     db: HarnessDB,
@@ -958,35 +1414,60 @@ def _apply_single_document_update(
     doc_id: str,
     topic: str | None = None,
     summary: str | None = None,
-    outline: list[dict[str, Any]] | None = None,
+    outline: list[OutlineItem] | list[dict[str, Any]] | None = None,
     doc_date: str | None = None,
     canonical_name: str | None = None,
-    tags: list[dict[str, Any]] | None = None,
+    tags: list[TagInputItem] | list[dict[str, Any]] | None = None,
     related_doc_ids: list[str] | None = None,
     force_overwrite_locked: bool = False,
     actor: str = "external_agent",
 ) -> dict[str, Any]:
+    # Validate outline & tags BEFORE touching files on disk
+    try:
+        clean_outline, clean_tags = _normalize_update_payload(outline, tags)
+    except ValidationError as exc:
+        return {"ok": False, "doc_id": doc_id, "error": f"Invalid update payload: {exc}"}
+
     passport = db.get_document_passport(doc_id)
     if not passport:
         return {"ok": False, "doc_id": doc_id, "error": f"Document {doc_id} not found"}
 
     locked = set(passport.get("locked_fields") or [])
-    is_agent = actor in {"external_agent", "agent", "mcp"}
+    is_agent = actor not in {"web_ui_user", "user", "system", "maintenance"}
+    skipped_locked_fields: list[str] = []
+
     effective_topic = topic
-    if is_agent and not force_overwrite_locked and "topic" in locked:
+    if topic is not None and is_agent and not force_overwrite_locked and "topic" in locked:
         effective_topic = None
+        skipped_locked_fields.append("topic")
+    effective_summary = summary
+    if summary is not None and is_agent and not force_overwrite_locked and "summary" in locked:
+        effective_summary = None
+        skipped_locked_fields.append("summary")
+    effective_outline = clean_outline
+    if clean_outline is not None and is_agent and not force_overwrite_locked and "outline" in locked:
+        effective_outline = None
+        skipped_locked_fields.append("outline")
+    effective_date = doc_date
+    if doc_date is not None and is_agent and not force_overwrite_locked and "doc_date" in locked:
+        effective_date = None
+        skipped_locked_fields.append("doc_date")
+    effective_canonical = canonical_name
+    if canonical_name is not None and is_agent and not force_overwrite_locked and "filename" in locked:
+        effective_canonical = None
+        skipped_locked_fields.append("filename")
+
     target_topic = cfg.ensure_topic_registered(effective_topic) if effective_topic else passport["topic"]
     if effective_topic:
         db.ensure_folder(target_topic, created_by=actor)
 
-    effective_date = doc_date if not (is_agent and not force_overwrite_locked and "doc_date" in locked) else None
     target_date = effective_date or passport.get("doc_date") or ""
     new_rel_archive: str | None = None
     new_filename: str | None = None
 
     should_relocate = bool(
         (effective_topic and target_topic != passport["topic"])
-        or (canonical_name and not (is_agent and not force_overwrite_locked and "filename" in locked))
+        or effective_canonical
         or (effective_date and effective_date != passport.get("doc_date"))
     )
     if should_relocate:
@@ -998,11 +1479,11 @@ def _apply_single_document_update(
                     base_name,
                     target_topic,
                     target_date or None,
-                    custom_stem=canonical_name,
+                    custom_stem=effective_canonical,
                     topic_mode=cfg.filename_topic_mode,
                     max_rel_path_len=cfg.max_archive_rel_path_len,
                 )
-                if (cfg.canonical_rename or canonical_name)
+                if (cfg.canonical_rename or effective_canonical)
                 else cur_arch.name
             )
             moved = move_to_topic_folder(cur_arch, cfg.archive_dir, target_topic, doc_id, target_name=target_name)
@@ -1012,8 +1493,8 @@ def _apply_single_document_update(
     ok = db.update_document_analysis(
         doc_id=doc_id,
         topic=target_topic if effective_topic else None,
-        summary=summary,
-        outline=outline,
+        summary=effective_summary,
+        outline=effective_outline,
         quality_tier="high:external_agent",
         quality_warning="",
         actor=actor,
@@ -1025,8 +1506,8 @@ def _apply_single_document_update(
 
     tags_saved = 0
     new_relations = 0
-    if ok and tags:
-        tag_res = db.upsert_manual_tags(doc_id, tags, actor=actor)
+    if ok and clean_tags:
+        tag_res = db.upsert_manual_tags(doc_id, clean_tags, actor=actor)
         tags_saved = len(tag_res.get("saved", []))
         new_relations += int(tag_res.get("new_relations", 0))
 
@@ -1055,21 +1536,22 @@ def _apply_single_document_update(
         "archive_path": new_rel_archive or passport["archive_path"],
         "tags_saved": tags_saved,
         "new_relations": new_relations,
+        "skipped_locked_fields": skipped_locked_fields,
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
 def update_document_analysis(
-    doc_id: str,
-    topic: str | None = None,
-    summary: str | None = None,
-    outline: list[dict[str, Any]] | None = None,
-    doc_date: str | None = None,
-    canonical_name: str | None = None,
-    tags: list[dict[str, Any]] | None = None,
-    related_doc_ids: list[str] | None = None,
-    force_overwrite_locked: bool = False,
-    actor: str = "external_agent",
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    topic: Annotated[str | None, Field(description="Target folder/subfolder path (all 10 UI languages supported)")] = None,
+    summary: Annotated[str | None, Field(description="Concise verified document summary")] = None,
+    outline: Annotated[list[OutlineItem] | None, Field(description="Verified section outline entries")] = None,
+    doc_date: Annotated[str | None, Field(description="Normalized YYYY-MM-DD document date")] = None,
+    canonical_name: Annotated[str | None, Field(description="Optional clean canonical filename stem")] = None,
+    tags: Annotated[list[TagInputItem] | None, Field(description="Verified or proposed document tags")] = None,
+    related_doc_ids: Annotated[list[str] | None, Field(description="Related document IDs to link via agent_related edges")] = None,
+    force_overwrite_locked: Annotated[bool, Field(description="Override user-locked fields if explicitly requested")] = False,
+    actor: Annotated[str, Field(description="Agent/actor identifier")] = "external_agent",
 ) -> dict[str, Any]:
     """Save verified topic/subfolder/summary/outline/date/tags/relations, rename/move file, and mark verified_agent."""
     try:
@@ -1095,7 +1577,7 @@ def update_document_analysis(
             run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
-    _seal_vault_if_needed(cfg)
+    _seal_vault_if_needed(cfg, tool_name="update_document_analysis")
     log_event(
         cfg.logs_dir,
         "mcp",
@@ -1105,26 +1587,54 @@ def update_document_analysis(
     return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
 def batch_update_document_analysis(
-    updates: list[dict[str, Any]],
-    actor: str = "external_agent",
-    export_obsidian: bool = False,
+    updates: Annotated[list[DocumentUpdateItem], Field(description="Up to 50 document updates to commit atomically")],
+    actor: Annotated[str, Field(description="Agent/actor identifier")] = "external_agent",
+    export_obsidian: Annotated[bool, Field(description="Force refresh of encrypted Obsidian vault snapshot")] = False,
 ) -> dict[str, Any]:
     """Batch-save verified classification/summaries/tags for up to 50 docs inside a single encrypted DB commit."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
+
+    dropped_count = max(0, len(updates) - 50)
+    truncated = dropped_count > 0
+    batch_items = updates[:50]
+
+    # Validate all updates and tag/outline schemas before moving any files on disk
+    validated: list[dict[str, Any]] = []
+    pre_errors: list[dict[str, Any]] = []
+    for idx, raw_item in enumerate(batch_items):
+        raw_d = _as_dict(raw_item)
+        did = str(raw_d.get("doc_id") or "").strip()
+        if not did:
+            pre_errors.append({"index": idx, "error": "missing doc_id"})
+            continue
+        try:
+            norm_item = DocumentUpdateItem.model_validate(raw_d).model_dump()
+            validated.append(norm_item)
+        except ValidationError as exc:
+            pre_errors.append({"index": idx, "doc_id": did, "error": f"Invalid update item: {exc}"})
+
+    if pre_errors:
+        return {
+            "ok": False,
+            "updated_count": 0,
+            "error_count": len(pre_errors),
+            "truncated": truncated,
+            "dropped_count": dropped_count,
+            "errors": pre_errors,
+            "results": [],
+        }
+
     results: list[dict[str, Any]] = []
     updated_count = 0
     errors: list[dict[str, Any]] = []
     with db.batch_write():
-        for item in updates[:50]:
-            did = str(item.get("doc_id") or "").strip()
-            if not did:
-                errors.append({"error": "missing doc_id"})
-                continue
+        for item in validated:
+            did = item["doc_id"]
             r = _apply_single_document_update(
                 cfg,
                 db,
@@ -1139,7 +1649,15 @@ def batch_update_document_analysis(
                 force_overwrite_locked=bool(item.get("force_overwrite_locked", False)),
                 actor=actor,
             )
-            results.append({"doc_id": did, "ok": r.get("ok"), "topic": r.get("topic"), "error": r.get("error")})
+            results.append(
+                {
+                    "doc_id": did,
+                    "ok": r.get("ok"),
+                    "topic": r.get("topic"),
+                    "skipped_locked_fields": r.get("skipped_locked_fields", []),
+                    "error": r.get("error"),
+                }
+            )
             if r.get("ok"):
                 updated_count += 1
             else:
@@ -1150,69 +1668,100 @@ def batch_update_document_analysis(
             run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
-    _seal_vault_if_needed(cfg)
+    _seal_vault_if_needed(cfg, tool_name="batch_update_document_analysis")
     log_event(cfg.logs_dir, "mcp", "batch_update_document_analysis", {"total": len(updates), "updated": updated_count})
     return {
         "ok": len(errors) == 0,
         "updated_count": updated_count,
         "error_count": len(errors),
+        "truncated": truncated,
+        "dropped_count": dropped_count,
         "results": results,
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_DESTRUCTIVE)
 def manage_folders(
-    action: str = "list",
-    path: str = "",
-    new_path: str = "",
-    description: str = "",
-    move_docs_to: str = "",
+    action: Annotated[Literal["list", "create", "rename", "delete"], Field(description="Folder operation")] = "list",
+    path: Annotated[str, Field(description="Target folder/subfolder path (all 10 UI languages resolved)")] = "",
+    new_path: Annotated[str, Field(description="New folder path for action='rename'")] = "",
+    description: Annotated[str, Field(description="Optional folder description for action='create'")] = "",
+    move_docs_to: Annotated[str, Field(description="Destination folder when deleting a non-empty folder")] = "",
 ) -> dict[str, Any]:
-    """List, create, rename, or delete hierarchical folders/subfolders (action: list|create|rename|delete)."""
+    """List, create, rename, or delete hierarchical folders/subfolders with localized display names."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
     act = (action or "list").strip().lower()
+    loc = resolve_locale(cfg=cfg)
     if act == "list":
         folders = db.list_folders_tree()
-        return {"ok": True, "folders": folders, "count": len(folders)}
+        for node in folders:
+            node["display_name"] = topic_display_name(str(node.get("path") or ""), loc)
+        return {"ok": True, "language": loc, "folders": folders, "count": len(folders)}
+
+    resolved_path = _resolve_topic_arg(cfg, path) or ""
     if act == "create":
-        if not path.strip():
+        if not resolved_path:
             return {"ok": False, "error": "path is required"}
-        norm = cfg.ensure_topic_registered(path)
+        norm = cfg.ensure_topic_registered(resolved_path)
         res = db.ensure_folder(norm, description=description, created_by="external_agent")
-        _seal_vault_if_needed(cfg)
+        _seal_vault_if_needed(cfg, tool_name="manage_folders")
         return res
     if act == "rename":
-        if not path.strip() or not new_path.strip():
+        resolved_new_path = _resolve_topic_arg(cfg, new_path) or ""
+        if not resolved_path or not resolved_new_path:
             return {"ok": False, "error": "path and new_path are required"}
-        res = db.rename_folder(path, new_path, cfg=cfg, actor="external_agent")
-        _seal_vault_if_needed(cfg)
+        res = db.rename_folder(resolved_path, resolved_new_path, cfg=cfg, actor="external_agent")
+        _seal_vault_if_needed(cfg, tool_name="manage_folders")
         return res
     if act == "delete":
-        if not path.strip():
+        if not resolved_path:
             return {"ok": False, "error": "path is required"}
-        res = db.delete_folder(path, cfg=cfg, move_docs_to=move_docs_to or None, actor="external_agent")
-        _seal_vault_if_needed(cfg)
+        resolved_move = _resolve_topic_arg(cfg, move_docs_to)
+        res = db.delete_folder(resolved_path, cfg=cfg, move_docs_to=resolved_move, actor="external_agent")
+        _seal_vault_if_needed(cfg, tool_name="manage_folders")
         return res
     return {"ok": False, "error": f"Unknown action: {action}"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
 def review_graph_relations(
-    reviews: list[dict[str, Any]],
-    actor: str = "external_agent",
+    reviews: Annotated[list[GraphRelationReviewItem], Field(description="Up to 100 edge review decisions or 'add' actions")],
+    actor: Annotated[str, Field(description="Agent/actor identifier")] = "external_agent",
 ) -> dict[str, Any]:
     """Batch verify/reject/reset existing edges or add verified manual edges between documents."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
+
+    dropped_count = max(0, len(reviews) - 100)
+    truncated = dropped_count > 0
+    batch_reviews = reviews[:100]
+
+    validated: list[dict[str, Any]] = []
+    pre_errors: list[dict[str, Any]] = []
+    for idx, raw_item in enumerate(batch_reviews):
+        try:
+            validated.append(GraphRelationReviewItem.model_validate(_as_dict(raw_item)).model_dump())
+        except ValidationError as exc:
+            pre_errors.append({"index": idx, "error": f"Invalid relation review item: {exc}"})
+
+    if pre_errors:
+        return {
+            "ok": False,
+            "processed": 0,
+            "truncated": truncated,
+            "dropped_count": dropped_count,
+            "errors": pre_errors,
+        }
+
     processed = 0
     errors: list[dict[str, Any]] = []
     with db.batch_write():
-        for item in reviews[:100]:
+        for item in validated:
             act = str(item.get("action") or "verify").strip().lower()
             if act == "add":
                 src = str(item.get("source_doc_id") or "").strip()
@@ -1248,42 +1797,113 @@ def review_graph_relations(
                     processed += 1
                 else:
                     errors.append(res)
-    _seal_vault_if_needed(cfg)
-    return {"ok": len(errors) == 0, "processed": processed, "errors": errors}
+    _seal_vault_if_needed(cfg, tool_name="review_graph_relations")
+    return {
+        "ok": len(errors) == 0,
+        "processed": processed,
+        "truncated": truncated,
+        "dropped_count": dropped_count,
+        "errors": errors,
+    }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def review_document_tags(
+    reviews: Annotated[list[TagReviewItem], Field(description="Up to 100 extracted tag review actions")],
+    actor: Annotated[str, Field(description="Agent/actor identifier")] = "external_agent",
+) -> dict[str, Any]:
+    """Batch verify, edit, flag, or reject extracted document tags inside a single encrypted DB commit."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+
+    dropped_count = max(0, len(reviews) - 100)
+    truncated = dropped_count > 0
+    batch_reviews = reviews[:100]
+
+    validated: list[dict[str, Any]] = []
+    pre_errors: list[dict[str, Any]] = []
+    for idx, raw_item in enumerate(batch_reviews):
+        try:
+            validated.append(TagReviewItem.model_validate(_as_dict(raw_item)).model_dump())
+        except ValidationError as exc:
+            pre_errors.append({"index": idx, "error": f"Invalid tag review item: {exc}"})
+
+    if pre_errors:
+        return {
+            "ok": False,
+            "processed": 0,
+            "truncated": truncated,
+            "dropped_count": dropped_count,
+            "results": [],
+            "errors": pre_errors,
+        }
+
+    loc = resolve_locale(cfg=cfg)
+    processed = 0
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    with db.batch_write():
+        for item in validated:
+            res = db.review_tag(
+                tag_id=int(item["tag_id"]),
+                status=item["status"],
+                new_value=item.get("new_value"),
+                note=item.get("note"),
+                actor=actor,
+            )
+            if res.get("ok"):
+                processed += 1
+                results.append(res)
+            else:
+                errors.append(res)
+
+    _seal_vault_if_needed(cfg, tool_name="review_document_tags")
+    return {
+        "ok": len(errors) == 0,
+        "language": loc,
+        "processed": processed,
+        "truncated": truncated,
+        "dropped_count": dropped_count,
+        "results": results,
+        "errors": errors,
+    }
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
 def request_recheck(
-    doc_id: str = "",
-    topic: str = "",
-    include_subfolders: bool = True,
-    all_docs: bool = False,
-    reason: str = "",
+    doc_id: Annotated[str, Field(description="Optional 64-char document ID to flag")] = "",
+    topic: Annotated[str, Field(description="Optional folder/topic to flag (all 10 UI languages resolved)")] = "",
+    include_subfolders: Annotated[bool, Field(description="Include subfolders when flagging by topic")] = True,
+    all_docs: Annotated[bool, Field(description="Flag the entire archive for recheck")] = False,
+    reason: Annotated[str, Field(description="Explanation shown in the review queue")] = "",
 ) -> dict[str, Any]:
     """Flag one document, a folder/subfolder, or entire archive as needs_recheck in AI review queue."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
+    resolved_topic = _resolve_topic_arg(cfg, topic)
     res = db.request_recheck(
         doc_id=doc_id or None,
-        topic=topic or None,
+        topic=resolved_topic,
         include_subfolders=include_subfolders,
         all_docs=all_docs,
         reason=reason,
         actor="external_agent",
     )
-    _seal_vault_if_needed(cfg)
+    _seal_vault_if_needed(cfg, tool_name="request_recheck")
     return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
 def update_page_markdown(
-    doc_id: str,
-    page_num: int,
-    markdown_text: str,
-    clear_vlm_flag: bool = True,
-    actor: str = "external_agent",
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    page_num: Annotated[int, Field(description="1-based page number", ge=1)],
+    markdown_text: Annotated[str, Field(description="Cleaned/transcribed Markdown content for the page")],
+    clear_vlm_flag: Annotated[bool, Field(description="Clear needs_vlm_ocr flag after transcription")] = True,
+    actor: Annotated[str, Field(description="Agent/actor identifier")] = "external_agent",
 ) -> dict[str, Any]:
     """Save VLM-transcribed or corrected Markdown for a page, re-index FTS5/chunks/vectors/tables/tags."""
     try:
@@ -1313,37 +1933,50 @@ def update_page_markdown(
         abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
         passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
         write_protected_text(abs_md, res["full_markdown"], encrypt=cfg.encrypt_vault, passphrase=passphrase)
-        _seal_vault_if_needed(cfg)
+        _cleanup_old_temp_vlm_images(doc_id=doc_id, page_num=page_num)
+        _seal_vault_if_needed(cfg, tool_name="update_page_markdown")
     log_event(cfg.logs_dir, "mcp", "update_page_markdown", {"doc_id": doc_id[:12], "page_num": page_num, "ok": res.get("ok")})
     return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
 def mark_document_superseded(
-    old_doc_id: str,
-    new_doc_id: str,
-    note: str = "",
-    actor: str = "external_agent",
+    old_doc_id: Annotated[str, Field(description="64-char ID of older draft/superseded document")],
+    new_doc_id: Annotated[str, Field(description="64-char ID of newer active replacement document")],
+    evidence_note: Annotated[str, Field(description="Evidence note explaining why new_doc_id supersedes old_doc_id")] = "",
+    note: Annotated[str, Field(description="Deprecated alias for evidence_note")] = "",
+    actor: Annotated[str, Field(description="Agent/actor identifier")] = "external_agent",
 ) -> dict[str, Any]:
     """Mark an older draft/version document as superseded by a newer document so search prioritizes active version."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
-    if not db.document_exists(old_doc_id) or not db.document_exists(new_doc_id):
-        return {"ok": False, "error": "One or both documents not found"}
-    ok = db.mark_superseded(old_doc_id=old_doc_id, new_doc_id=new_doc_id, actor=actor)
-    _seal_vault_if_needed(cfg)
-    log_event(cfg.logs_dir, "mcp", "mark_document_superseded", {"old": old_doc_id[:12], "new": new_doc_id[:12], "note": note[:80], "ok": ok})
-    return {"ok": ok, "old_doc_id": old_doc_id, "superseded_by": new_doc_id}
+    if not db.document_exists(old_doc_id):
+        return {"ok": False, "error": f"Document {old_doc_id} not found", "missing_doc_id": old_doc_id}
+    if not db.document_exists(new_doc_id):
+        return {"ok": False, "error": f"Document {new_doc_id} not found", "missing_doc_id": new_doc_id}
+    if old_doc_id == new_doc_id:
+        return {"ok": False, "error": "old_doc_id and new_doc_id must differ"}
+
+    effective_note = (evidence_note or note or "").strip()
+    ok = db.mark_superseded(old_doc_id=old_doc_id, new_doc_id=new_doc_id, actor=actor, evidence_note=effective_note)
+    _seal_vault_if_needed(cfg, tool_name="mark_document_superseded")
+    log_event(
+        cfg.logs_dir,
+        "mcp",
+        "mark_document_superseded",
+        {"old": old_doc_id[:12], "new": new_doc_id[:12], "note": effective_note[:80], "ok": ok},
+    )
+    return {"ok": ok, "old_doc_id": old_doc_id, "superseded_by": new_doc_id, "evidence_note": effective_note}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_APPEND)
 def memory_save(
-    topic: str,
-    fact: str,
-    doc_id: str = "",
-    author_agent: str = "external_agent",
+    topic: Annotated[str, Field(min_length=1, description="Topic/category label for the memory entry")],
+    fact: Annotated[str, Field(min_length=1, description="Durable conclusion, decision, contact, or deadline")],
+    doc_id: Annotated[str, Field(description="Optional linked 64-char document ID")] = "",
+    author_agent: Annotated[str, Field(description="Author agent identifier")] = "external_agent",
 ) -> dict[str, Any]:
     """Save a research conclusion, user decision, deadline, or contact into shared agent memory."""
     try:
@@ -1365,17 +1998,17 @@ def memory_save(
             run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
-    _seal_vault_if_needed(cfg)
+    _seal_vault_if_needed(cfg, tool_name="memory_save")
     log_event(cfg.logs_dir, "mcp", "memory_save", {"memory_id": mem_id, "topic": topic, "doc_id": doc_id[:12]})
     return {"ok": True, "memory_id": mem_id, "quality_tier": "high:external_agent"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def memory_search(
-    query: str = "",
-    topic: str | None = None,
-    limit: int = 15,
-    detail: str = "compact",
+    query: Annotated[str, Field(description="Semantic/substring query (empty returns recent entries)")] = "",
+    topic: Annotated[str | None, Field(description="Optional exact topic filter")] = None,
+    limit: Annotated[int, Field(description="Max memory entries to return", ge=1, le=200)] = 15,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
 ) -> list[dict[str, Any]]:
     """Search shared cross-agent memory and prior research notes."""
     try:
@@ -1387,17 +2020,99 @@ def memory_search(
     return _attach_detail_evidence(cfg, db, hits, quote_fields=("fact",), detail=detail)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_DESTRUCTIVE)
+def manage_memory(
+    action: Annotated[Literal["list", "save", "update", "delete"], Field(description="Memory operation")] = "list",
+    memory_id: Annotated[int | None, Field(description="Target memory ID (required for update/delete)", ge=1)] = None,
+    content: Annotated[str | None, Field(description="Memory fact text for save/update")] = None,
+    category: Annotated[str | None, Field(description="Alias for topic")] = None,
+    topic: Annotated[str | None, Field(description="Topic/category label")] = None,
+    doc_id: Annotated[str | None, Field(description="Optional linked document ID")] = None,
+    query: Annotated[str | None, Field(description="Search query when action='list'")] = None,
+    limit: Annotated[int, Field(description="Max entries returned when action='list'", ge=1, le=200)] = 30,
+) -> dict[str, Any]:
+    """List, save, update, or delete shared agent memory entries (action: list|save|update|delete)."""
+    try:
+        cfg, db, embedder = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    act = (action or "list").strip().lower()
+    eff_topic = (topic or category or "").strip()
+    if act == "list":
+        q_str = (query or "").strip()
+        q_vec = embedder.embed_query(q_str) if q_str else None
+        hits = db.memory_search(
+            query=q_str,
+            query_embedding=q_vec,
+            topic=eff_topic or None,
+            doc_id=(doc_id or "").strip() or None,
+            limit=limit,
+        )
+        _attach_detail_evidence(cfg, db, hits, quote_fields=("fact",), detail="compact")
+        return {"ok": True, "memories": hits, "count": len(hits)}
+    if act == "save":
+        fact_str = (content or "").strip()
+        if not fact_str:
+            return {"ok": False, "error": "content is required"}
+        final_topic = eff_topic or "Общее"
+        emb = embedder.embed_passages([fact_str])[0]
+        mem_id = db.memory_save(
+            topic=final_topic,
+            fact=fact_str,
+            author_agent="external_agent",
+            doc_id=(doc_id or "").strip(),
+            quality_tier="high:external_agent",
+            quality_warning="",
+            embedding=emb,
+        )
+        if cfg.auto_export_obsidian:
+            try:
+                run_export_obsidian_vault(cfg, db, export_plain=False)
+            except Exception:
+                pass
+        _seal_vault_if_needed(cfg, tool_name="manage_memory")
+        return {"ok": True, "memory_id": mem_id, "topic": final_topic, "quality_tier": "high:external_agent"}
+    if act == "update":
+        if not memory_id:
+            return {"ok": False, "error": "memory_id is required"}
+        fact_str = content.strip() if (content is not None and content.strip()) else None
+        emb = embedder.embed_passages([fact_str])[0] if fact_str else None
+        res = db.update_memory(
+            int(memory_id),
+            topic=eff_topic or None,
+            fact=fact_str,
+            embedding=emb,
+            actor="external_agent",
+        )
+        if res.get("ok") and cfg.auto_export_obsidian:
+            try:
+                run_export_obsidian_vault(cfg, db, export_plain=False)
+            except Exception:
+                pass
+        _seal_vault_if_needed(cfg, tool_name="manage_memory")
+        return res
+    if act == "delete":
+        if not memory_id:
+            return {"ok": False, "error": "memory_id is required"}
+        deleted = db.delete_memory(int(memory_id), actor="external_agent")
+        if not deleted:
+            return {"ok": False, "error": f"Memory {memory_id} not found"}
+        _seal_vault_if_needed(cfg, tool_name="manage_memory")
+        return {"ok": True, "deleted": int(memory_id)}
+    return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+@mcp.tool(annotations=_WRITE_APPEND)
 def add_event(
-    title: str,
-    event_date: str,
-    event_time: str = "",
-    category: str = "meeting",
-    location: str = "",
-    person_or_org: str = "",
-    notes: str = "",
-    doc_id: str = "",
-    reminder_days: int = 3,
+    title: Annotated[str, Field(min_length=1, description="Event or deadline title")],
+    event_date: Annotated[str, Field(min_length=1, description="Event date YYYY-MM-DD")],
+    event_time: Annotated[str, Field(description="Optional time HH:MM")] = "",
+    category: Annotated[str, Field(description="Category (e.g. meeting, deadline, medical, payment)")] = "meeting",
+    location: Annotated[str, Field(description="Optional location")] = "",
+    person_or_org: Annotated[str, Field(description="Optional counterparty/person/organization")] = "",
+    notes: Annotated[str, Field(description="Optional notes")] = "",
+    doc_id: Annotated[str, Field(description="Optional linked 64-char document ID")] = "",
+    reminder_days: Annotated[int, Field(description="Days before event to remind", ge=0)] = 3,
 ) -> dict[str, Any]:
     """Create a planned appointment, doctor visit, deadline, or meeting (YYYY-MM-DD)."""
     try:
@@ -1416,13 +2131,100 @@ def add_event(
         reminder_days=reminder_days,
         created_by="external_agent",
     )
-    _seal_vault_if_needed(cfg)
+    _seal_vault_if_needed(cfg, tool_name="add_event")
     log_event(cfg.logs_dir, "mcp", "add_event", {"event_id": ev["id"], "event_date": event_date, "category": category})
     return {"ok": True, "event": ev}
 
 
-@mcp.tool()
-def get_daily_brief(days_ahead: int = 14, detail: str = "compact") -> dict[str, Any]:
+@mcp.tool(annotations=_WRITE_DESTRUCTIVE)
+def manage_events(
+    action: Annotated[Literal["list", "add", "update", "set_status", "delete"], Field(description="Event operation")] = "list",
+    event_id: Annotated[int | None, Field(description="Target event ID (required for update/set_status/delete)", ge=1)] = None,
+    title: Annotated[str | None, Field(description="Event title")] = None,
+    event_date: Annotated[str | None, Field(description="Event date YYYY-MM-DD")] = None,
+    event_time: Annotated[str | None, Field(description="Optional time HH:MM")] = None,
+    category: Annotated[str | None, Field(description="Event category (e.g. meeting, deadline, medical)")] = None,
+    location: Annotated[str | None, Field(description="Optional location")] = None,
+    person_or_org: Annotated[str | None, Field(description="Optional person or organization")] = None,
+    notes: Annotated[str | None, Field(description="Optional notes")] = None,
+    doc_id: Annotated[str | None, Field(description="Optional linked document ID")] = None,
+    status: Annotated[Literal["planned", "done", "cancelled"] | None, Field(description="Event status filter or update value")] = None,
+    reminder_days: Annotated[int | None, Field(description="Days before event to remind", ge=0)] = None,
+    include_past: Annotated[bool | None, Field(description="Include past events when action='list' (defaults to True if doc_id or done/cancelled status filter is provided)")] = None,
+    limit: Annotated[int, Field(description="Max events returned when action='list'", ge=1, le=500)] = 50,
+) -> dict[str, Any]:
+    """List, create, update, change status, or delete calendar events and deadlines."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    act = (action or "list").strip().lower()
+    if act == "list":
+        items = db.list_events(
+            status=status,
+            category=category,
+            doc_id=doc_id,
+            include_past=bool(include_past) if include_past is not None else bool(doc_id or (status in {"done", "cancelled"})),
+            limit=limit,
+        )
+        _attach_detail_evidence(cfg, db, items, quote_fields=("notes", "title"), detail="compact")
+        return {"ok": True, "events": items, "count": len(items)}
+    if act == "add":
+        if not (title and title.strip()) or not (event_date and event_date.strip()):
+            return {"ok": False, "error": "title and event_date are required"}
+        ev = db.add_event(
+            title=title,
+            event_date=event_date,
+            event_time=event_time or "",
+            category=category or "meeting",
+            location=location or "",
+            person_or_org=person_or_org or "",
+            notes=notes or "",
+            doc_id=doc_id or "",
+            reminder_days=3 if reminder_days is None else reminder_days,
+            created_by="external_agent",
+        )
+        _seal_vault_if_needed(cfg, tool_name="manage_events")
+        return {"ok": True, "event": ev}
+    if act == "update":
+        if not event_id:
+            return {"ok": False, "error": "event_id is required"}
+        res = db.update_event(
+            int(event_id),
+            title=title,
+            event_date=event_date,
+            event_time=event_time,
+            category=category,
+            location=location,
+            person_or_org=person_or_org,
+            notes=notes,
+            doc_id=doc_id,
+            status=status,
+            reminder_days=reminder_days,
+            actor="external_agent",
+        )
+        _seal_vault_if_needed(cfg, tool_name="manage_events")
+        return res
+    if act == "set_status":
+        if not event_id or not status:
+            return {"ok": False, "error": "event_id and status are required"}
+        res = db.update_event(int(event_id), status=status, notes=notes, actor="external_agent")
+        _seal_vault_if_needed(cfg, tool_name="manage_events")
+        return res
+    if act == "delete":
+        if not event_id:
+            return {"ok": False, "error": "event_id is required"}
+        res = db.delete_event(int(event_id), actor="external_agent")
+        _seal_vault_if_needed(cfg, tool_name="manage_events")
+        return res
+    return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_daily_brief(
+    days_ahead: Annotated[int, Field(description="Lookahead horizon in days for upcoming events", ge=0, le=365)] = 14,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
+) -> dict[str, Any]:
     """Return operational brief: upcoming events/deadlines, open todos, review queue, VLM pages, and stats."""
     try:
         cfg, db, _ = _get_runtime()
@@ -1434,9 +2236,18 @@ def get_daily_brief(days_ahead: int = 14, detail: str = "compact") -> dict[str, 
     if mode == "compact":
         brief["upcoming_events"] = brief.get("upcoming_events", [])[:8]
         brief["open_todos"] = brief.get("open_todos", [])[:8]
-        brief["needs_review_docs"] = [_compact_doc_row(d, "compact") for d in brief.get("needs_review_docs", [])[:1]]
-        brief["needs_vlm_pages"] = brief.get("needs_vlm_pages", [])[:8]
-        brief["recent_memories"] = brief.get("recent_memories", [])[:5]
+        brief["needs_review_docs"] = [_compact_doc_row(d, "compact") for d in brief.get("needs_review_docs", [])[:8]]
+        brief["needs_vlm_pages"] = [
+            {
+                "doc_id": p["doc_id"],
+                "filename": p["filename"],
+                "topic": p["topic"],
+                "page_num": p["page_num"],
+                "char_count": int(p.get("char_count") or 0),
+            }
+            for p in brief.get("needs_vlm_pages", [])[:8]
+        ]
+        brief["recent_memories"] = brief.get("recent_memories", [])[:8]
         _attach_detail_evidence(cfg, db, brief["upcoming_events"], quote_fields=("notes", "title"), detail="compact", doc_refs=doc_refs)
         _attach_detail_evidence(cfg, db, brief["recent_memories"], quote_fields=("fact",), detail="compact", doc_refs=doc_refs)
         if doc_refs:
@@ -1447,31 +2258,36 @@ def get_daily_brief(days_ahead: int = 14, detail: str = "compact") -> dict[str, 
     return brief
 
 
-@mcp.tool()
-def export_obsidian_vault(export_plain: bool = False) -> dict[str, Any]:
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def export_obsidian_vault(
+    export_plain: Annotated[bool, Field(description="Only set True when user explicitly requests plain unencrypted .md export")] = False,
+) -> dict[str, Any]:
     """Export Obsidian Knowledge Graph (encrypted vault_bundle.enc by default; plain .md only when export_plain=True)."""
     try:
         cfg, db, _ = _get_runtime()
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
-    return run_export_obsidian_vault(cfg, db, export_plain=export_plain)
+    res = run_export_obsidian_vault(cfg, db, export_plain=export_plain)
+    if res.get("ok"):
+        _notify_ui_change(cfg, "export_obsidian_vault")
+    return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_DESTRUCTIVE)
 def manage_todos(
-    action: str = "list",
-    todo_id: int = 0,
-    title: str = "",
-    done: bool | None = None,
-    priority: str = "normal",
-    due_date: str = "",
-    topic: str = "Задачи",
-    notes: str = "",
-    doc_id: str = "",
-    notebook_id: int = 0,
-    query: str = "",
-    limit: int = 50,
-    detail: str = "compact",
+    action: Annotated[Literal["list", "add", "toggle", "update", "delete"], Field(description="Todo operation")] = "list",
+    todo_id: Annotated[int, Field(description="Target todo ID (required for toggle/update/delete)", ge=0)] = 0,
+    title: Annotated[str, Field(description="Todo title (required for add)")] = "",
+    done: Annotated[bool | None, Field(description="Filter or explicitly set completion state")] = None,
+    priority: Annotated[Literal["low", "normal", "high"] | None, Field(description="Priority (None preserves existing on update)")] = None,
+    due_date: Annotated[str, Field(description="Optional due date YYYY-MM-DD")] = "",
+    topic: Annotated[str | None, Field(description="Category/topic (None preserves existing on update)")] = None,
+    notes: Annotated[str, Field(description="Optional notes")] = "",
+    doc_id: Annotated[str, Field(description="Optional linked 64-char document ID")] = "",
+    notebook_id: Annotated[int, Field(description="Optional linked notebook ID", ge=0)] = 0,
+    query: Annotated[str, Field(description="Optional substring filter when action='list'")] = "",
+    limit: Annotated[int, Field(description="Max todos returned when action='list'", ge=1, le=500)] = 50,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
 ) -> dict[str, Any]:
     """Manage To-Do checklists (action: list|add|toggle|update|delete) with optional filters and document links."""
     try:
@@ -1479,10 +2295,11 @@ def manage_todos(
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
     act = (action or "list").strip().lower()
+    clean_topic = topic.strip() if (topic is not None and topic.strip()) else None
     if act == "list":
         items = db.list_todos(
             done=done,
-            topic=topic if (topic and topic != "Задачи") else None,
+            topic=clean_topic,
             doc_id=doc_id or None,
             notebook_id=notebook_id or None,
             query=query or None,
@@ -1493,22 +2310,22 @@ def manage_todos(
     if act == "add":
         item = db.add_todo(
             title=title,
-            priority=priority,
+            priority=priority or "normal",
             due_date=due_date,
-            topic=topic or "Задачи",
+            topic=clean_topic or "Задачи",
             notes=notes,
             doc_id=doc_id,
             notebook_id=notebook_id,
             created_by="external_agent",
         )
-        _seal_vault_if_needed(cfg)
+        _seal_vault_if_needed(cfg, tool_name="manage_todos")
         return {"ok": True, "todo": item}
     if act in {"toggle", "update"}:
         if not todo_id:
             return {"ok": False, "error": "todo_id is required"}
         next_done = done
         if act == "toggle" and next_done is None:
-            found = next((t for t in db.list_todos(limit=500) if int(t["id"]) == int(todo_id)), None)
+            found = db.get_todo(int(todo_id))
             if not found:
                 return {"ok": False, "error": f"Задача {todo_id} не найдена"}
             next_done = not bool(found["done"])
@@ -1516,37 +2333,37 @@ def manage_todos(
             int(todo_id),
             title=title or None,
             done=next_done,
-            priority=priority if priority in {"low", "normal", "high"} else None,
+            priority=priority if (priority is not None and priority in {"low", "normal", "high"}) else None,
             due_date=due_date if due_date != "" else None,
-            topic=topic if (topic and topic != "Задачи") else None,
+            topic=clean_topic,
             notes=notes if notes != "" else None,
             doc_id=doc_id if doc_id != "" else None,
             actor="external_agent",
         )
-        _seal_vault_if_needed(cfg)
+        _seal_vault_if_needed(cfg, tool_name="manage_todos")
         return res
     if act == "delete":
         if not todo_id:
             return {"ok": False, "error": "todo_id is required"}
         res = db.delete_todo(int(todo_id), actor="external_agent")
-        _seal_vault_if_needed(cfg)
+        _seal_vault_if_needed(cfg, tool_name="manage_todos")
         return res
     return {"ok": False, "error": f"Unknown action: {action}"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_DESTRUCTIVE)
 def manage_notebooks(
-    action: str = "list",
-    notebook_id: int = 0,
-    title: str = "",
-    content: str = "",
-    append: bool = False,
-    topic: str = "Заметки",
-    doc_id: str = "",
-    pinned: bool | None = None,
-    query: str = "",
-    limit: int = 50,
-    detail: str = "compact",
+    action: Annotated[Literal["list", "get", "save", "delete"], Field(description="Notebook operation")] = "list",
+    notebook_id: Annotated[int, Field(description="Target notebook ID (0 creates a new notebook on save)", ge=0)] = 0,
+    title: Annotated[str, Field(description="Notebook title")] = "",
+    content: Annotated[str, Field(description="Markdown content to write or append")] = "",
+    append: Annotated[bool, Field(description="Append content to existing notebook instead of replacing")] = False,
+    topic: Annotated[str | None, Field(description="Topic/category (None preserves existing on update)")] = None,
+    doc_id: Annotated[str, Field(description="Optional linked 64-char document ID")] = "",
+    pinned: Annotated[bool | None, Field(description="Pin notebook at top of list")] = None,
+    query: Annotated[str, Field(description="Optional search substring when action='list'")] = "",
+    limit: Annotated[int, Field(description="Max notebooks returned when action='list'", ge=1, le=500)] = 50,
+    detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
 ) -> dict[str, Any]:
     """Manage Markdown notebooks (action: list|get|save|delete, supports append=True and document links)."""
     try:
@@ -1554,9 +2371,10 @@ def manage_notebooks(
     except VaultKeyError as exc:
         return _vault_locked_error(exc)
     act = (action or "list").strip().lower()
+    clean_topic = topic.strip() if (topic is not None and topic.strip()) else None
     if act == "list":
         items = db.list_notebooks(
-            topic=topic if (topic and topic != "Заметки") else None,
+            topic=clean_topic,
             doc_id=doc_id or None,
             query=query or None,
             limit=limit,
@@ -1576,10 +2394,11 @@ def manage_notebooks(
             return {"ok": False, "error": f"Блокнот {notebook_id} не найден"}
         return {"ok": True, "notebook": nb}
     if act == "save":
+        save_topic = (clean_topic or "") if notebook_id else (clean_topic or "Заметки")
         res = db.save_notebook(
             notebook_id=int(notebook_id) if notebook_id else None,
             title=title,
-            topic=topic or "Заметки",
+            topic=save_topic,
             content=content,
             append=append,
             doc_id=doc_id,
@@ -1591,29 +2410,173 @@ def manage_notebooks(
                 run_export_obsidian_vault(cfg, db, export_plain=False)
             except Exception:
                 pass
-        _seal_vault_if_needed(cfg)
+        _seal_vault_if_needed(cfg, tool_name="manage_notebooks")
         return res
     if act == "delete":
         if not notebook_id:
             return {"ok": False, "error": "notebook_id is required"}
         res = db.delete_notebook(int(notebook_id), actor="external_agent")
-        _seal_vault_if_needed(cfg)
+        _seal_vault_if_needed(cfg, tool_name="manage_notebooks")
         return res
     return {"ok": False, "error": f"Unknown action: {action}"}
 
 
-@mcp.tool()
-def open_web_ui(doc_id: str = "", page_num: int = 0) -> dict[str, Any]:
+@mcp.tool(annotations=_READ_ONLY)
+def list_quarantine() -> dict[str, Any]:
+    """List quarantined files and their error/metadata JSON sidecars safely inside data/quarantine/."""
+    try:
+        cfg, _, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+
+    q_dir = cfg.quarantine_dir.resolve()
+    q_dir.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    for p in sorted(q_dir.iterdir()):
+        if p.name.startswith(".") or p.is_symlink():
+            continue
+        try:
+            p_res = p.resolve()
+        except OSError:
+            continue
+        if not p_res.is_relative_to(q_dir) or not p.is_file():
+            continue
+        if p.name.endswith(".error.txt") or p.name.endswith(".meta.json"):
+            continue
+        # Skip <filename>.json metadata sidecar when its paired quarantined file exists
+        if p.suffix.lower() == ".json" and (q_dir / p.stem).is_file():
+            continue
+
+        err_text = ""
+        err_file = q_dir / f"{p.name}.error.txt"
+        if err_file.is_file() and not err_file.is_symlink():
+            try:
+                if err_file.resolve().is_relative_to(q_dir):
+                    err_text = err_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+
+        metadata: dict[str, Any] | None = None
+        for meta_cand in (q_dir / f"{p.name}.meta.json", q_dir / f"{p.name}.json"):
+            if meta_cand.is_file() and not meta_cand.is_symlink():
+                try:
+                    if meta_cand.resolve().is_relative_to(q_dir):
+                        parsed_meta = json.loads(meta_cand.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(parsed_meta, dict):
+                            metadata = parsed_meta
+                            break
+                except Exception:
+                    pass
+
+        st = p.stat()
+        entry: dict[str, Any] = {
+            "filename": p.name,
+            "size_bytes": int(st.st_size),
+            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+            "error": err_text,
+        }
+        if metadata is not None:
+            entry["metadata"] = metadata
+        items.append(entry)
+
+    return {
+        "ok": True,
+        "quarantine_dir": str(q_dir),
+        "count": len(items),
+        "items": items,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def compare_documents(
+    old_doc_id: Annotated[str, Field(description="Baseline 64-char document ID")],
+    new_doc_id: Annotated[str, Field(description="Updated/target 64-char document ID")],
+    max_diff_chars: Annotated[int, Field(description="Max characters for the unified diff output", ge=200, le=30000)] = 6000,
+) -> dict[str, Any]:
+    """Compare two documents with a bounded unified text diff plus doc_date, money tag, and table count diffs."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+
+    old_p = db.get_document_passport(old_doc_id)
+    if not old_p:
+        return {"ok": False, "error": f"Document {old_doc_id} not found", "missing_doc_id": old_doc_id}
+    new_p = db.get_document_passport(new_doc_id)
+    if not new_p:
+        return {"ok": False, "error": f"Document {new_doc_id} not found", "missing_doc_id": new_doc_id}
+
+    texts = db.get_bulk_pages_text([old_doc_id, new_doc_id])
+    old_lines = texts.get(old_doc_id, "").splitlines()
+    new_lines = texts.get(new_doc_id, "").splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=str(old_p.get("filename") or old_doc_id),
+            tofile=str(new_p.get("filename") or new_doc_id),
+            lineterm="",
+        )
+    )
+    full_diff = "\n".join(diff_lines)
+    budget = max(200, int(max_diff_chars))
+    diff_truncated = len(full_diff) > budget
+
+    def _money_map(passport: dict[str, Any]) -> dict[str, str]:
+        out_m: dict[str, str] = {}
+        for t in passport.get("tags") or []:
+            if t.get("tag_type") == "money" and t.get("status") != "rejected":
+                key = str(t.get("normalized_value") or t.get("value") or "").strip()
+                if key:
+                    out_m[key] = str(t.get("value") or key)
+        return out_m
+
+    old_money = _money_map(old_p)
+    new_money = _money_map(new_p)
+    old_date = str(old_p.get("doc_date") or "")
+    new_date = str(new_p.get("doc_date") or "")
+    old_tc = int(old_p.get("table_count") or 0)
+    new_tc = int(new_p.get("table_count") or 0)
+
+    return {
+        "ok": True,
+        "old_doc_id": old_doc_id,
+        "new_doc_id": new_doc_id,
+        "old_filename": old_p["filename"],
+        "new_filename": new_p["filename"],
+        "doc_date_diff": {"old": old_date, "new": new_date, "changed": old_date != new_date},
+        "table_count_diff": {"old": old_tc, "new": new_tc, "delta": new_tc - old_tc},
+        "money_tags_diff": {
+            "added": [v for k, v in new_money.items() if k not in old_money],
+            "removed": [v for k, v in old_money.items() if k not in new_money],
+            "unchanged": [v for k, v in new_money.items() if k in old_money],
+        },
+        "diff_truncated": diff_truncated,
+        "total_diff_chars": len(full_diff),
+        "diff": full_diff[:budget],
+        "ev_old": build_compact_evidence(doc_id=old_doc_id, page_num=1, quote=str(old_p.get("summary") or old_p["filename"])),
+        "ev_new": build_compact_evidence(doc_id=new_doc_id, page_num=1, quote=str(new_p.get("summary") or new_p["filename"])),
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def open_web_ui(
+    doc_id: Annotated[str | None, Field(description="Optional 64-char document ID to focus in Web UI")] = None,
+    page_num: Annotated[int, Field(description="1-based page number to open when doc_id is provided", ge=0)] = 1,
+) -> dict[str, Any]:
     """Start DocVault server if needed and open the local Web UI (optionally focused on doc_id and page_num)."""
     try:
-        cfg = _CFG or HarnessConfig.load()
+        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        cfg = _CFG or (HarnessConfig.load() if in_pytest else HarnessConfig.load_cached())
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     cfg.ensure_directories()
+    clean_doc = str(doc_id or "").strip()
+    clean_page = int(page_num or 0)
     res = open_docvault_ui(
         cfg,
-        doc_id=doc_id,
-        page_num=page_num,
+        doc_id=clean_doc,
+        page_num=clean_page,
         force=True,
         respect_cooldown=False,
         start_server=True,
@@ -1622,9 +2585,143 @@ def open_web_ui(doc_id: str = "", page_num: int = 0) -> dict[str, Any]:
         cfg.logs_dir,
         "mcp",
         "open_web_ui",
-        {"doc_id": (doc_id or "")[:12], "page_num": int(page_num or 0), "opened": bool(res.get("opened"))},
+        {"doc_id": clean_doc[:12], "page_num": clean_page, "opened": bool(res.get("opened"))},
     )
     return res
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_upgrade_plan() -> dict[str, Any]:
+    """Inspect pending non-destructive archive upgrades, update status, and restart requirement."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    from .updater import get_cached_update_status, get_pending_restart
+    from .upgrade_engine import compute_upgrade_plan
+
+    plan = compute_upgrade_plan(cfg, db, include_doc_samples=True, check_parsed_files=True)
+    return {
+        **plan,
+        "update_status": get_cached_update_status(cfg),
+        "restart_required": bool(get_pending_restart(cfg)),
+    }
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def run_archive_upgrade(
+    scope: Annotated[
+        Literal["missing_only", "all"],
+        Field(description="Upgrade only docs missing current pipeline outputs ('missing_only') or rebuild all eligible docs ('all')"),
+    ] = "missing_only",
+    include_reparse: Annotated[bool, Field(description="Reparse docs whose parser pipeline version is outdated (preserves user/VLM edits)")] = True,
+    include_embeddings: Annotated[bool, Field(description="Compute missing or outdated vector embeddings")] = True,
+    include_chunks: Annotated[bool, Field(description="Rebuild missing or outdated retrieval chunks")] = True,
+    include_tags_relations: Annotated[bool, Field(description="Recompute rule-based tags and relations (preserves verified/rejected items)")] = True,
+    include_quarantine: Annotated[bool, Field(description="Also retry quarantined files")] = False,
+    doc_ids: Annotated[list[str] | None, Field(description="Optional list of 64-char document IDs to restrict the upgrade")] = None,
+) -> dict[str, Any]:
+    """Run a non-destructive archive upgrade preserving user/AI metadata, locks, verified tags/relations, and VLM/user pages."""
+    try:
+        cfg_rt, db_rt, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    from .upgrade_engine import run_archive_upgrade as _run_archive_upgrade
+
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    _ = db_rt
+    if LocalEmbedder is not _ORIG_LOCAL_EMBEDDER:
+        embedder = _create_embedder(cfg)
+    elif _EMBEDDER is not None:
+        embedder = _EMBEDDER
+    res = _run_archive_upgrade(
+        cfg,
+        db,
+        parser,
+        embedder,
+        scope=scope,
+        include_reparse=bool(include_reparse),
+        include_embeddings=bool(include_embeddings),
+        include_chunks=bool(include_chunks),
+        include_tags_relations=bool(include_tags_relations),
+        include_quarantine=bool(include_quarantine),
+        doc_ids=doc_ids,
+        actor="external_agent",
+    )
+    _seal_vault_if_needed(cfg, tool_name="run_archive_upgrade")
+    log_event(
+        cfg.logs_dir,
+        "mcp",
+        "run_archive_upgrade",
+        {
+            "ok": bool(res.get("ok", True)),
+            "scope": scope,
+            "doc_ids_count": len(doc_ids) if doc_ids else 0,
+            "errors_count": len(res["errors"]) if isinstance(res.get("errors"), list) else 0,
+        },
+    )
+    return res
+
+
+@mcp.resource("docvault://status", mime_type="application/json")
+def resource_status() -> str:
+    """Live DocVault archive status, stats, folders count, and localization settings as JSON."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return json.dumps(_vault_locked_error(exc), ensure_ascii=False, indent=2)
+    return json.dumps(_collect_status_payload(cfg, db), ensure_ascii=False, indent=2)
+
+
+@mcp.resource("docvault://folders", mime_type="application/json")
+def resource_folders() -> str:
+    """DocVault nested folder tree with localized display names and review counts as JSON."""
+    return json.dumps(manage_folders(action="list"), ensure_ascii=False, indent=2)
+
+
+@mcp.resource("docvault://doc/{doc_id}/passport", mime_type="application/json")
+def resource_doc_passport(doc_id: str) -> str:
+    """Document passport metadata, outline, tags, entities, and compact citation as JSON."""
+    return json.dumps(get_document_passport(doc_id=doc_id, detail="standard"), ensure_ascii=False, indent=2)
+
+
+@mcp.prompt()
+def triage_inbox(limit: int = 20) -> str:
+    """Step-by-step workflow to scan inboxes, triage unreviewed documents in batches, and save verified metadata."""
+    return (
+        f"Run DocVault inbox triage (batch size up to {max(1, int(limit))}):\n"
+        "1. Call `get_harness_status()`, `scan_inboxes_now()`, and `manage_folders(action='list')`.\n"
+        "2. Pull pending items via `get_review_queue(limit=" + str(max(1, int(limit))) + ", detail='compact')`.\n"
+        "3. Fetch metadata batches via `batch_get_passports(doc_ids=[...], detail='compact')`.\n"
+        "4. Inspect text/tables via `get_document_markdown()` and `get_document_tables()`; for any `needs_vlm_pages`, inspect visually via `get_page_image()` and transcribe via `update_page_markdown()`.\n"
+        "5. Persist verified nested topics, summaries, doc_date, outlines, and tags via `batch_update_document_analysis()`, respecting `locked_fields`. Check `list_quarantine()` if any dropped file failed ingestion."
+    )
+
+
+@mcp.prompt()
+def audit_graph(doc_id: str = "", include_proposed: bool = True) -> str:
+    """Workflow to audit proposed knowledge-graph edges, verify extracted tags, and link superseded versions."""
+    target = f"focused on doc_id `{doc_id}`" if doc_id.strip() else "across recently reviewed documents"
+    return (
+        f"Run DocVault knowledge-graph & tag audit {target}:\n"
+        f"1. Inspect neighborhood via `get_graph_context(doc_id='{doc_id.strip() or '<doc_id>'}', depth=2, include_proposed={bool(include_proposed)})`.\n"
+        "2. For similar/revision pairs, inspect diffs via `compare_documents(old_doc_id, new_doc_id)` and mark older versions via `mark_document_superseded()`.\n"
+        "3. Verify/reject/reset or add explicit edges via `review_graph_relations()`.\n"
+        "4. Audit extracted or proposed document tags via `review_document_tags()`.\n"
+        "5. Ground every conclusion with `ev` citations (`doc_id`, `page`, `quote`, `/?doc=...&page=N`)."
+    )
+
+
+@mcp.prompt()
+def vlm_ocr_queue(limit: int = 10) -> str:
+    """Workflow to inspect flagged scan/chart pages visually and write clean Markdown transcriptions back."""
+    return (
+        f"Process up to {max(1, int(limit))} pages flagged with `needs_vlm_ocr`:\n"
+        "1. Call `get_daily_brief(detail='compact')` and inspect `needs_vlm_pages` (or `needs_vlm_pages` in `batch_get_passports`).\n"
+        "2. For each flagged `(doc_id, page_num)`, call `get_page_image(doc_id, page_num)` (pass `inline_image=True` for direct vision input or read the returned `image_path`).\n"
+        "3. Transcribe all headings, prose, charts, stamps, and Markdown tables faithfully.\n"
+        "4. Save the transcription via `update_page_markdown(doc_id, page_num, markdown_text, clear_vlm_flag=True)` so FTS5/vectors/entities/tables update cleanly."
+    )
 
 
 def main() -> None:

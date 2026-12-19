@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gc
+import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 class TTLLazyModel:
     """Thread-safe lazy loader that automatically unloads its model instance after idle TTL."""
 
-    def __init__(self, name: str, loader: Callable[[], Any], ttl_seconds: float = 180.0) -> None:
+    def __init__(
+        self,
+        name: str,
+        loader: Callable[[], Any],
+        ttl_seconds: float = 180.0,
+        on_unload: Callable[[Any], None] | None = None,
+    ) -> None:
         self.name = name
         self._loader = loader
+        self._on_unload = on_unload
         self.ttl_seconds = float(ttl_seconds)
         self._lock = threading.Lock()
         self._instance: Any = None
+        self._in_use: int = 0
         self.last_used: float = 0.0
         register_managed_model(self)
 
@@ -31,18 +41,54 @@ class TTLLazyModel:
             self.last_used = time.monotonic()
             return self._instance
 
+    @contextmanager
+    def acquire(self) -> Iterator[Any]:
+        """Acquire loaded model instance and pin _in_use across inference."""
+        with self._lock:
+            if self._instance is None:
+                self._instance = self._loader()
+            self._in_use += 1
+            self.last_used = time.monotonic()
+            inst = self._instance
+        try:
+            yield inst
+        finally:
+            with self._lock:
+                self._in_use = max(0, self._in_use - 1)
+                self.last_used = time.monotonic()
+
     def touch(self) -> None:
-        self.last_used = time.monotonic()
+        with self._lock:
+            self.last_used = time.monotonic()
 
     def unload_if_idle(self, now: float | None = None, *, force: bool = False) -> bool:
         with self._lock:
-            if self._instance is None:
+            if self._instance is None or self._in_use > 0:
                 return False
             cur = time.monotonic() if now is None else now
             if not force and (self.ttl_seconds <= 0 or (cur - self.last_used) < self.ttl_seconds):
                 return False
+            inst = self._instance
             self._instance = None
+            if self._on_unload is not None:
+                try:
+                    self._on_unload(inst)
+                except Exception:
+                    pass
+            elif hasattr(inst, "close") and callable(inst.close):
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+            del inst
             gc.collect()
+            if "torch" in sys.modules:
+                try:
+                    torch_mod = sys.modules.get("torch")
+                    if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
             return True
 
 
