@@ -555,6 +555,19 @@ def _unique_duplicate_dest(dup_dir: Path, doc_id: str, orig_name: str) -> Path:
         idx += 1
 
 
+def _safe_exc_summary(exc: BaseException) -> str:
+    """Return a concise error category without exposing raw tracebacks or internal paths."""
+    if isinstance(exc, PermissionError):
+        return "Permission denied"
+    if isinstance(exc, FileNotFoundError):
+        return "File not found"
+    if isinstance(exc, OSError):
+        return f"I/O error ({type(exc).__name__})"
+    if "password" in str(exc).lower():
+        return "Password required or invalid password"
+    return f"Processing failed ({type(exc).__name__})"
+
+
 def ingest_file(
     file_path: Path,
     cfg: HarnessConfig,
@@ -585,7 +598,8 @@ def ingest_file(
         try:
             fsize = file_path.stat().st_size
         except OSError as exc:
-            return {"status": "skipped", "reason": str(exc), "path": str(file_path)}
+            log_event(cfg.logs_dir, "ingest", "file_stat_failed", {"filename": file_path.name, "error": str(exc)}, level="WARNING")
+            return {"status": "skipped", "reason": _safe_exc_summary(exc), "path": str(file_path)}
         if fsize == 0:
             res_q = _quarantine_file(file_path, cfg, db, "Пустой файл (0 байт)", move_from_inbox=move_from_inbox)
             if move_from_inbox:
@@ -627,7 +641,8 @@ def ingest_file(
         try:
             parsed = parser.parse(file_path, password=password)
         except Exception as exc:
-            res_q = _quarantine_file(file_path, cfg, db, str(exc), move_from_inbox=move_from_inbox)
+            log_event(cfg.logs_dir, "ingest", "parse_failed", {"doc_id": doc_id[:12], "filename": file_path.name, "error": str(exc)}, level="WARNING")
+            res_q = _quarantine_file(file_path, cfg, db, _safe_exc_summary(exc), move_from_inbox=move_from_inbox)
             if move_from_inbox:
                 _cleanup_empty_inbox_subdirs(file_path, cfg)
             return res_q
@@ -1151,7 +1166,8 @@ def ingest_pending_inbox(cfg: HarnessConfig | None = None) -> list[dict[str, Any
                 print(f"[ingest] {res.get('status')}: {item.name} -> {res.get('topic', '')}")
             except Exception as exc:
                 print(f"[ingest:error] {item.name}: {exc}")
-                results.append(_quarantine_file(item, c, db, str(exc), move_from_inbox=True))
+                log_event(c.logs_dir, "ingest", "inbox_item_error", {"filename": item.name, "error": str(exc)}, level="WARNING")
+                results.append(_quarantine_file(item, c, db, _safe_exc_summary(exc), move_from_inbox=True))
 
     if results and c.auto_export_obsidian:
         try:
@@ -1324,7 +1340,8 @@ def sync_watched_folders(
                             }
                         )
                 except Exception as exc:
-                    summary["errors"].append({"id": rule["id"], "file": item.name, "error": str(exc)})
+                    log_event(c.logs_dir, "watched_folders", "item_error", {"id": rule["id"], "file": item.name, "error": str(exc)}, level="WARNING")
+                    summary["errors"].append({"id": rule["id"], "file": item.name, "error": _safe_exc_summary(exc)})
 
         if summary["processed"] > 0:
             if c.auto_export_obsidian:
@@ -1432,7 +1449,8 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
             print(f"[watch] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
         except Exception as exc:
             print(f"[watch:error] {p.name}: {exc}")
-            _quarantine_file(p, c, db, str(exc), move_from_inbox=True)
+            log_event(c.logs_dir, "watch", "item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
+            _quarantine_file(p, c, db, _safe_exc_summary(exc), move_from_inbox=True)
 
     def _worker() -> None:
         while not ev_stop.is_set() or not work_q.empty():

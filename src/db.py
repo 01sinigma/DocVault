@@ -27,11 +27,11 @@ from .crypto_vault import (
 )
 from .parser import (
     DEFAULT_TAG_DEFINITIONS,
-    HEADING_RE,
     build_parent_child_chunks,
     build_regex_from_example,
     extract_dynamic_tags_from_page_and_tables,
     extract_entities,
+    extract_markdown_headings,
     normalize_tag_value,
     validate_tag_regex,
 )
@@ -2836,8 +2836,8 @@ class HarnessDB:
                 return {"ok": False, "error": "Нужен мастер-ключ для расшифровки бэкапа."}
             try:
                 raw_bytes = decrypt_bytes(cand_res.read_bytes(), key, kind="sqlite_backup")
-            except Exception as exc:
-                return {"ok": False, "error": f"Не удалось расшифровать бэкап: {exc}"}
+            except Exception:
+                return {"ok": False, "error": "Не удалось расшифровать бэкап: неверный мастер-ключ или повреждённый файл."}
         else:
             raw_bytes = cand_res.read_bytes()
 
@@ -4181,8 +4181,8 @@ class HarnessDB:
                 p_n = int(p_row["page_num"])
                 p_txt = p_row["text"]
                 md_parts.append(f"<!-- Page {p_n} -->\n{p_txt}")
-                for m in HEADING_RE.finditer(p_txt):
-                    outline.append({"level": len(m.group(1)), "title": m.group(2).strip(), "page": p_n})
+                for level, title in extract_markdown_headings(p_txt):
+                    outline.append({"level": level, "title": title, "page": p_n})
                 if p_row["embedding_blob"]:
                     vecs.append(deserialize_f32(p_row["embedding_blob"]))
 

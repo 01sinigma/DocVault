@@ -704,14 +704,35 @@ def _sanitize_broken_md_images(text: str) -> str:
     return _UNRESOLVED_MD_IMG_RE.sub(_repl, text)
 
 
+def extract_markdown_headings(text: str) -> list[tuple[int, str]]:
+    """Extract Markdown headings (#..####) deterministically line-by-line (zero backtracking)."""
+    headings: list[tuple[int, str]] = []
+    for raw_line in (text or "").splitlines():
+        if not raw_line or raw_line.startswith(("    ", "\t")):
+            continue
+        stripped = raw_line.lstrip(" ")
+        if not stripped.startswith("#"):
+            continue
+        level = len(stripped) - len(stripped.lstrip("#"))
+        if not (1 <= level <= 4):
+            continue
+        rest = stripped[level:]
+        if not rest or rest[0] not in (" ", "\t"):
+            continue
+        title = rest.strip()
+        if title:
+            headings.append((level, title))
+    return headings
+
+
 def _extract_outline(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     outline: list[dict[str, Any]] = []
     for p in pages:
-        for m in HEADING_RE.finditer(p["text"]):
+        for level, title in extract_markdown_headings(p["text"]):
             outline.append(
                 {
-                    "level": len(m.group(1)),
-                    "title": m.group(2).strip(),
+                    "level": level,
+                    "title": title,
                     "page": p["page_num"],
                 }
             )
