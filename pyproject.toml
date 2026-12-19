@@ -7,7 +7,7 @@ packages = ["src"]
 
 [project]
 name = "portable-doc-harness"
-version = "1.0.0"
+version = "1.1.0"
 description = "Portable local document harness with OCRia-nano, SQLite FTS5 + sqlite-vec, shared memory, MCP server, and optional local LLM."
 readme = "README.md"
 requires-python = ">=3.10"

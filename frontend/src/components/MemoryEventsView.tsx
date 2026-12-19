@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Brain, Calendar, Download, Pencil, Plus, Trash2 } from 'lucide-react';
 import { apiDelete, apiPost } from '../api';
+import { useI18n } from '../i18n';
 import type { DocItem, EventItem, MemoryItem } from '../types';
 import { DocumentPicker } from './DocumentPicker';
 
@@ -14,7 +15,8 @@ interface Props {
 }
 
 export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRefresh, notify }: Props) {
-  const [memTopic, setMemTopic] = useState('Заметки');
+  const { t, topicLabel } = useI18n();
+  const [memTopic, setMemTopic] = useState('');
   const [memFact, setMemFact] = useState('');
   const [memDocId, setMemDocId] = useState('');
   const [editMem, setEditMem] = useState<MemoryItem | null>(null);
@@ -29,15 +31,17 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
   async function handleSaveMemory(e: React.FormEvent) {
     e.preventDefault();
     if (!memFact.trim()) return;
+    const topicVal = memTopic.trim() || t('notesDefaultTopic');
     try {
       if (editMem) {
-        await apiPost(`/api/memory/${editMem.id}`, { topic: memTopic.trim() || 'Заметки', fact: memFact.trim() });
-        notify('Факт памяти обновлён', 'ok');
+        await apiPost(`/api/memory/${editMem.id}`, { topic: topicVal, fact: memFact.trim() });
+        notify(t('memoryUpdatedOk'), 'ok');
       } else {
-        await apiPost('/api/memory', { topic: memTopic.trim() || 'Заметки', fact: memFact.trim(), doc_id: memDocId });
-        notify('Факт сохранён в память', 'ok');
+        await apiPost('/api/memory', { topic: topicVal, fact: memFact.trim(), doc_id: memDocId });
+        notify(t('memorySavedOk'), 'ok');
       }
       setEditMem(null);
+      setMemTopic('');
       setMemFact('');
       setMemDocId('');
       await onRefresh();
@@ -63,7 +67,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
       setEvTime('');
       setEvNotes('');
       setEvDocId('');
-      notify('Событие добавлено', 'ok');
+      notify(t('eventAddedOk'), 'ok');
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
@@ -72,24 +76,24 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
 
   return (
     <div className="grid gap-5 lg:grid-cols-2">
-      {/* Shared Memory */}
       <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Brain className="h-4 w-4" style={{ color: 'var(--accent)' }} />
-            <h2 className="text-sm font-semibold">Общая память AI-агентов ({memories.length})</h2>
+            <h2 className="text-sm font-semibold">{t('memoryHeader', { count: memories.length })}</h2>
           </div>
           {editMem && (
             <button
               type="button"
               onClick={() => {
                 setEditMem(null);
+                setMemTopic('');
                 setMemFact('');
               }}
               className="text-xs underline"
               style={{ color: 'var(--accent)' }}
             >
-              Отменить правку
+              {t('cancelEditBtn')}
             </button>
           )}
         </div>
@@ -99,7 +103,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             type="text"
             value={memTopic}
             onChange={(e) => setMemTopic(e.target.value)}
-            placeholder="Тема (Финансы, Медицина, Договоры...)"
+            placeholder={t('memoryTopicPlaceholder')}
             className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
             style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
@@ -108,7 +112,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             rows={2}
             value={memFact}
             onChange={(e) => setMemFact(e.target.value)}
-            placeholder="Ключевой факт, решение, номер счёта или контакт..."
+            placeholder={t('memoryFactPlaceholder')}
             className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
             style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
@@ -119,7 +123,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             style={{ background: 'var(--accent)' }}
           >
             <Plus className="h-3.5 w-3.5" />
-            {editMem ? 'Обновить факт' : 'Сохранить в память'}
+            {editMem ? t('memoryUpdateBtn') : t('memorySaveBtn')}
           </button>
         </form>
 
@@ -128,12 +132,12 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             <div key={m.id} className="rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
               <div className="flex items-start justify-between gap-2">
                 <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-                  {m.topic}
+                  {topicLabel(m.topic)}
                 </span>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    aria-label="Редактировать"
+                    aria-label={t('editAria')}
                     onClick={() => {
                       setEditMem(m);
                       setMemTopic(m.topic);
@@ -146,7 +150,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
                   </button>
                   <button
                     type="button"
-                    aria-label="Удалить факт"
+                    aria-label={t('deleteFactAria')}
                     onClick={async () => {
                       await apiDelete(`/api/memory/${m.id}`);
                       await onRefresh();
@@ -177,12 +181,11 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
         </div>
       </section>
 
-      {/* Calendar / Deadlines / Appointments */}
       <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Calendar className="h-4 w-4" style={{ color: 'var(--accent)' }} />
-            <h2 className="text-sm font-semibold">События, визиты и дедлайны ({events.length})</h2>
+            <h2 className="text-sm font-semibold">{t('eventsHeaderTitle', { count: events.length })}</h2>
           </div>
           <a
             href="/api/events/calendar.ics"
@@ -190,7 +193,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
           >
             <Download className="h-3.5 w-3.5" />
-            Экспорт .ics
+            {t('exportIcsBtn')}
           </a>
         </div>
 
@@ -199,7 +202,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             type="text"
             value={evTitle}
             onChange={(e) => setEvTitle(e.target.value)}
-            placeholder="Событие или дедлайн..."
+            placeholder={t('eventTitlePlaceholder')}
             className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
             style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
@@ -224,10 +227,10 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
               className="rounded-md border px-2 py-1.5 text-xs"
               style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
             >
-              <option value="meeting">Встреча / приём</option>
-              <option value="deadline">Дедлайн / оплата</option>
-              <option value="doctor">Врач / анализы</option>
-              <option value="reminder">Напоминание</option>
+              <option value="meeting">{t('evCatMeeting')}</option>
+              <option value="deadline">{t('evCatDeadline')}</option>
+              <option value="doctor">{t('evCatDoctor')}</option>
+              <option value="reminder">{t('evCatReminder')}</option>
             </select>
           </div>
           <DocumentPicker documents={documents} value={evDocId} onChange={setEvDocId} />
@@ -235,7 +238,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             type="text"
             value={evNotes}
             onChange={(e) => setEvNotes(e.target.value)}
-            placeholder="Примечание, адрес или врач..."
+            placeholder={t('evNotesPlaceholder')}
             className="w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
             style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           />
@@ -246,7 +249,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             style={{ background: 'var(--accent)' }}
           >
             <Plus className="h-3.5 w-3.5" />
-            Добавить событие
+            {t('addEventBtn')}
           </button>
         </form>
 
@@ -266,9 +269,9 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
                   className="rounded border px-1.5 py-0.5 text-[11px]"
                   style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
                 >
-                  <option value="planned">Запланировано</option>
-                  <option value="done">Выполнено</option>
-                  <option value="cancelled">Отменено</option>
+                  <option value="planned">{t('evStatusPlanned')}</option>
+                  <option value="done">{t('evStatusDone')}</option>
+                  <option value="cancelled">{t('evStatusCancelled')}</option>
                 </select>
               </div>
               {ev.notes && <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>{ev.notes}</p>}
@@ -279,7 +282,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
                   className="mt-1 text-[11px] underline"
                   style={{ color: 'var(--accent)' }}
                 >
-                  Документ: {ev.doc_filename || ev.doc_id.slice(0, 8)}
+                  {t('docLinkPrefix', { name: ev.doc_filename || ev.doc_id.slice(0, 8) })}
                 </button>
               )}
             </div>

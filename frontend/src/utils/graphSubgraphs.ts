@@ -46,7 +46,7 @@ function summarizeSubgraphEdges(edges: GraphEdge[]) {
 function summarizeDocTopics(docNodes: GraphNode[]): string[] {
   const freq = new Map<string, number>();
   for (const n of docNodes) {
-    const t = n.topic || 'Разное';
+    const t = n.topic || 'Без_темы';
     freq.set(t, (freq.get(t) || 0) + 1);
   }
   return Array.from(freq.entries())
@@ -54,7 +54,17 @@ function summarizeDocTopics(docNodes: GraphNode[]): string[] {
     .map(([t]) => t);
 }
 
-export function computeConnectedSubgraphs(nodes: GraphNode[], edges: GraphEdge[]): GraphSubgraph[] {
+export interface SubgraphLabels {
+  subgraphTitle: (idx: number) => string;
+  isolatedTitle: string;
+  topicLabel: (rawTopic: string) => string;
+}
+
+export function computeConnectedSubgraphs(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  labels?: SubgraphLabels,
+): GraphSubgraph[] {
   if (nodes.length === 0) return [];
 
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
@@ -111,9 +121,13 @@ export function computeConnectedSubgraphs(nodes: GraphNode[], edges: GraphEdge[]
     const topics = summarizeDocTopics(comp.docNodes);
     const shortTopics = topics
       .slice(0, 2)
-      .map((t) => t.split('/').pop() || t)
+      .map((t) => {
+        const display = labels ? labels.topicLabel(t) : t;
+        return display.split(' / ').pop()?.split('/').pop() || display;
+      })
       .join(', ');
-    const title = shortTopics ? `Подграф #${idx + 1} · ${shortTopics}` : `Подграф #${idx + 1}`;
+    const baseTitle = labels ? labels.subgraphTitle(idx + 1) : `Subgraph #${idx + 1}`;
+    const title = shortTopics ? `${baseTitle} · ${shortTopics}` : baseTitle;
     const edgeStats = summarizeSubgraphEdges(comp.edges);
     return {
       id: `comp:${idx + 1}`,
@@ -132,7 +146,7 @@ export function computeConnectedSubgraphs(nodes: GraphNode[], edges: GraphEdge[]
   if (isolatedDocNodes.length > 0) {
     result.push({
       id: 'comp:isolated',
-      title: 'Изолированные узлы (без связей)',
+      title: labels ? labels.isolatedTitle : 'Isolated nodes (no links)',
       mode: 'component',
       color: '#64748b',
       nodeIds: isolatedDocNodes.map((n) => n.id),
@@ -151,11 +165,15 @@ export function computeConnectedSubgraphs(nodes: GraphNode[], edges: GraphEdge[]
   return result;
 }
 
-export function computeFolderSubgraphs(nodes: GraphNode[], edges: GraphEdge[]): GraphSubgraph[] {
+export function computeFolderSubgraphs(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  topicLabelFn?: (rawTopic: string) => string,
+): GraphSubgraph[] {
   const docGroups = new Map<string, GraphNode[]>();
   for (const n of nodes) {
     if ((n.node_type || 'document') !== 'document') continue;
-    const topic = n.topic || 'Разное';
+    const topic = n.topic || 'Без_темы';
     const arr = docGroups.get(topic) || [];
     arr.push(n);
     docGroups.set(topic, arr);
@@ -178,7 +196,7 @@ export function computeFolderSubgraphs(nodes: GraphNode[], edges: GraphEdge[]): 
     const edgeStats = summarizeSubgraphEdges(g.internalEdges);
     return {
       id: `folder:${g.topic}`,
-      title: g.topic,
+      title: topicLabelFn ? topicLabelFn(g.topic) : g.topic,
       mode: 'folder',
       color: SUBGRAPH_PALETTE[idx % SUBGRAPH_PALETTE.length],
       nodeIds: Array.from(g.docIdSet),

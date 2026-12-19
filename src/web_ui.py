@@ -20,7 +20,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .config import HarnessConfig, normalize_folder_path, resolve_path, to_portable_relpath
+from .config import HarnessConfig, check_sensitive_system_path, normalize_folder_path, resolve_path, to_portable_relpath
+from .i18n import list_supported_locales, resolve_locale, topic_display_name
+from .i18n import t as i18n_t
 from .crypto_vault import (
     VaultKeyError,
     clear_session_master_key,
@@ -46,6 +48,8 @@ from .ingest import (
     list_quarantine_files,
     move_to_topic_folder,
     retry_quarantine_file,
+    sync_watched_folders,
+    validate_watched_folder_path,
 )
 from .logging_utils import log_event, read_recent_logs
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
@@ -301,6 +305,39 @@ class RestoreBackupRequest(BaseModel):
     backup_name: str
 
 
+class BulkDocActionRequest(BaseModel):
+    doc_ids: list[str] = Field(default_factory=list)
+    action: str
+    topic: str = ""
+    reason: str = ""
+    delete_archive_files: bool = True
+    delete_original_files: bool = False
+
+
+class SystemPreferencesRequest(BaseModel):
+    language: str = "auto"
+
+
+class ResetVaultRequest(BaseModel):
+    confirm: str
+    create_backup_first: bool = True
+
+
+class WatchedFolderCreateRequest(BaseModel):
+    path: str
+    target_topic: str = ""
+    mode: str = "copy"
+    recursive: bool = True
+    sync_now: bool = True
+
+
+class WatchedFolderUpdateRequest(BaseModel):
+    target_topic: str | None = None
+    mode: str | None = None
+    recursive: bool | None = None
+    enabled: bool | None = None
+
+
 # ---------------------------------------------------------------------------
 # Runtime Helpers
 # ---------------------------------------------------------------------------
@@ -328,6 +365,12 @@ def _runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
 def _seal(cfg: HarnessConfig) -> None:
     if cfg.encrypt_vault:
         seal_active_vault_session(cfg)
+
+
+def _req_locale(request: Request | None = None, cfg: HarnessConfig | None = None, lang: str | None = None) -> str:
+    q_lang = lang or (request.query_params.get("lang") if request is not None else None)
+    acc = request.headers.get("accept-language") if request is not None else None
+    return resolve_locale(preferred=q_lang, accept_language=acc, cfg=cfg)
 
 
 def _read_doc_markdown_text(cfg: HarnessConfig, db: HarnessDB, passport: dict[str, Any]) -> str:
@@ -363,12 +406,13 @@ def api_vault_status() -> dict[str, Any]:
 
 
 @app.post("/api/vault/unlock")
-def api_vault_unlock(req: VaultUnlockRequest) -> dict[str, Any]:
+def api_vault_unlock(req: VaultUnlockRequest, request: Request) -> dict[str, Any]:
     cfg = HarnessConfig.load()
     cfg.ensure_directories()
+    loc = _req_locale(request, cfg)
     phrase = (req.passphrase or "").strip()
     if not phrase:
-        raise HTTPException(status_code=400, detail="Мастер-ключ не может быть пустым.")
+        raise HTTPException(status_code=400, detail=i18n_t("vault_key_empty", loc))
     set_session_master_key(cfg, phrase, persist_keyring=bool(req.remember_keyring))
     try:
         rt_db = resolve_runtime_db_path(cfg)
@@ -377,15 +421,16 @@ def api_vault_unlock(req: VaultUnlockRequest) -> dict[str, Any]:
         stats = db.get_stats()
     except Exception as exc:
         clear_session_master_key(cfg)
-        raise HTTPException(status_code=403, detail=f"Неверный мастер-ключ или повреждено хранилище: {exc}") from exc
+        raise HTTPException(status_code=403, detail=i18n_t("vault_invalid_key", loc, error=str(exc))) from exc
     return {"ok": True, "vault_locked": False, "documents": stats.get("documents", 0)}
 
 
 @app.post("/api/vault/lock")
-def api_vault_lock() -> dict[str, Any]:
+def api_vault_lock(request: Request) -> dict[str, Any]:
     cfg = HarnessConfig.load()
+    loc = _req_locale(request, cfg)
     if not cfg.encrypt_vault:
-        return {"ok": False, "error": "Шифрование ядра отключено (encrypt_vault = false)."}
+        return {"ok": False, "error": i18n_t("vault_encryption_disabled", loc)}
     try:
         seal_active_vault_session(cfg, force=False)
     except Exception:
@@ -397,26 +442,29 @@ def api_vault_lock() -> dict[str, Any]:
 
 
 @app.get("/api/status")
-def api_status() -> dict[str, Any]:
+def api_status(request: Request, lang: str | None = Query(default=None)) -> dict[str, Any]:
     cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg, lang)
     _, key_src = resolve_master_key_with_source(cfg)
     return {
         "brand": "DocVault",
+        "ui_language": cfg.ui_language,
+        "effective_language": loc,
+        "supported_locales": list_supported_locales(),
         "quality_tier": "raw:no_llm",
-        "quality_warning": "Анализ, классификацию и поиск выполняет внешний AI-агент по MCP.",
-        "mcp_data_notice": (
-            "Подключённый по MCP внешний AI-агент видит все разблокированные документы. "
-            "При выборе облачной модели данные ответов MCP отправляются её провайдеру."
-        ),
+        "quality_warning": i18n_t("quality_warning", loc),
+        "mcp_data_notice": i18n_t("mcp_data_notice", loc),
         "ocr_backend": cfg.ocr_backend,
         "max_pages": cfg.max_pages,
         "topics": cfg.topic_categories,
+        "topic_labels": {t_path: topic_display_name(t_path, loc) for t_path in cfg.topic_categories},
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
         "quarantine_count": len(list_quarantine_files(cfg)),
         "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
         "originals_dir": str(cfg.originals_dir),
         "archive_dir": str(cfg.archive_dir),
         "pending_inbox_files": count_pending_inbox_files(cfg),
+        "watched_folders_count": len([w for w in cfg.watched_folders if w.get("enabled", True)]),
         "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
         "obsidian_export_dir": str(cfg.obsidian_export_dir),
         "encrypt_vault": bool(cfg.encrypt_vault),
@@ -449,12 +497,13 @@ def api_list_backups() -> list[dict[str, Any]]:
 
 
 @app.post("/api/backups/restore")
-def api_restore_backup(req: RestoreBackupRequest) -> dict[str, Any]:
+def api_restore_backup(req: RestoreBackupRequest, request: Request) -> dict[str, Any]:
     cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
     passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
     res = db.restore_backup(cfg.backups_dir / Path(req.backup_name).name, cfg=cfg, passphrase=passphrase)
     if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("error", "Не удалось восстановить бэкап"))
+        raise HTTPException(status_code=400, detail=res.get("error", i18n_t("backup_restore_failed", loc)))
     log_event(cfg.logs_dir, "web_ui", "backup_restored", {"backup": Path(req.backup_name).name})
     return res
 
@@ -530,6 +579,7 @@ def api_upload_preflight(req: UploadPreflightRequest) -> dict[str, Any]:
 
 @app.post("/api/upload")
 async def api_upload(
+    request: Request,
     file: UploadFile = File(...),
     topic: str = Form(default=""),
     relative_path: str = Form(default=""),
@@ -538,6 +588,7 @@ async def api_upload(
     _ = privacy_level
     cfg_rt = HarnessConfig.load()
     cfg_rt.ensure_directories()
+    loc = _req_locale(request, cfg_rt)
     if cfg_rt.encrypt_vault:
         refresh_active_vault_session(cfg_rt)
 
@@ -547,7 +598,12 @@ async def api_upload(
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Неподдерживаемый формат файла: {ext or '(без расширения)'}. Допустимые форматы: {', '.join(sorted(SUPPORTED_EXTENSIONS))}",
+            detail=i18n_t(
+                "unsupported_format",
+                loc,
+                ext=ext or "(no ext)",
+                allowed=", ".join(sorted(SUPPORTED_EXTENSIONS)),
+            ),
         )
     staging_dir = cfg.inbox_dir / ".uploading"
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -618,9 +674,13 @@ def api_export_obsidian(
 
 
 @app.get("/api/folders")
-def api_list_folders() -> list[dict[str, Any]]:
-    _, db, _ = _runtime()
-    return db.list_folders_tree()
+def api_list_folders(request: Request, lang: str | None = Query(default=None)) -> list[dict[str, Any]]:
+    cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg, lang)
+    tree = db.list_folders_tree()
+    for node in tree:
+        node["display_name"] = topic_display_name(node["path"], loc)
+    return tree
 
 
 @app.post("/api/folders")
@@ -633,21 +693,23 @@ def api_create_folder(req: FolderCreateRequest) -> dict[str, Any]:
 
 
 @app.patch("/api/folders")
-def api_rename_folder(req: FolderRenameRequest) -> dict[str, Any]:
+def api_rename_folder(req: FolderRenameRequest, request: Request) -> dict[str, Any]:
     cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
     res = db.rename_folder(req.old_path, req.new_path, cfg=cfg, actor="web_ui_user")
     if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("error", "Не удалось переименовать папку"))
+        raise HTTPException(status_code=400, detail=res.get("error", i18n_t("folder_rename_failed", loc)))
     _seal(cfg)
     return res
 
 
 @app.delete("/api/folders")
-def api_delete_folder(path: str = Query(...), move_docs_to: str = Query(default="")) -> dict[str, Any]:
+def api_delete_folder(request: Request, path: str = Query(...), move_docs_to: str = Query(default="")) -> dict[str, Any]:
     cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
     res = db.delete_folder(path, cfg=cfg, move_docs_to=move_docs_to or None, actor="web_ui_user")
     if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("error", "Не удалось удалить папку"))
+        raise HTTPException(status_code=400, detail=res.get("error", i18n_t("folder_delete_failed", loc)))
     _seal(cfg)
     return res
 
@@ -743,34 +805,36 @@ def api_document_detail(doc_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/documents/{doc_id}/open-native")
-def api_document_open_native(doc_id: str, prefer: str = Query(default="archive")) -> dict[str, Any]:
+def api_document_open_native(doc_id: str, request: Request, prefer: str = Query(default="archive")) -> dict[str, Any]:
     cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
     passport = db.get_document_passport(doc_id)
     if not passport:
-        raise HTTPException(status_code=404, detail="Document not found")
+        raise HTTPException(status_code=404, detail=i18n_t("doc_not_found", loc))
     target = resolve_safe_user_file(cfg, passport, prefer=prefer)
     if target is None:
-        raise HTTPException(status_code=404, detail="Файл не найден на диске")
+        raise HTTPException(status_code=404, detail=i18n_t("file_not_found_disk", loc))
     try:
         open_file_natively(target)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Не удалось открыть файл в системе: {exc}") from exc
+        raise HTTPException(status_code=500, detail=i18n_t("open_native_failed", loc, error=str(exc))) from exc
     return {"ok": True, "path": str(target), "filename": target.name}
 
 
 @app.post("/api/documents/{doc_id}/reveal")
-def api_document_reveal(doc_id: str, prefer: str = Query(default="archive")) -> dict[str, Any]:
+def api_document_reveal(doc_id: str, request: Request, prefer: str = Query(default="archive")) -> dict[str, Any]:
     cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
     passport = db.get_document_passport(doc_id)
     if not passport:
-        raise HTTPException(status_code=404, detail="Document not found")
+        raise HTTPException(status_code=404, detail=i18n_t("doc_not_found", loc))
     target = resolve_safe_user_file(cfg, passport, prefer=prefer)
     if target is None:
-        raise HTTPException(status_code=404, detail="Файл не найден на диске")
+        raise HTTPException(status_code=404, detail=i18n_t("file_not_found_disk", loc))
     try:
         reveal_file_in_os(target)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Не удалось показать файл в проводнике: {exc}") from exc
+        raise HTTPException(status_code=500, detail=i18n_t("reveal_failed", loc, error=str(exc))) from exc
     return {"ok": True, "path": str(target), "filename": target.name}
 
 
@@ -870,7 +934,15 @@ def api_documents_download_zip(req: DownloadZipRequest) -> StreamingResponse:
     )
 
 
-def _apply_ui_metadata_update(cfg: HarnessConfig, db: HarnessDB, doc_id: str, req: MetadataUpdateRequest) -> dict[str, Any]:
+def _apply_ui_metadata_update(
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    doc_id: str,
+    req: MetadataUpdateRequest,
+    *,
+    defer_obsidian: bool = False,
+    defer_seal: bool = False,
+) -> dict[str, Any]:
     passport = db.get_document_passport(doc_id)
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -915,13 +987,96 @@ def _apply_ui_metadata_update(cfg: HarnessConfig, db: HarnessDB, doc_id: str, re
         new_filename=new_filename,
         locked_fields=locked or None,
     )
-    if ok and cfg.auto_export_obsidian:
+    if ok and cfg.auto_export_obsidian and not defer_obsidian:
         try:
             run_export_obsidian_vault(cfg, db, export_plain=False)
         except Exception:
             pass
-    _seal(cfg)
+    if not defer_seal:
+        _seal(cfg)
     return {"ok": ok, "doc_id": doc_id, "topic": target_topic, "archive_path": new_rel_archive or passport["archive_path"]}
+
+
+@app.post("/api/documents/bulk-action")
+def api_documents_bulk_action(req: BulkDocActionRequest, request: Request) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
+    clean_ids = list(dict.fromkeys(str(d).strip() for d in req.doc_ids if str(d).strip()))
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail=i18n_t("bulk_empty_ids", loc))
+
+    action = (req.action or "").strip().lower()
+    if action == "delete":
+        res = db.delete_documents(
+            clean_ids,
+            cfg=cfg,
+            delete_archive_files=bool(req.delete_archive_files),
+            delete_original_files=bool(req.delete_original_files),
+            actor="web_ui_user",
+        )
+        if res.get("deleted_count", 0) > 0 and cfg.auto_export_obsidian:
+            try:
+                run_export_obsidian_vault(cfg, db, export_plain=False)
+            except Exception:
+                pass
+        _seal(cfg)
+        log_event(cfg.logs_dir, "web_ui", "bulk_delete", {"count": res.get("deleted_count", 0)})
+        return {"ok": True, "action": "delete", **res}
+
+    if action == "move":
+        if not req.topic.strip():
+            raise HTTPException(status_code=400, detail=i18n_t("bulk_topic_required", loc))
+        moved = 0
+        target_topic = cfg.ensure_topic_registered(req.topic.strip())
+        for did in clean_ids:
+            try:
+                upd = _apply_ui_metadata_update(
+                    cfg,
+                    db,
+                    did,
+                    MetadataUpdateRequest(topic=target_topic, lock_edited_fields=True),
+                    defer_obsidian=True,
+                    defer_seal=True,
+                )
+                if upd.get("ok"):
+                    moved += 1
+            except HTTPException:
+                continue
+        if moved > 0 and cfg.auto_export_obsidian:
+            try:
+                run_export_obsidian_vault(cfg, db, export_plain=False)
+            except Exception:
+                pass
+        _seal(cfg)
+        log_event(cfg.logs_dir, "web_ui", "bulk_move", {"count": moved, "topic": target_topic})
+        return {"ok": True, "action": "move", "updated_count": moved, "topic": target_topic}
+
+    if action == "recheck":
+        updated = 0
+        reason = (req.reason or "Bulk recheck requested from Web UI").strip()
+        for did in clean_ids:
+            r = db.request_recheck(doc_id=did, reason=reason, actor="web_ui_user")
+            updated += int(r.get("flagged_count") or r.get("updated") or 0)
+        _seal(cfg)
+        log_event(cfg.logs_dir, "web_ui", "bulk_recheck", {"count": updated})
+        return {"ok": True, "action": "recheck", "updated_count": updated}
+
+    if action == "mark_verified":
+        updated = 0
+        for did in clean_ids:
+            if db.update_document_analysis(
+                doc_id=did,
+                quality_tier="high:manual_verified",
+                quality_warning="",
+                analysis_status="verified_agent",
+                actor="web_ui_user",
+            ):
+                updated += 1
+        _seal(cfg)
+        log_event(cfg.logs_dir, "web_ui", "bulk_verify", {"count": updated})
+        return {"ok": True, "action": "mark_verified", "updated_count": updated}
+
+    raise HTTPException(status_code=400, detail=i18n_t("bulk_unknown_action", loc, action=action))
 
 
 @app.post("/api/documents/{doc_id}/metadata")
@@ -1267,8 +1422,9 @@ def _read_or_preview_mcp_config(cfg: HarnessConfig, out_dir: Path, filename: str
 
 
 @app.get("/api/connect-info")
-def api_connect_info() -> dict[str, Any]:
+def api_connect_info(request: Request, lang: str | None = Query(default=None)) -> dict[str, Any]:
     cfg = HarnessConfig.load()
+    loc = _req_locale(request, cfg, lang)
     import setup as harness_setup
 
     out_dir = cfg.mcp_configs_dir
@@ -1297,7 +1453,7 @@ def api_connect_info() -> dict[str, Any]:
             str(cfg.root_dir / ".vscode" / "mcp.json"),
         ],
         "encrypt_vault": bool(cfg.encrypt_vault),
-        "mcp_data_notice": "Внешний AI-агент получает доступ ко всему разблокированному архиву; облачная модель передаёт ответы своему провайдеру.",
+        "mcp_data_notice": i18n_t("mcp_data_notice", loc),
         "registered_clients": registered_clients,
         "agent_prompt": (out_dir / "PASTE_TO_AGENT_PROMPT.txt").read_text(encoding="utf-8") if (out_dir / "PASTE_TO_AGENT_PROMPT.txt").is_file() else f"Подключи DocVault ({cfg.root_dir}) и вызови get_harness_status().",
         "antigravity_json": _read_or_preview_mcp_config(cfg, out_dir, "antigravity_mcp.json", lambda: {"mcpServers": {"portable-doc-harness": base_entry}}),
@@ -1785,23 +1941,150 @@ def api_delete_notebook(notebook_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/system/update-check")
-def api_system_update_check(fetch: int = Query(default=0)) -> dict[str, Any]:
+def api_system_update_check(request: Request, fetch: int = Query(default=0), lang: str | None = Query(default=None)) -> dict[str, Any]:
     cfg = HarnessConfig.load()
     cfg.ensure_directories()
+    loc = _req_locale(request, cfg, lang)
     import setup as harness_setup
 
-    return harness_setup.check_github_updates(cfg, fetch=bool(fetch))
+    return harness_setup.check_github_updates(cfg, fetch=bool(fetch), locale=loc)
 
 
 @app.post("/api/system/update-apply")
-def api_system_update_apply() -> dict[str, Any]:
+def api_system_update_apply(request: Request) -> dict[str, Any]:
     cfg = HarnessConfig.load()
     cfg.ensure_directories()
+    loc = _req_locale(request, cfg)
     import setup as harness_setup
 
-    res = harness_setup.apply_safe_github_update(cfg)
+    res = harness_setup.apply_safe_github_update(cfg, locale=loc)
     log_event(cfg.logs_dir, "web_ui", "system_update_apply", {"ok": res.get("ok"), "updated": res.get("updated")})
     return res
+
+
+@app.patch("/api/system/preferences")
+def api_system_preferences(req: SystemPreferencesRequest, request: Request) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    saved_lang = cfg.set_ui_language(req.language)
+    cfg.ensure_directories()
+    loc = _req_locale(request, cfg, None if saved_lang == "auto" else saved_lang)
+    log_event(cfg.logs_dir, "web_ui", "preferences_updated", {"language": saved_lang})
+    return {
+        "ok": True,
+        "ui_language": saved_lang,
+        "effective_language": loc,
+        "supported_locales": list_supported_locales(),
+    }
+
+
+@app.post("/api/system/reset-vault")
+def api_system_reset_vault(req: ResetVaultRequest, request: Request) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    loc = _req_locale(request, cfg)
+    if (req.confirm or "").strip().upper() != "RESET DOCVAULT":
+        raise HTTPException(status_code=400, detail=i18n_t("reset_invalid_confirm", loc))
+    backup_path = ""
+    if req.create_backup_first:
+        bak = api_backup()
+        backup_path = str(bak.get("backup_path") or "")
+    res = db.reset_all_vault_data(cfg, actor="web_ui_user")
+    _seal(cfg)
+    log_event(cfg.logs_dir, "web_ui", "vault_reset", {"previous_documents": res.get("previous_documents", 0)})
+    return {**res, "backup_path": backup_path}
+
+
+@app.get("/api/watched-folders")
+def api_list_watched_folders(request: Request) -> list[dict[str, Any]]:
+    cfg = HarnessConfig.load()
+    loc = _req_locale(request, cfg)
+    out: list[dict[str, Any]] = []
+    for r in cfg.watched_folders:
+        resolved, err = validate_watched_folder_path(str(r["path"]), cfg, locale=loc)
+        out.append(
+            {
+                **r,
+                "exists": resolved is not None and resolved.is_dir(),
+                "error": err or "",
+            }
+        )
+    return out
+
+
+@app.post("/api/watched-folders")
+def api_add_watched_folder(req: WatchedFolderCreateRequest, request: Request) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    loc = _req_locale(request, cfg)
+    resolved, err = validate_watched_folder_path(req.path, cfg, locale=loc)
+    if err or resolved is None:
+        raise HTTPException(status_code=400, detail=err or "Invalid folder path")
+
+    target_topic = ""
+    if req.target_topic.strip():
+        target_topic = cfg.ensure_topic_registered(req.target_topic.strip())
+
+    rules = cfg.watched_folders
+    for existing in rules:
+        try:
+            if Path(existing["path"]).expanduser().resolve() == resolved:
+                return {"ok": True, "already_exists": True, "rule": existing}
+        except Exception:
+            continue
+
+    new_rule = {
+        "id": uuid.uuid4().hex[:10],
+        "path": str(resolved),
+        "target_topic": target_topic,
+        "mode": "move" if str(req.mode).lower() == "move" else "copy",
+        "recursive": bool(req.recursive),
+        "enabled": True,
+    }
+    rules.append(new_rule)
+    saved = cfg.save_watched_folders(rules)
+    sync_res = sync_watched_folders(cfg, rule_id=new_rule["id"], locale=loc) if req.sync_now else None
+    log_event(cfg.logs_dir, "web_ui", "watched_folder_added", {"path": str(resolved), "mode": new_rule["mode"]})
+    return {"ok": True, "rule": new_rule, "rules": saved, "sync": sync_res}
+
+
+@app.patch("/api/watched-folders/{rule_id}")
+def api_update_watched_folder(rule_id: str, req: WatchedFolderUpdateRequest, request: Request) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    loc = _req_locale(request, cfg)
+    rules = cfg.watched_folders
+    target = next((r for r in rules if r["id"] == rule_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=i18n_t("watched_not_found", loc))
+    if req.target_topic is not None:
+        target["target_topic"] = cfg.ensure_topic_registered(req.target_topic) if req.target_topic.strip() else ""
+    if req.mode is not None:
+        target["mode"] = "move" if str(req.mode).lower() == "move" else "copy"
+    if req.recursive is not None:
+        target["recursive"] = bool(req.recursive)
+    if req.enabled is not None:
+        target["enabled"] = bool(req.enabled)
+    cfg.save_watched_folders(rules)
+    return {"ok": True, "rule": target}
+
+
+@app.delete("/api/watched-folders/{rule_id}")
+def api_delete_watched_folder(rule_id: str, request: Request) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    loc = _req_locale(request, cfg)
+    rules = cfg.watched_folders
+    filtered = [r for r in rules if r["id"] != rule_id]
+    if len(filtered) == len(rules):
+        raise HTTPException(status_code=404, detail=i18n_t("watched_not_found", loc))
+    cfg.save_watched_folders(filtered)
+    return {"ok": True, "deleted": rule_id}
+
+
+@app.post("/api/watched-folders/sync")
+def api_sync_watched_folders(request: Request, rule_id: str | None = Query(default=None)) -> dict[str, Any]:
+    cfg = HarnessConfig.load()
+    cfg.ensure_directories()
+    loc = _req_locale(request, cfg)
+    if cfg.encrypt_vault:
+        refresh_active_vault_session(cfg)
+    return sync_watched_folders(cfg, rule_id=rule_id or None, locale=loc)
 
 
 @app.post("/api/system/reanalyze")

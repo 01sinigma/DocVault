@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiPost, apiUpload } from '../api';
+import { useI18n } from '../i18n';
 import type { FolderNode, RejectedUploadFile, StagedUploadFile, UploadPreflightResult } from '../types';
 import {
   collectFileList,
@@ -57,6 +58,7 @@ export function UploadStageModal({
   onCompleted,
   notify,
 }: Props) {
+  const { t, topicLabel } = useI18n();
   const [items, setItems] = useState<StagedUploadFile[]>([]);
   const [rejectedItems, setRejectedItems] = useState<RejectedUploadFile[]>([]);
   const [ignoredSystemCount, setIgnoredSystemCount] = useState(0);
@@ -75,7 +77,7 @@ export function UploadStageModal({
 
   function appendRawItems(rawItems: RawUploadItem[]) {
     if (!rawItems || rawItems.length === 0) return;
-    const { accepted, rejected, ignoredSystemCount: sysIgnored } = partitionUploadItems(rawItems, supportedExtensions);
+    const { accepted, rejected, ignoredSystemCount: sysIgnored } = partitionUploadItems(rawItems, supportedExtensions, t);
     if (sysIgnored > 0) {
       setIgnoredSystemCount((prev) => prev + sysIgnored);
     }
@@ -106,7 +108,6 @@ export function UploadStageModal({
     }
   }
 
-  // Receive initial & subsequent dropped / pasted batches cleanly (once per batch.id)
   useEffect(() => {
     if (!incomingBatch || incomingBatch.id === lastBatchIdRef.current) return;
     lastBatchIdRef.current = incomingBatch.id;
@@ -124,7 +125,6 @@ export function UploadStageModal({
     [items],
   );
 
-  // Positional preflight check for newly added items (works reliably even with same filename in subfolders)
   useEffect(() => {
     if (!unpreflightedKey) return;
     let cancelled = false;
@@ -200,29 +200,30 @@ export function UploadStageModal({
 
     for (const item of queue) {
       setItems((prev) =>
-        prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'uploading', message: 'Парсинг и индексация...' } : x)),
+        prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'uploading', message: t('uploadStatusIndexing') } : x)),
       );
       try {
         const res = await apiUpload(item.file, effectiveTopic, item.relativePath);
         const st = String(res.status || '');
         if (st === 'duplicate') {
           setItems((prev) =>
-            prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'duplicate', message: 'Дубликат уже в архиве' } : x)),
+            prev.map((x) => (x.id === item.id ? { ...x, uploadStatus: 'duplicate', message: t('uploadStatusDuplicate') } : x)),
           );
         } else if (st === 'skipped' || st === 'blocked') {
           skippedCount += 1;
           setItems((prev) =>
             prev.map((x) =>
-              x.id === item.id ? { ...x, uploadStatus: 'error', message: `Пропущено: ${String(res.reason || st)}` } : x,
+              x.id === item.id ? { ...x, uploadStatus: 'error', message: t('uploadStatusSkipped', { reason: String(res.reason || st) }) } : x,
             ),
           );
         } else {
           okCount += 1;
           if (typeof res.doc_id === 'string') lastDocId = res.doc_id;
+          const dstLabel = topicLabel(String(res.topic || effectiveTopic || '')) || t('autoDetectTopic');
           setItems((prev) =>
             prev.map((x) =>
               x.id === item.id
-                ? { ...x, uploadStatus: 'done', message: `Добавлено в ${String(res.topic || effectiveTopic || 'авто')}` }
+                ? { ...x, uploadStatus: 'done', message: t('uploadStatusAdded', { topic: dstLabel }) }
                 : x,
             ),
           );
@@ -236,7 +237,7 @@ export function UploadStageModal({
 
     setUploading(false);
     await onCompleted(okCount, lastDocId);
-    notify(`Обработано файлов: ${okCount} из ${queue.length}`, okCount > 0 ? 'ok' : 'info');
+    notify(t('uploadCompletedNotify', { ok: okCount, total: queue.length }), okCount > 0 ? 'ok' : 'info');
     if (skippedCount === 0) {
       onClose();
     }
@@ -252,20 +253,19 @@ export function UploadStageModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Предпросмотр и подтверждение загрузки в DocVault"
+        aria-label={t('uploadModalAria')}
         className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        {/* Header */}
         <div className="flex items-center justify-between border-b px-5 py-3.5" style={{ borderColor: 'var(--border)' }}>
           <div className="flex items-center gap-2.5">
             <FileUp className="h-5 w-5" style={{ color: 'var(--accent)' }} />
             <div>
               <h2 className="text-sm font-semibold">
-                Предпросмотр перед сканированием ({items.length} файл. · {formatBytes(totalBytes)})
+                {t('uploadModalTitle', { count: items.length, size: formatBytes(totalBytes) })}
               </h2>
               <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Файлы в data/archive/ и data/originals/ открыты для ОС; индекс и текст шифруются AES-256-GCM
+                {t('uploadModalSub')}
               </p>
             </div>
           </div>
@@ -274,13 +274,12 @@ export function UploadStageModal({
             disabled={uploading}
             onClick={onClose}
             className="rounded-md p-1.5 hover:bg-black/10 disabled:opacity-40"
-            aria-label="Закрыть"
+            aria-label={t('closeBtnAria')}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Interactive Drag & Drop + Multi-File / Folder Picker Zone */}
         <div
           onDragEnter={(e) => {
             if (e.dataTransfer?.types?.includes('Files')) setDropHover(true);
@@ -303,12 +302,12 @@ export function UploadStageModal({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2 text-xs font-semibold">
                 <Upload className="h-4 w-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                <span>Перетащите сюда ещё файлы или целые папки с документами (или Ctrl+V)</span>
+                <span>{t('uploadDropMore')}</span>
               </div>
               <div className="mt-1 flex flex-wrap gap-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
                 {SUPPORTED_FORMAT_GROUPS.map((g) => (
-                  <span key={g.label} className="rounded px-1.5 py-0.5" style={{ background: 'var(--surface)' }}>
-                    <strong>{g.label}:</strong> {g.exts.join(', ')}
+                  <span key={g.labelKey} className="rounded px-1.5 py-0.5" style={{ background: 'var(--surface)' }}>
+                    <strong>{t(g.labelKey)}:</strong> {g.exts.join(', ')}
                   </span>
                 ))}
               </div>
@@ -345,7 +344,7 @@ export function UploadStageModal({
                 style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
               >
                 <FilePlus2 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                Выбрать файлы
+                {t('selectFilesBtn')}
               </button>
               <button
                 type="button"
@@ -355,22 +354,21 @@ export function UploadStageModal({
                 style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
               >
                 <FolderPlus className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                Выбрать папку
+                {t('selectFolderBtn')}
               </button>
             </div>
           </div>
         </div>
 
-        {/* Folder Target */}
         <div className="mt-3 border-y px-5 py-2.5" style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="text-xs font-medium">Целевая папка:</label>
+            <label className="text-xs font-medium">{t('targetFolderLabel')}</label>
             <input
               type="text"
               value={customSubfolder}
               onChange={(e) => setCustomSubfolder(e.target.value)}
               disabled={uploading}
-              placeholder={targetTopic || 'Автоопределение по содержимому (или введите Письма/Jobcenter)'}
+              placeholder={targetTopic ? topicLabel(targetTopic) : t('targetFolderPlaceholder')}
               className="min-w-56 flex-1 rounded-md border px-2.5 py-1.5 text-xs outline-none"
               style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
             />
@@ -382,7 +380,7 @@ export function UploadStageModal({
               style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
             >
               <FolderInput className="h-3.5 w-3.5" />
-              Дерево ({folders.length})
+              {t('folderTreeBtn', { count: folders.length })}
             </button>
           </div>
           {showFolderTree && (
@@ -399,21 +397,20 @@ export function UploadStageModal({
             </div>
           )}
 
-          {/* Manifest summary pills */}
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
             <span className="rounded px-2 py-0.5 font-medium" style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}>
-              К загрузке: {items.length}
+              {t('manifestToUpload', { count: items.length })}
             </span>
             {newCount > 0 && (
               <span className="rounded px-2 py-0.5" style={{ background: 'var(--surface)', color: 'var(--text-muted)' }}>
-                Новых: {newCount}
+                {t('manifestNew', { count: newCount })}
               </span>
             )}
             {dupCount > 0 && (
               <>
                 <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium" style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}>
                   <AlertTriangle className="h-3 w-3" />
-                  Дубликаты: {dupCount}
+                  {t('manifestDuplicates', { count: dupCount })}
                 </span>
                 {!uploading && (
                   <button
@@ -422,7 +419,7 @@ export function UploadStageModal({
                     className="underline"
                     style={{ color: 'var(--accent)' }}
                   >
-                    Убрать дубликаты
+                    {t('manifestRemoveDuplicates')}
                   </button>
                 )}
               </>
@@ -430,31 +427,30 @@ export function UploadStageModal({
             {rejectedItems.length > 0 && (
               <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
                 <Ban className="h-3 w-3" />
-                Пропущено форматов: {rejectedItems.length}
+                {t('manifestSkippedFormats', { count: rejectedItems.length })}
               </span>
             )}
             {ignoredSystemCount > 0 && (
               <span style={{ color: 'var(--text-muted)' }}>
-                Служебных файлов скрыто: {ignoredSystemCount}
+                {t('manifestIgnoredSys', { count: ignoredSystemCount })}
               </span>
             )}
           </div>
         </div>
 
-        {/* Rejected Unsupported Files Warning Box */}
         {rejectedItems.length > 0 && (
           <div className="mx-5 mt-3 rounded-lg border p-3 text-xs" style={{ borderColor: 'var(--danger)', background: 'var(--danger-bg)' }}>
             <div className="mb-1.5 flex items-center justify-between font-semibold" style={{ color: 'var(--danger)' }}>
               <span className="flex items-center gap-1.5">
                 <Ban className="h-3.5 w-3.5" />
-                Неподдерживаемые форматы не будут загружены ({rejectedItems.length})
+                {t('unsupportedFilesHeader', { count: rejectedItems.length })}
               </span>
               <button
                 type="button"
                 onClick={() => setRejectedItems([])}
                 className="text-[11px] underline"
               >
-                Скрыть список
+                {t('hideList')}
               </button>
             </div>
             <div className="max-h-24 space-y-1 overflow-auto text-[11px]">
@@ -472,11 +468,14 @@ export function UploadStageModal({
           </div>
         )}
 
-        {/* Accepted File Manifest List */}
         <div className="flex-1 space-y-1.5 overflow-auto px-5 py-3">
           {items.map((item) => {
             const ext = getFileExtension(item.file.name).replace(/^\./, '').toUpperCase() || 'FILE';
-            const destPreview = computeTargetPreviewPath(effectiveTopic, item.relativePath);
+            const destPreview = computeTargetPreviewPath(
+              effectiveTopic ? topicLabel(effectiveTopic) : '',
+              item.relativePath,
+              t('autoDetectTopic'),
+            );
             return (
               <div
                 key={item.id}
@@ -501,18 +500,21 @@ export function UploadStageModal({
                   </div>
                   {item.relativePath !== item.file.name && (
                     <div className="mt-0.5 truncate text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      Путь: {item.relativePath}
+                      {t('manifestPathPrefix', { path: item.relativePath })}
                     </div>
                   )}
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]">
                     {item.preflight?.status === 'exact_duplicate' && (
                       <span style={{ color: 'var(--warn)' }}>
-                        Точный дубликат «{item.preflight.duplicate_filename}» ({item.preflight.duplicate_topic})
+                        {t('exactDuplicateText', {
+                          name: item.preflight.duplicate_filename || '',
+                          topic: topicLabel(item.preflight.duplicate_topic || ''),
+                        })}
                       </span>
                     )}
                     {item.preflight?.status === 'name_match' && (
                       <span style={{ color: 'var(--text-muted)' }}>
-                        Похожее имя в «{item.preflight.duplicate_topic}»
+                        {t('nameMatchText', { topic: topicLabel(item.preflight.duplicate_topic || '') })}
                       </span>
                     )}
                     {item.message && (
@@ -530,7 +532,7 @@ export function UploadStageModal({
                   {!uploading && (item.uploadStatus === 'pending' || item.uploadStatus === 'error') && (
                     <button
                       type="button"
-                      aria-label={`Удалить ${item.file.name} из очереди`}
+                      aria-label={t('removeFromQueueAria', { name: item.file.name })}
                       onClick={() => setItems((prev) => prev.filter((x) => x.id !== item.id))}
                       className="rounded p-1 hover:bg-black/10"
                       style={{ color: 'var(--text-muted)' }}
@@ -545,23 +547,20 @@ export function UploadStageModal({
 
           {items.length === 0 && (
             <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              {rejectedItems.length > 0
-                ? 'Подходящих файлов для сканирования нет. Перетащите или выберите файлы в поддерживаемых форматах.'
-                : 'Перетащите файлы или целые папки в область выше, либо выберите их кнопками «Выбрать файлы» / «Выбрать папку».'}
+              {rejectedItems.length > 0 ? t('uploadEmptyRejected') : t('uploadEmptyHint')}
             </div>
           )}
         </div>
 
-        {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3" style={{ borderColor: 'var(--border)' }}>
           <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            {preflightBusy ? 'Проверка дубликатов...' : `Всего к анализу: ${pendingQueueCount} файл.`}
+            {preflightBusy ? t('checkingDuplicates') : t('totalToAnalyze', { count: pendingQueueCount })}
           </div>
 
           <div className="flex items-center gap-2">
             {uploading && (
               <span className="text-xs font-medium" style={{ color: 'var(--accent)' }}>
-                Сканирование {doneCount} / {items.length}...
+                {t('scanningProgress', { done: doneCount, total: items.length })}
               </span>
             )}
             <button
@@ -571,7 +570,7 @@ export function UploadStageModal({
               className="rounded-lg border px-3.5 py-1.5 text-xs font-medium disabled:opacity-40"
               style={{ borderColor: 'var(--border)' }}
             >
-              Отмена
+              {t('cancelBtn')}
             </button>
             <button
               type="button"
@@ -581,7 +580,7 @@ export function UploadStageModal({
               style={{ background: 'var(--accent)' }}
             >
               <Upload className="h-3.5 w-3.5" />
-              {uploading ? 'Сканирование и индексация...' : `Подтвердить и просканировать (${pendingQueueCount})`}
+              {uploading ? t('scanningBtnBusy') : t('confirmScanBtn', { count: pendingQueueCount })}
             </button>
           </div>
         </div>

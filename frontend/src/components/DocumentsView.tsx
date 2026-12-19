@@ -22,10 +22,12 @@ import {
   Sparkles,
   Table2,
   Tag,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { apiDownloadZip, apiGet, apiOpenNative, apiPatch, apiPost, apiRevealInOs } from '../api';
+import { useI18n } from '../i18n';
 import type {
   DocDetail,
   DocInnerTab,
@@ -58,21 +60,6 @@ interface Props {
   notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
 
-const ENTITY_TYPE_LABELS: Record<string, string> = {
-  date: 'Даты',
-  email: 'Email-адреса',
-  phone: 'Телефоны',
-  inn: 'ИНН',
-  kpp: 'КПП',
-  ogrn: 'ОГРН',
-  iban: 'IBAN / Счета',
-  amount: 'Суммы и валюты',
-  doc_number: 'Номера документов',
-  url: 'Ссылки / URL',
-  organization: 'Организации',
-  person: 'Персоны',
-};
-
 export function DocumentsView({
   docs,
   folders,
@@ -90,6 +77,7 @@ export function DocumentsView({
   onRefresh,
   notify,
 }: Props) {
+  const { t, topicLabel, entityLabel, formatNumber } = useI18n();
   const [searchQ, setSearchQ] = useState('');
   const [reviewFilter, setReviewFilter] = useState<'all' | 'pending' | 'verified' | 'recheck'>('all');
   const [detail, setDetail] = useState<DocDetail | null>(null);
@@ -102,10 +90,8 @@ export function DocumentsView({
   const inlineFileInputRef = useRef<HTMLInputElement>(null);
   const inlineFolderInputRef = useRef<HTMLInputElement>(null);
 
-  // Folder create / rename modal
   const [folderModal, setFolderModal] = useState<{ mode: 'create' | 'rename'; path: string; input: string } | null>(null);
 
-  // Move / Metadata modal
   const [moveModal, setMoveModal] = useState<{
     docId: string;
     filename: string;
@@ -114,12 +100,24 @@ export function DocumentsView({
     docDate: string;
   } | null>(null);
 
-  // Tag add form
+  // Bulk selection state & modals
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkMoveTopic, setBulkMoveTopic] = useState('');
+  const [bulkMoveModalOpen, setBulkMoveModalOpen] = useState(false);
+  const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
+  const [bulkDeleteOriginals, setBulkDeleteOriginals] = useState(false);
+
   const [newTagType, setNewTagType] = useState('doc_number');
   const [newTagVal, setNewTagVal] = useState('');
   const [zipBusy, setZipBusy] = useState(false);
 
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    const valid = new Set(docs.map((d) => d.doc_id));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [docs]);
 
   const filteredDocs = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
@@ -133,12 +131,12 @@ export function DocumentsView({
       if (reviewFilter === 'verified' && ast !== 'verified_agent') return false;
       if (reviewFilter === 'recheck' && ast !== 'needs_recheck' && !d.recheck_requested) return false;
       if (q) {
-        const hay = `${d.filename} ${d.original_filename || ''} ${d.topic} ${d.summary}`.toLowerCase();
+        const hay = `${d.filename} ${d.original_filename || ''} ${d.topic} ${topicLabel(d.topic)} ${d.summary}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [docs, activeFolderPath, reviewFilter, searchQ]);
+  }, [docs, activeFolderPath, reviewFilter, searchQ, topicLabel]);
 
   const effectiveDocId = useMemo(() => {
     if (selectedDocId && docs.some((d) => d.doc_id === selectedDocId)) return selectedDocId;
@@ -192,10 +190,25 @@ export function DocumentsView({
     }, 80);
   }
 
+  function toggleDocSelected(docId: string) {
+    setSelectedIds((prev) => (prev.includes(docId) ? prev.filter((x) => x !== docId) : [...prev, docId]));
+  }
+
+  function toggleSelectAllFiltered() {
+    const fIds = filteredDocs.map((d) => d.doc_id);
+    const allChosen = fIds.length > 0 && fIds.every((id) => selectedIds.includes(id));
+    if (allChosen) {
+      const fSet = new Set(fIds);
+      setSelectedIds((prev) => prev.filter((id) => !fSet.has(id)));
+    } else {
+      setSelectedIds(Array.from(new Set([...selectedIds, ...fIds])));
+    }
+  }
+
   async function handleOpenNative(docId: string, prefer: 'archive' | 'original' = 'archive') {
     try {
       const res = await apiOpenNative(docId, prefer);
-      notify(`Открыт файл: ${res.filename}`, 'ok');
+      notify(t('openFileOk', { name: res.filename }), 'ok');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
     }
@@ -204,7 +217,7 @@ export function DocumentsView({
   async function handleReveal(docId: string, prefer: 'archive' | 'original' = 'archive') {
     try {
       const res = await apiRevealInOs(docId, prefer);
-      notify(`Показан в папке: ${res.filename}`, 'ok');
+      notify(t('showInFolderOk', { name: res.filename }), 'ok');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
     }
@@ -218,11 +231,11 @@ export function DocumentsView({
         const fullPath = folderModal.path ? `${folderModal.path}/${folderModal.input.trim()}` : folderModal.input.trim();
         await apiPost('/api/folders', { path: fullPath });
         onSelectFolder(fullPath);
-        notify(`Папка «${fullPath}» создана`, 'ok');
+        notify(t('folderCreatedOk', { path: topicLabel(fullPath) }), 'ok');
       } else {
         await apiPatch('/api/folders', { old_path: folderModal.path, new_path: folderModal.input.trim() });
         onSelectFolder(folderModal.input.trim());
-        notify('Папка переименована', 'ok');
+        notify(t('folderRenamedOk'), 'ok');
       }
       setFolderModal(null);
       await onRefresh();
@@ -241,7 +254,7 @@ export function DocumentsView({
         doc_date: moveModal.docDate.trim(),
         lock_edited_fields: true,
       });
-      notify('Метаданные и папка сохранены (защищено от перезаписи AI)', 'ok');
+      notify(t('metadataSavedOk'), 'ok');
       const curId = moveModal.docId;
       setMoveModal(null);
       await onRefresh();
@@ -251,16 +264,13 @@ export function DocumentsView({
     }
   }
 
-  async function handleDownloadZip() {
-    if (zipBusy || filteredDocs.length === 0) return;
+  async function handleDownloadZip(targetIds?: string[]) {
+    const ids = targetIds && targetIds.length > 0 ? targetIds : filteredDocs.map((d) => d.doc_id);
+    if (zipBusy || ids.length === 0) return;
     setZipBusy(true);
     try {
-      await apiDownloadZip(
-        filteredDocs.map((d) => d.doc_id),
-        activeFolderPath,
-        true,
-      );
-      notify('ZIP-архив скачан', 'ok');
+      await apiDownloadZip(ids, targetIds ? '' : activeFolderPath, true);
+      notify(t('zipDownloadedOk'), 'ok');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
@@ -268,7 +278,74 @@ export function DocumentsView({
     }
   }
 
-  // Group extracted entities & tags cleanly for the Overview + Tags tabs
+  async function handleBulkRecheck() {
+    if (selectedIds.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiPost<{ updated_count: number }>('/api/documents/bulk-action', {
+        doc_ids: selectedIds,
+        action: 'recheck',
+        reason: 'Bulk recheck requested from Web UI',
+      });
+      notify(t('bulkRecheckNotifyOk', { count: res.updated_count ?? selectedIds.length }), 'ok');
+      await onRefresh();
+      if (effectiveDocId) await loadDetail(effectiveDocId);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleBulkMove(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bulkMoveTopic.trim() || selectedIds.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiPost<{ updated_count: number }>('/api/documents/bulk-action', {
+        doc_ids: selectedIds,
+        action: 'move',
+        topic: bulkMoveTopic.trim(),
+      });
+      setBulkMoveModalOpen(false);
+      setBulkMoveTopic('');
+      setSelectedIds([]);
+      notify(t('bulkMoveNotifyOk', { count: res.updated_count ?? 0 }), 'ok');
+      await onRefresh();
+      if (effectiveDocId) await loadDetail(effectiveDocId);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleBulkDelete(e: React.FormEvent) {
+    e.preventDefault();
+    if (selectedIds.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiPost<{ deleted_count: number }>('/api/documents/bulk-action', {
+        doc_ids: selectedIds,
+        action: 'delete',
+        delete_archive_files: true,
+        delete_original_files: bulkDeleteOriginals,
+      });
+      setBulkDeleteModalOpen(false);
+      setBulkDeleteOriginals(false);
+      setSelectedIds([]);
+      if (detail && selectedIds.includes(detail.doc_id)) {
+        setDetail(null);
+      }
+      notify(t('bulkDeletedOk', { count: res.deleted_count ?? 0 }), 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
   const groupedEntities = useMemo(() => {
     if (!detail?.entities?.length) return [];
     const groups = new Map<string, Array<{ value: string; pages: number[] }>>();
@@ -286,13 +363,13 @@ export function DocumentsView({
     }
     return Array.from(groups.entries()).map(([entityType, items]) => ({
       entityType,
-      label: ENTITY_TYPE_LABELS[entityType] || entityType,
+      label: entityLabel(entityType),
       items: items.map((it) => ({
         value: it.value,
         pages: Array.from(seen.get(`${entityType}::${it.value}`) || []).sort((a, b) => a - b),
       })),
     }));
-  }, [detail?.entities]);
+  }, [detail?.entities, entityLabel]);
 
   const groupedTags = useMemo(() => {
     if (!detail?.tags?.length) return [];
@@ -310,7 +387,7 @@ export function DocumentsView({
     if (!detail?.pages) return [];
     const q = pageSearchQ.trim().toLowerCase();
     if (!q) return detail.pages;
-    return detail.pages.filter((p) => (p.text || '').toLowerCase().includes(q) || `страница ${p.page_num}`.includes(q));
+    return detail.pages.filter((p) => (p.text || '').toLowerCase().includes(q) || String(p.page_num) === q);
   }, [detail?.pages, pageSearchQ]);
 
   const es = detail?.extraction_stats;
@@ -322,9 +399,7 @@ export function DocumentsView({
       .replace(
         /!\[([^\]]*)\]\((?!https?:\/\/|\/api\/|data:)([^)\s]+?\.(?:png|jpe?g|webp|gif|bmp|svg))\)/gi,
         (_m, alt: string, imgPath: string) =>
-          alt?.trim()
-            ? `[Иллюстрация: ${alt.trim()}]`
-            : `[Иллюстрация в оригинале: ${(imgPath || 'image').split('/').pop() || 'image'}]`,
+          alt?.trim() ? `[${alt.trim()}]` : `[${(imgPath || 'image').split('/').pop() || 'image'}]`,
       )
       .trim();
     return cleaned.length > 560 ? `${cleaned.slice(0, 560)}…` : cleaned;
@@ -332,7 +407,7 @@ export function DocumentsView({
 
   return (
     <div className="space-y-4">
-      {/* Top Direct Multi-File / Folder Dropzone Banner */}
+      {/* Top Direct Multi-File / Folder Dropzone */}
       <div
         onDragEnter={(e) => {
           if (e.dataTransfer?.types?.includes('Files')) setDropHover(true);
@@ -355,12 +430,12 @@ export function DocumentsView({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-xs font-semibold">
               <Upload className="h-4 w-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <span>Перетащите сюда сразу много файлов или целые папки с документами (или нажмите Ctrl+V)</span>
+              <span>{t('dropzoneHeadline')}</span>
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              <span>Принимаются только поддерживаемые форматы — перед сканированием откроется перечень:</span>
+              <span>{t('dropzoneSubline')}</span>
               {SUPPORTED_FORMAT_GROUPS.map((g) => (
-                <span key={g.label} className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)' }}>
+                <span key={g.labelKey} className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)' }}>
                   {g.exts.join(' ')}
                 </span>
               ))}
@@ -397,7 +472,7 @@ export function DocumentsView({
               style={{ background: 'var(--accent)' }}
             >
               <FilePlus2 className="h-3.5 w-3.5" />
-              Выбрать файлы
+              {t('selectFilesBtn')}
             </button>
             <button
               type="button"
@@ -406,7 +481,7 @@ export function DocumentsView({
               style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
             >
               <FolderPlus className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-              Выбрать папку
+              {t('selectFolderBtn')}
             </button>
           </div>
         </div>
@@ -420,7 +495,7 @@ export function DocumentsView({
         >
           <span className="flex items-center gap-2 font-medium">
             <AlertCircle className="h-4 w-4 shrink-0" />
-            В карантине {quarantine.length} файл(ов): {quarantine.map((q) => q.filename).join(', ')}
+            {t('quarantineBanner', { count: quarantine.length, files: quarantine.map((q) => q.filename).join(', ') })}
           </span>
           <button
             type="button"
@@ -433,29 +508,29 @@ export function DocumentsView({
             className="rounded-md border px-2.5 py-1 font-medium"
             style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
           >
-            Повторить разбор
+            {t('quarantineRetryBtn')}
           </button>
         </div>
       )}
 
-      {/* 3-pane responsive layout */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[240px_330px_1fr]">
+      {/* 3-pane layout */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[240px_345px_1fr]">
         {/* Pane 1: Nested Folder Tree */}
         <aside
           className="rounded-xl border p-3"
           style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
         >
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-xs font-semibold">Папки архива</span>
+            <span className="text-xs font-semibold">{t('archiveFoldersHeader')}</span>
             <button
               type="button"
               onClick={() => setFolderModal({ mode: 'create', path: activeFolderPath, input: '' })}
               className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium hover:bg-black/5"
               style={{ color: 'var(--accent)' }}
-              title="Создать папку или подпапку"
+              title={t('newFolderBtnTitle')}
             >
               <FolderPlus className="h-3.5 w-3.5" />
-              Новая
+              {t('newFolderBtn')}
             </button>
           </div>
           <div className="max-h-[420px] overflow-auto">
@@ -470,7 +545,7 @@ export function DocumentsView({
           </div>
         </aside>
 
-        {/* Pane 2: Document List */}
+        {/* Pane 2: Document List + Bulk Selection */}
         <section
           className="flex flex-col rounded-xl border"
           style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
@@ -482,7 +557,7 @@ export function DocumentsView({
                 type="text"
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
-                placeholder="Фильтр по названию, описанию..."
+                placeholder={t('filterDocsPlaceholder')}
                 className="w-full rounded-lg border py-1.5 pr-7 pl-8 text-xs outline-none"
                 style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
               />
@@ -500,10 +575,10 @@ export function DocumentsView({
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <div className="flex flex-wrap gap-1 text-[11px]">
                 {([
-                  ['all', 'Все'],
-                  ['pending', 'Ожидают AI'],
-                  ['verified', 'Проверено'],
-                  ['recheck', 'Перепроверить'],
+                  ['all', t('filterAll')],
+                  ['pending', t('filterPending')],
+                  ['verified', t('filterVerified')],
+                  ['recheck', t('filterRecheck')],
                 ] as const).map(([val, lbl]) => (
                   <button
                     key={val}
@@ -519,23 +594,98 @@ export function DocumentsView({
                   </button>
                 ))}
               </div>
-              <button
-                type="button"
-                disabled={zipBusy || filteredDocs.length === 0}
-                onClick={() => void handleDownloadZip()}
-                className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
-                style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
-                title="Скачать текущую выборку одним ZIP-архивом"
-              >
-                <FileArchive className="h-3 w-3" />
-                ZIP ({filteredDocs.length})
-              </button>
+              <div className="flex items-center gap-1">
+                {filteredDocs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={toggleSelectAllFiltered}
+                    className="rounded border px-2 py-1 text-[11px] font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    {t('selectAllFiltered')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={zipBusy || filteredDocs.length === 0}
+                  onClick={() => void handleDownloadZip()}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  title={t('zipFilteredTitle')}
+                >
+                  <FileArchive className="h-3 w-3" />
+                  ZIP ({filteredDocs.length})
+                </button>
+              </div>
             </div>
+
+            {/* Bulk Actions Toolbar */}
+            {selectedIds.length > 0 && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2.5 py-2 text-[11px]"
+                style={{ borderColor: 'var(--accent)', background: 'var(--accent-soft)' }}
+              >
+                <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                  {t('selectedCountBadge', { count: selectedIds.length })}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={bulkBusy || zipBusy}
+                    onClick={() => void handleDownloadZip(selectedIds)}
+                    className="rounded border px-1.5 py-0.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                  >
+                    {t('bulkZipBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => {
+                      setBulkMoveTopic(activeFolderPath || '');
+                      setBulkMoveModalOpen(true);
+                    }}
+                    className="rounded border px-1.5 py-0.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                  >
+                    {t('bulkMoveBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => void handleBulkRecheck()}
+                    className="rounded border px-1.5 py-0.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                  >
+                    {t('bulkRecheckBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => setBulkDeleteModalOpen(true)}
+                    className="inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--danger)' }}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    {t('bulkDeleteBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds([])}
+                    className="px-1 underline"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {t('bulkClearBtn')}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="max-h-[680px] flex-1 divide-y overflow-auto" style={{ borderColor: 'var(--border)' }}>
             {filteredDocs.map((d) => {
               const active = d.doc_id === effectiveDocId;
+              const checked = selectedIds.includes(d.doc_id);
               return (
                 <div
                   key={d.doc_id}
@@ -546,7 +696,7 @@ export function DocumentsView({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') onSelectDoc(d.doc_id, 1);
                   }}
-                  title="Клик — предпросмотр · Двойной клик или кнопка справа — открыть файл на ПК"
+                  title={t('docRowTitle')}
                   className="group cursor-pointer p-3 transition-colors outline-none"
                   style={{
                     background: active ? 'var(--accent-soft)' : 'transparent',
@@ -554,17 +704,25 @@ export function DocumentsView({
                   }}
                 >
                   <div className="flex items-start justify-between gap-2">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleDocSelected(d.doc_id)}
+                      className="mt-1 shrink-0 cursor-pointer"
+                      aria-label={d.filename}
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-xs font-semibold">{d.filename}</div>
                       {d.original_filename && d.original_filename !== d.filename && (
                         <div className="truncate text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                          Исходник: {d.original_filename}
+                          {t('originalNamePrefix', { name: d.original_filename })}
                         </div>
                       )}
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        <span className="truncate">{d.topic}</span>
+                        <span className="truncate">{topicLabel(d.topic)}</span>
                         {d.doc_date && <span>· {d.doc_date}</span>}
-                        <span>· {d.page_count} стр.</span>
+                        <span>· {t('pagesShort', { count: d.page_count })}</span>
                       </div>
                     </div>
 
@@ -576,8 +734,8 @@ export function DocumentsView({
                           void handleOpenNative(d.doc_id, 'archive');
                         }}
                         className="rounded p-1 opacity-85 hover:bg-black/10 hover:opacity-100"
-                        title="Открыть файл на ПК"
-                        aria-label={`Открыть ${d.filename} на ПК`}
+                        title={t('openOnPcTitle')}
+                        aria-label={`${t('openOnPcTitle')}: ${d.filename}`}
                       >
                         <ExternalLink className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
                       </button>
@@ -588,7 +746,7 @@ export function DocumentsView({
                           void handleReveal(d.doc_id, 'archive');
                         }}
                         className="rounded p-1 opacity-70 hover:bg-black/10 hover:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
-                        title="Показать в папке"
+                        title={t('showInFolderTitle')}
                       >
                         <FolderOpen className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
                       </button>
@@ -605,14 +763,14 @@ export function DocumentsView({
                           });
                         }}
                         className="rounded p-1 opacity-70 hover:bg-black/10 hover:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
-                        title="Перенести в другую папку"
+                        title={t('moveDocTitle')}
                       >
                         <FolderInput className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
                       </button>
                     </div>
                   </div>
 
-                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 pl-5">
                     <ReviewStatusBadge
                       analysisStatus={d.analysis_status}
                       qualityTier={d.quality_tier}
@@ -620,7 +778,7 @@ export function DocumentsView({
                     />
                     {!d.is_active && (
                       <span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
-                        Устаревшая версия
+                        {t('supersededBadge')}
                       </span>
                     )}
                   </div>
@@ -630,7 +788,7 @@ export function DocumentsView({
 
             {filteredDocs.length === 0 && (
               <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                <p className="mb-2">Документов по текущему фильтру не найдено.</p>
+                <p className="mb-2">{t('noDocsFilterMatch')}</p>
                 <button
                   type="button"
                   onClick={() => onOpenUpload([])}
@@ -638,7 +796,7 @@ export function DocumentsView({
                   style={{ background: 'var(--accent)' }}
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  Загрузить файлы
+                  {t('uploadFilesBtn')}
                 </button>
               </div>
             )}
@@ -652,39 +810,38 @@ export function DocumentsView({
         >
           {loadingDetail && !detail && (
             <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              Загрузка документа и извлечённых данных...
+              {t('loadingDocDetail')}
             </div>
           )}
 
           {!loadingDetail && !detail && (
             <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              Выберите документ слева или перетащите файлы/папки в окно браузера
+              {t('selectDocEmptyHint')}
             </div>
           )}
 
           {detail && (
             <div className="space-y-4">
-              {/* Header + Primary OS Actions */}
               <div className="space-y-3 border-b pb-4" style={{ borderColor: 'var(--border)' }}>
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <h1
                       onDoubleClick={() => void handleOpenNative(detail.doc_id, 'archive')}
                       className="cursor-pointer break-words text-base font-semibold hover:underline"
-                      title="Двойной клик — открыть файл в системной программе"
+                      title={t('docHeadlineTitle')}
                     >
                       {detail.filename}
                     </h1>
                     {detail.original_filename && detail.original_filename !== detail.filename && (
                       <div className="mt-0.5 break-words text-xs" style={{ color: 'var(--text-muted)' }}>
-                        Оригинальное имя: <strong style={{ color: 'var(--text)' }}>{detail.original_filename}</strong>
+                        {t('origFileLine')} <strong style={{ color: 'var(--text)' }}>{detail.original_filename}</strong>
                       </div>
                     )}
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-                      <span className="font-medium" style={{ color: 'var(--text)' }}>{detail.topic}</span>
-                      {detail.doc_date && <span>· Дата: {detail.doc_date}</span>}
-                      <span>· {detail.page_count} стр.</span>
-                      <span>· {detail.table_count} табл.</span>
+                      <span className="font-medium" style={{ color: 'var(--text)' }}>{topicLabel(detail.topic)}</span>
+                      {detail.doc_date && <span>· {t('dateLabel')} {detail.doc_date}</span>}
+                      <span>· {t('pagesShort', { count: detail.page_count })}</span>
+                      <span>· {t('tablesShort', { count: detail.table_count })}</span>
                       {es && es.file_size_bytes > 0 && <span>· {formatBytes(es.file_size_bytes)}</span>}
                     </div>
                   </div>
@@ -697,26 +854,25 @@ export function DocumentsView({
                       <span
                         className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
                         style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
-                        title={`Поля защищены от перезаписи AI: ${detail.locked_fields.join(', ')}`}
+                        title={t('lockedBadgeTitle', { fields: detail.locked_fields.join(', ') })}
                       >
                         <Lock className="h-3 w-3" />
-                        Защищено ({detail.locked_fields.length})
+                        {t('lockedBadge', { count: detail.locked_fields.length })}
                       </span>
                     )}
                   </div>
                 </div>
 
-                {/* Explicit User Action Buttons for Original / Archived File */}
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <button
                     type="button"
                     onClick={() => void handleOpenNative(detail.doc_id, 'archive')}
                     className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium text-white"
                     style={{ background: 'var(--accent)' }}
-                    title="Открыть файл из data/archive/ в программе ОС по умолчанию"
+                    title={t('openOnPcBtnTitle')}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Открыть на ПК
+                    {t('openOnPcBtn')}
                   </button>
 
                   {es?.original_file_exists && (
@@ -725,10 +881,10 @@ export function DocumentsView({
                       onClick={() => void handleOpenNative(detail.doc_id, 'original')}
                       className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
                       style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
-                      title="Открыть неизменённый файл из data/originals/ в программе ОС"
+                      title={t('openOriginalOnPcBtnTitle')}
                     >
                       <ExternalLink className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                      Оригинал на ПК
+                      {t('openOriginalOnPcBtn')}
                     </button>
                   )}
 
@@ -739,7 +895,7 @@ export function DocumentsView({
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
-                    Показать в папке
+                    {t('showInFolderTitle')}
                   </button>
 
                   {detail.can_preview_in_browser && (
@@ -751,7 +907,7 @@ export function DocumentsView({
                       style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                     >
                       <Eye className="h-3.5 w-3.5" />
-                      В браузере
+                      {t('inBrowserBtn')}
                     </a>
                   )}
 
@@ -761,7 +917,7 @@ export function DocumentsView({
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Скачать оригинал
+                    {t('downloadOriginalBtn')}
                   </a>
 
                   <a
@@ -770,7 +926,7 @@ export function DocumentsView({
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Скачать .md
+                    {t('downloadMdBtn')}
                   </a>
 
                   <button
@@ -788,16 +944,16 @@ export function DocumentsView({
                     style={{ borderColor: 'var(--border)' }}
                   >
                     <Pencil className="h-3.5 w-3.5" />
-                    Папка / Описание
+                    {t('folderSummaryBtn')}
                   </button>
 
                   <button
                     type="button"
                     onClick={async () => {
                       await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/recheck`, {
-                        reason: 'Запрошено пользователем в Web UI',
+                        reason: 'Requested from Web UI',
                       });
-                      notify('Документ добавлен в очередь перепроверки AI', 'ok');
+                      notify(t('recheckQueuedOk'), 'ok');
                       await onRefresh();
                       await loadDetail(detail.doc_id);
                     }}
@@ -805,7 +961,7 @@ export function DocumentsView({
                     style={{ borderColor: 'var(--border)' }}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    Перепроверить AI
+                    {t('recheckAiBtn')}
                   </button>
                 </div>
 
@@ -816,14 +972,13 @@ export function DocumentsView({
                 )}
               </div>
 
-              {/* Inner Subtabs */}
               <div className="flex flex-wrap gap-1 border-b pb-2 text-xs" style={{ borderColor: 'var(--border)' }}>
                 {([
-                  ['overview', 'Что извлечено'],
-                  ['markdown', `Текст и страницы (${detail.pages.length})`],
-                  ['tables', `Таблицы (${detail.tables.length})`],
-                  ['tags', `Теги и сущности (${detail.tags.length + detail.entities.length})`],
-                  ['links', `Связи, память и задачи (${detail.relations.length})`],
+                  ['overview', t('subtabOverview')],
+                  ['markdown', t('subtabMarkdown', { count: detail.pages.length })],
+                  ['tables', t('subtabTables', { count: detail.tables.length })],
+                  ['tags', t('subtabTags', { count: detail.tags.length + detail.entities.length })],
+                  ['links', t('subtabLinks', { count: detail.relations.length })],
                 ] as const).map(([id, label]) => (
                   <button
                     key={id}
@@ -840,10 +995,8 @@ export function DocumentsView({
                 ))}
               </div>
 
-              {/* Tab 1: Structured Extraction Breakdown ("Что извлечено") */}
               {innerTab === 'overview' && (
                 <div className="space-y-4 text-xs">
-                  {/* KPI Cards */}
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
                     <button
                       type="button"
@@ -851,10 +1004,10 @@ export function DocumentsView({
                       className="rounded-lg border p-2.5 text-left transition-colors hover:border-blue-500"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Распарсено</div>
-                      <div className="mt-0.5 text-sm font-bold">{detail.page_count} стр.</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('kpiParsed')}</div>
+                      <div className="mt-0.5 text-sm font-bold">{t('pagesShort', { count: detail.page_count })}</div>
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {(es?.words_count ?? 0).toLocaleString('ru-RU')} слов
+                        {t('kpiWordsCount', { count: formatNumber(es?.words_count ?? 0) })}
                       </div>
                     </button>
 
@@ -862,12 +1015,12 @@ export function DocumentsView({
                       className="rounded-lg border p-2.5 text-left"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Индекс поиска</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('kpiSearchIndex')}</div>
                       <div className="mt-0.5 text-sm font-bold">
-                        {es?.chunks_count ?? detail.analysis_stages?.indexed_chunks ?? 0} чанк.
+                        {t('kpiChunksCount', { count: es?.chunks_count ?? detail.analysis_stages?.indexed_chunks ?? 0 })}
                       </div>
                       <div className="truncate text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {(es?.chars_count ?? 0).toLocaleString('ru-RU')} симв.
+                        {t('kpiCharsCount', { count: formatNumber(es?.chars_count ?? 0) })}
                       </div>
                     </div>
 
@@ -877,7 +1030,7 @@ export function DocumentsView({
                       className="rounded-lg border p-2.5 text-left transition-colors hover:border-blue-500"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Таблицы</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('kpiTables')}</div>
                       <div className="mt-0.5 text-sm font-bold">{detail.tables.length}</div>
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>CSV + Markdown</div>
                     </button>
@@ -888,10 +1041,10 @@ export function DocumentsView({
                       className="rounded-lg border p-2.5 text-left transition-colors hover:border-blue-500"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Реквизиты и сущн.</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('kpiEntitiesTags')}</div>
                       <div className="mt-0.5 text-sm font-bold">{detail.tags.length + detail.entities.length}</div>
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {detail.tags.length} тег. · {detail.entities.length} сущн.
+                        {t('kpiTagsEntitiesSub', { tags: detail.tags.length, entities: detail.entities.length })}
                       </div>
                     </button>
 
@@ -901,10 +1054,10 @@ export function DocumentsView({
                       className="rounded-lg border p-2.5 text-left transition-colors hover:border-blue-500"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Связи графа</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('kpiGraphLinks')}</div>
                       <div className="mt-0.5 text-sm font-bold">{detail.relations.length}</div>
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {detail.proposed_relations_count ? `+${detail.proposed_relations_count} предл.` : 'Активные'}
+                        {detail.proposed_relations_count ? t('kpiProposedSuffix', { count: detail.proposed_relations_count }) : t('kpiActiveLinks')}
                       </div>
                     </button>
 
@@ -914,77 +1067,82 @@ export function DocumentsView({
                       className="rounded-lg border p-2.5 text-left transition-colors hover:border-blue-500"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Память и дела</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('kpiMemoryTasks')}</div>
                       <div className="mt-0.5 text-sm font-bold">
                         {(detail.memories?.length || 0) + (detail.events?.length || 0) + (detail.todos?.length || 0)}
                       </div>
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {detail.memories?.length || 0}ф · {detail.todos?.length || 0}з · {detail.events?.length || 0}с
+                        {t('kpiMemoryTasksSub', {
+                          mem: detail.memories?.length || 0,
+                          todo: detail.todos?.length || 0,
+                          ev: detail.events?.length || 0,
+                        })}
                       </div>
                     </button>
                   </div>
 
                   {detail.quality_warning && (
                     <div className="rounded-lg border p-2.5" style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)', color: 'var(--warn)' }}>
-                      <strong>Примечание разбора:</strong> {detail.quality_warning}
+                      <strong>{t('parsingWarningLabel')}</strong> {detail.quality_warning}
                     </div>
                   )}
 
                   {detail.recheck_requested && (
                     <div className="rounded-lg border p-2.5" style={{ borderColor: 'var(--danger)', background: 'var(--danger-bg)', color: 'var(--danger)' }}>
-                      <strong>Запрошена перепроверка AI:</strong> {detail.recheck_reason || 'Помечено вручную'}
+                      <strong>{t('recheckBannerLabel')}</strong> {detail.recheck_reason || t('recheckManualDefault')}
                     </div>
                   )}
 
-                  {/* File & Parser Metadata Card */}
                   <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                     <div className="mb-2 flex items-center gap-1.5 font-semibold">
                       <FileSearch className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                      Паспорт и расположение файла
+                      {t('passportHeader')}
                     </div>
                     <dl className="grid gap-x-4 gap-y-1.5 sm:grid-cols-2">
                       <div>
-                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Тип и дата</dt>
+                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportTypeDate')}</dt>
                         <dd className="font-medium">
-                          {detail.doc_type || 'document'} · {detail.doc_date || 'не определена'}{' '}
+                          {detail.doc_type || 'document'} · {detail.doc_date || t('dateUnknown')}{' '}
                           {detail.doc_date_source && (
                             <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                              ({detail.doc_date_source === 'content' ? 'извлечена из текста' : 'по дате файла'})
+                              ({detail.doc_date_source === 'content' ? t('passportDateFromText') : t('passportDateFromFile')})
                             </span>
                           )}
                         </dd>
                       </div>
                       <div>
-                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>OCR / Парсер и VLM-очередь</dt>
+                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportOcrVlm')}</dt>
                         <dd className="font-medium">
                           {es?.ocr_backend || status?.ocr_backend || 'ocria-nano'} ·{' '}
-                          {detail.needs_vlm_pages_count > 0 ? `${detail.needs_vlm_pages_count} стр. требуют VLM` : 'Текст извлечён полностью'}
+                          {detail.needs_vlm_pages_count > 0
+                            ? t('passportVlmCount', { count: detail.needs_vlm_pages_count })
+                            : t('passportTextComplete')}
                         </dd>
                       </div>
                       {detail.sender && (
                         <div>
-                          <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Отправитель</dt>
+                          <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportSender')}</dt>
                           <dd className="break-words font-medium">{detail.sender}</dd>
                         </div>
                       )}
                       {detail.recipient && (
                         <div>
-                          <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Получатель</dt>
+                          <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportRecipient')}</dt>
                           <dd className="break-words font-medium">{detail.recipient}</dd>
                         </div>
                       )}
                       {detail.subject && (
                         <div className="sm:col-span-2">
-                          <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Тема сообщения</dt>
+                          <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportSubject')}</dt>
                           <dd className="break-words font-medium">{detail.subject}</dd>
                         </div>
                       )}
                       <div>
-                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Открытый файл в архиве</dt>
+                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportArchiveFile')}</dt>
                         <dd className="break-all font-mono text-[11px]">{detail.archive_path || '—'}</dd>
                       </div>
                       <div>
-                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Исходник и ID</dt>
+                        <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportOriginalId')}</dt>
                         <dd className="break-all font-mono text-[11px]">
                           {detail.original_path || detail.original_filename || '—'} · id:{detail.doc_id.slice(0, 12)}
                         </dd>
@@ -992,12 +1150,11 @@ export function DocumentsView({
                     </dl>
                   </div>
 
-                  {/* Document Outline / Structure */}
                   {detail.outline && detail.outline.length > 0 && (
                     <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                       <div className="mb-2 flex items-center gap-1.5 font-semibold">
                         <BookOpen className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                        Извлечённая структура и заголовки ({detail.outline.length})
+                        {t('outlineHeader', { count: detail.outline.length })}
                       </div>
                       <div className="flex max-h-44 flex-col gap-1 overflow-auto">
                         {detail.outline.slice(0, 40).map((h, i) => (
@@ -1010,7 +1167,7 @@ export function DocumentsView({
                           >
                             <span className="truncate font-medium">{h.title}</span>
                             <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
-                              стр. {h.page}
+                              {t('pagePrefix', { num: h.page })}
                             </span>
                           </button>
                         ))}
@@ -1018,13 +1175,12 @@ export function DocumentsView({
                     </div>
                   )}
 
-                  {/* Grouped Extracted Tags & Entities */}
                   {(groupedTags.length > 0 || groupedEntities.length > 0) && (
                     <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                       <div className="mb-2.5 flex items-center justify-between">
                         <span className="flex items-center gap-1.5 font-semibold">
                           <Tag className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                          Вытащенные теги, даты и сущности
+                          {t('extractedTagsEntitiesHeader')}
                         </span>
                         <button
                           type="button"
@@ -1032,7 +1188,7 @@ export function DocumentsView({
                           className="text-[11px] font-medium underline"
                           style={{ color: 'var(--accent)' }}
                         >
-                          Все ({detail.tags.length + detail.entities.length}) →
+                          {t('viewAllLink', { count: detail.tags.length + detail.entities.length })}
                         </button>
                       </div>
 
@@ -1050,14 +1206,14 @@ export function DocumentsView({
                                   onClick={() => jumpToPage(tg.page_num || 1)}
                                   className="rounded px-1.5 py-0.5 text-[11px] hover:underline"
                                   style={{ background: 'var(--surface-alt)', color: 'var(--text)' }}
-                                  title={`Статус: ${tg.status}, стр. ${tg.page_num}`}
+                                  title={t('tagStatusTooltip', { status: tg.status, page: tg.page_num })}
                                 >
-                                  {tg.value} <span style={{ color: 'var(--text-muted)' }}>· с.{tg.page_num}</span>
+                                  {tg.value} <span style={{ color: 'var(--text-muted)' }}>· {t('pagePrefix', { num: tg.page_num })}</span>
                                 </button>
                               ))}
                               {g.items.length > 8 && (
                                 <span className="px-1 py-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                  +{g.items.length - 8} ещё
+                                  {t('moreItemsCount', { count: g.items.length - 8 })}
                                 </span>
                               )}
                             </div>
@@ -1077,15 +1233,15 @@ export function DocumentsView({
                                   onClick={() => jumpToPage(it.pages[0] || 1)}
                                   className="rounded px-1.5 py-0.5 text-[11px] hover:underline"
                                   style={{ background: 'var(--surface-alt)', color: 'var(--text)' }}
-                                  title={`Встречается на стр.: ${it.pages.join(', ')}`}
+                                  title={t('seenOnPagesTooltip', { pages: it.pages.join(', ') })}
                                 >
                                   {it.value}{' '}
-                                  <span style={{ color: 'var(--text-muted)' }}>· с.{it.pages.slice(0, 2).join(',')}</span>
+                                  <span style={{ color: 'var(--text-muted)' }}>· {t('pagePrefix', { num: it.pages.slice(0, 2).join(',') })}</span>
                                 </button>
                               ))}
                               {eg.items.length > 8 && (
                                 <span className="px-1 py-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                  +{eg.items.length - 8} ещё
+                                  {t('moreItemsCount', { count: eg.items.length - 8 })}
                                 </span>
                               )}
                             </div>
@@ -1095,13 +1251,12 @@ export function DocumentsView({
                     </div>
                   )}
 
-                  {/* Extracted Tables Summary */}
                   {detail.tables.length > 0 && (
                     <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                       <div className="mb-2 flex items-center justify-between">
                         <span className="flex items-center gap-1.5 font-semibold">
                           <Table2 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                          Извлечённые таблицы ({detail.tables.length})
+                          {t('extractedTablesHeader', { count: detail.tables.length })}
                         </span>
                         <button
                           type="button"
@@ -1109,13 +1264,13 @@ export function DocumentsView({
                           className="text-[11px] font-medium underline"
                           style={{ color: 'var(--accent)' }}
                         >
-                          Открыть все таблицы →
+                          {t('openAllTablesLink')}
                         </button>
                       </div>
                       <div className="grid gap-1.5 sm:grid-cols-2">
-                        {detail.tables.slice(0, 8).map((t) => (
+                        {detail.tables.slice(0, 8).map((tbl) => (
                           <div
-                            key={t.id}
+                            key={tbl.id}
                             className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5"
                             style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
                           >
@@ -1124,10 +1279,10 @@ export function DocumentsView({
                               onClick={() => setInnerTab('tables')}
                               className="truncate text-left font-medium hover:underline"
                             >
-                              Таблица #{t.table_idx} · Стр. {t.page_num} ({t.row_count}×{t.col_count})
+                              {t('tableRowLabel', { idx: tbl.table_idx, page: tbl.page_num, rows: tbl.row_count, cols: tbl.col_count })}
                             </button>
                             <a
-                              href={`/api/documents/${encodeURIComponent(detail.doc_id)}/tables/${t.table_idx}/csv?page_num=${t.page_num}`}
+                              href={`/api/documents/${encodeURIComponent(detail.doc_id)}/tables/${tbl.table_idx}/csv?page_num=${tbl.page_num}`}
                               className="shrink-0 rounded border px-1.5 py-0.5 text-[10px]"
                               style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                             >
@@ -1139,7 +1294,6 @@ export function DocumentsView({
                     </div>
                   )}
 
-                  {/* Memories / Events / Relations Snapshot */}
                   {((detail.memories && detail.memories.length > 0) ||
                     (detail.events && detail.events.length > 0) ||
                     detail.relations.length > 0) && (
@@ -1147,7 +1301,7 @@ export function DocumentsView({
                       <div className="mb-2 flex items-center justify-between">
                         <span className="flex items-center gap-1.5 font-semibold">
                           <Network className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                          Выводы памяти, события и связи графа
+                          {t('linksSnapshotHeader')}
                         </span>
                         <button
                           type="button"
@@ -1155,18 +1309,18 @@ export function DocumentsView({
                           className="text-[11px] font-medium underline"
                           style={{ color: 'var(--accent)' }}
                         >
-                          Подробнее →
+                          {t('detailsArrow')}
                         </button>
                       </div>
                       <div className="space-y-1.5">
                         {detail.memories.slice(0, 3).map((m) => (
                           <div key={m.id} className="rounded border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
-                            <span className="font-semibold">Память:</span> {m.fact}
+                            <span className="font-semibold">{t('memoryPrefix')}</span> {m.fact}
                           </div>
                         ))}
                         {detail.events.slice(0, 3).map((ev) => (
                           <div key={ev.id} className="rounded border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
-                            <span className="font-semibold">Событие ({ev.event_date}):</span> {ev.title}
+                            <span className="font-semibold">{t('eventPrefix', { date: ev.event_date })}</span> {ev.title}
                           </div>
                         ))}
                         {detail.relations.slice(0, 4).map((rel, i) => (
@@ -1188,18 +1342,17 @@ export function DocumentsView({
                     </div>
                   )}
 
-                  {/* Text Preview */}
                   {textSnippet && (
                     <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                       <div className="mb-2 flex items-center justify-between">
-                        <span className="font-semibold">Фрагмент извлечённого текста</span>
+                        <span className="font-semibold">{t('textPreviewHeader')}</span>
                         <button
                           type="button"
                           onClick={() => setInnerTab('markdown')}
                           className="text-[11px] font-medium underline"
                           style={{ color: 'var(--accent)' }}
                         >
-                          Читать все {detail.pages.length} стр. →
+                          {t('readAllPagesLink', { count: detail.pages.length })}
                         </button>
                       </div>
                       <pre className="whitespace-pre-wrap text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
@@ -1210,7 +1363,6 @@ export function DocumentsView({
                 </div>
               )}
 
-              {/* Tab 2: Markdown & Pages View */}
               {innerTab === 'markdown' && (
                 <div className="space-y-4">
                   {detail.pages.length > 1 && (
@@ -1224,7 +1376,7 @@ export function DocumentsView({
                           type="text"
                           value={pageSearchQ}
                           onChange={(e) => setPageSearchQ(e.target.value)}
-                          placeholder={`Поиск по тексту ${detail.pages.length} страниц...`}
+                          placeholder={t('pageSearchPlaceholder', { count: detail.pages.length })}
                           className="w-full rounded-md border py-1 pr-7 pl-8 text-xs outline-none"
                           style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
                         />
@@ -1239,7 +1391,7 @@ export function DocumentsView({
                         )}
                       </div>
                       <div className="flex items-center gap-1.5">
-                        <span style={{ color: 'var(--text-muted)' }}>Перейти:</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{t('jumpToPageLabel')}</span>
                         <select
                           value={focusPageNum}
                           onChange={(e) => jumpToPage(Number(e.target.value))}
@@ -1248,7 +1400,7 @@ export function DocumentsView({
                         >
                           {detail.pages.map((p) => (
                             <option key={p.page_num} value={p.page_num}>
-                              Стр. {p.page_num}
+                              {t('pageOptionLabel', { num: p.page_num })}
                             </option>
                           ))}
                         </select>
@@ -1269,10 +1421,10 @@ export function DocumentsView({
                       }}
                     >
                       <div className="mb-2 flex items-center justify-between border-b pb-2 text-xs" style={{ borderColor: 'var(--border)' }}>
-                        <span className="font-semibold">Страница {p.page_num}</span>
+                        <span className="font-semibold">{t('pageCardHeader', { num: p.page_num })}</span>
                         {p.needs_vlm_ocr && (
                           <span className="rounded px-2 py-0.5 text-[11px] font-medium" style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}>
-                            Требуется VLM-просмотр скана
+                            {t('vlmNeedsReviewBadge')}
                           </span>
                         )}
                       </div>
@@ -1281,7 +1433,7 @@ export function DocumentsView({
                         <div className="mb-3 overflow-hidden rounded-lg border" style={{ borderColor: 'var(--border)' }}>
                           <img
                             src={p.screenshot_url}
-                            alt={`Страница ${p.page_num}`}
+                            alt={t('pageCardHeader', { num: p.page_num })}
                             loading="lazy"
                             onError={() => setBrokenImgPages((prev) => ({ ...prev, [p.page_num]: true }))}
                             className="max-h-72 w-full bg-white object-contain"
@@ -1290,30 +1442,29 @@ export function DocumentsView({
                       )}
 
                       <div className="doc-prose">
-                        <SafeMarkdown text={p.text || '_Текст не обнаружен_'} />
+                        <SafeMarkdown text={p.text || t('noTextDetected')} />
                       </div>
                     </div>
                   ))}
 
                   {visiblePages.length === 0 && (
                     <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                      По запросу «{pageSearchQ}» совпадений на страницах не найдено.
+                      {t('noPageMatches', { query: pageSearchQ })}
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Tab 3: Tables View */}
               {innerTab === 'tables' && (
                 <div className="space-y-3">
-                  {detail.tables.map((t) => (
-                    <div key={t.id} className="rounded-xl border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                  {detail.tables.map((tbl) => (
+                    <div key={tbl.id} className="rounded-xl border p-3 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                       <div className="mb-2 flex items-center justify-between">
                         <span className="font-semibold">
-                          Таблица #{t.table_idx} · Стр. {t.page_num} ({t.row_count}×{t.col_count})
+                          {t('tableRowLabel', { idx: tbl.table_idx, page: tbl.page_num, rows: tbl.row_count, cols: tbl.col_count })}
                         </span>
                         <a
-                          href={`/api/documents/${encodeURIComponent(detail.doc_id)}/tables/${t.table_idx}/csv?page_num=${t.page_num}`}
+                          href={`/api/documents/${encodeURIComponent(detail.doc_id)}/tables/${tbl.table_idx}/csv?page_num=${tbl.page_num}`}
                           className="inline-flex items-center gap-1 rounded border px-2 py-1 font-medium"
                           style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
                         >
@@ -1322,17 +1473,16 @@ export function DocumentsView({
                         </a>
                       </div>
                       <div className="doc-prose">
-                        <SafeMarkdown text={t.markdown} />
+                        <SafeMarkdown text={tbl.markdown} />
                       </div>
                     </div>
                   ))}
                   {detail.tables.length === 0 && (
-                    <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>Таблицы не найдены</div>
+                    <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>{t('noTablesFound')}</div>
                   )}
                 </div>
               )}
 
-              {/* Tab 4: Tags & Entities Inspector */}
               {innerTab === 'tags' && (
                 <div className="space-y-5 text-xs">
                   <div className="space-y-3">
@@ -1366,7 +1516,7 @@ export function DocumentsView({
                           type="text"
                           value={newTagVal}
                           onChange={(e) => setNewTagVal(e.target.value)}
-                          placeholder="Значение..."
+                          placeholder={t('addTagPlaceholder')}
                           className="rounded border px-2 py-1 outline-none"
                           style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
                         />
@@ -1376,7 +1526,7 @@ export function DocumentsView({
                           className="rounded px-2.5 py-1 font-medium text-white disabled:opacity-40"
                           style={{ background: 'var(--accent)' }}
                         >
-                          Добавить
+                          {t('addBtn')}
                         </button>
                       </form>
 
@@ -1390,7 +1540,7 @@ export function DocumentsView({
                         style={{ borderColor: 'var(--border)', background: 'var(--ok-bg)', color: 'var(--ok)' }}
                       >
                         <Check className="h-3.5 w-3.5" />
-                        Подтвердить все
+                        {t('verifyAllBtn')}
                       </button>
                     </div>
 
@@ -1410,7 +1560,7 @@ export function DocumentsView({
                               className="text-[10px] underline"
                               style={{ color: 'var(--text-muted)' }}
                             >
-                              ({tg.status}, стр. {tg.page_num})
+                              ({tg.status}, {t('pagePrefix', { num: tg.page_num })})
                             </button>
                           </div>
                           <div className="flex shrink-0 gap-1">
@@ -1444,15 +1594,14 @@ export function DocumentsView({
                         </div>
                       ))}
                       {detail.tags.length === 0 && (
-                        <div className="py-3" style={{ color: 'var(--text-muted)' }}>Динамических тегов пока нет</div>
+                        <div className="py-3" style={{ color: 'var(--text-muted)' }}>{t('noDynamicTags')}</div>
                       )}
                     </div>
                   </div>
 
-                  {/* Extracted Regex/NER Entities Section */}
                   <div className="border-t pt-4" style={{ borderColor: 'var(--border)' }}>
                     <h3 className="mb-2.5 font-semibold">
-                      Автоматически извлечённые сущности ({detail.entities.length})
+                      {t('autoEntitiesHeader', { count: detail.entities.length })}
                     </h3>
                     {groupedEntities.length > 0 ? (
                       <div className="grid gap-2.5 md:grid-cols-2">
@@ -1471,7 +1620,7 @@ export function DocumentsView({
                                     className="shrink-0 rounded px-1.5 py-0.5 text-[10px] hover:underline"
                                     style={{ background: 'var(--surface-alt)', color: 'var(--accent)' }}
                                   >
-                                    стр. {it.pages.slice(0, 3).join(', ')}
+                                    {t('pagePrefix', { num: it.pages.slice(0, 3).join(', ') })}
                                   </button>
                                 </div>
                               ))}
@@ -1480,17 +1629,16 @@ export function DocumentsView({
                         ))}
                       </div>
                     ) : (
-                      <div style={{ color: 'var(--text-muted)' }}>Сущности не найдены</div>
+                      <div style={{ color: 'var(--text-muted)' }}>{t('noEntitiesFound')}</div>
                     )}
                   </div>
                 </div>
               )}
 
-              {/* Tab 5: Relations, Memories, Events, Notebooks & Todos */}
               {innerTab === 'links' && (
                 <div className="space-y-4 text-xs">
                   <div>
-                    <h3 className="mb-2 font-semibold">Связи документа ({detail.relations.length})</h3>
+                    <h3 className="mb-2 font-semibold">{t('docRelationsHeader', { count: detail.relations.length })}</h3>
                     <div className="space-y-1.5">
                       {detail.relations.map((rel, idx) => (
                         <div
@@ -1508,7 +1656,7 @@ export function DocumentsView({
                               {rel.filename}
                             </button>
                             <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                              {rel.relation_type} · <code>{rel.shared_value}</code> · статус: <strong>{rel.status || 'auto'}</strong>
+                              {rel.relation_type} · <code>{rel.shared_value}</code> · {t('relationStatusPrefix')} <strong>{rel.status || 'auto'}</strong>
                             </div>
                             {rel.evidence_note && (
                               <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -1529,7 +1677,7 @@ export function DocumentsView({
                                   style={{ borderColor: 'var(--border)', color: 'var(--ok)' }}
                                 >
                                   <Sparkles className="h-3 w-3" />
-                                  Подтвердить
+                                  {t('verifyBtn')}
                                 </button>
                               )}
                               <button
@@ -1541,27 +1689,27 @@ export function DocumentsView({
                                 className="rounded border px-2 py-0.5"
                                 style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
                               >
-                                Отклонить
+                                {t('rejectBtn')}
                               </button>
                             </div>
                           )}
                         </div>
                       ))}
                       {detail.relations.length === 0 && (
-                        <div style={{ color: 'var(--text-muted)' }}>Связей пока нет</div>
+                        <div style={{ color: 'var(--text-muted)' }}>{t('noRelationsYet')}</div>
                       )}
                     </div>
                   </div>
 
                   {detail.memories && detail.memories.length > 0 && (
                     <div>
-                      <h3 className="mb-1.5 font-semibold">Записи памяти ({detail.memories.length})</h3>
+                      <h3 className="mb-1.5 font-semibold">{t('memoriesHeader', { count: detail.memories.length })}</h3>
                       <div className="space-y-1.5">
                         {detail.memories.map((m) => (
                           <div key={m.id} className="rounded-lg border p-2.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                             <div>{m.fact}</div>
                             <div className="mt-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                              {m.author_agent} · {m.topic}
+                              {m.author_agent} · {topicLabel(m.topic)}
                             </div>
                           </div>
                         ))}
@@ -1573,7 +1721,7 @@ export function DocumentsView({
                     <div>
                       <h3 className="mb-1.5 flex items-center gap-1.5 font-semibold">
                         <Calendar className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                        События ({detail.events.length})
+                        {t('eventsHeader', { count: detail.events.length })}
                       </h3>
                       <div className="space-y-1.5">
                         {detail.events.map((ev) => (
@@ -1590,7 +1738,7 @@ export function DocumentsView({
 
                   {detail.notebooks && detail.notebooks.length > 0 && (
                     <div>
-                      <h3 className="mb-1.5 font-semibold">Связанные блокноты ({detail.notebooks.length})</h3>
+                      <h3 className="mb-1.5 font-semibold">{t('linkedNotebooksHeader', { count: detail.notebooks.length })}</h3>
                       <div className="space-y-1">
                         {detail.notebooks.map((nb) => (
                           <div key={nb.id} className="rounded-lg border p-2.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
@@ -1606,12 +1754,12 @@ export function DocumentsView({
                     <div>
                       <h3 className="mb-1.5 flex items-center gap-1.5 font-semibold">
                         <CheckSquare className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-                        Задачи по документу ({detail.todos.length})
+                        {t('linkedTodosHeader', { count: detail.todos.length })}
                       </h3>
                       <div className="space-y-1">
                         {detail.todos.map((td) => (
                           <div key={td.id} className="rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
-                            {td.done ? '☑' : '☐'} {td.title} {td.due_date && `(до ${td.due_date})`}
+                            {td.done ? '☑' : '☐'} {td.title} {td.due_date && t('duePrefix', { date: td.due_date })}
                           </div>
                         ))}
                       </div>
@@ -1635,32 +1783,32 @@ export function DocumentsView({
             <h3 className="mb-2 text-sm font-semibold">
               {folderModal.mode === 'create'
                 ? folderModal.path
-                  ? `Новая подпапка внутри «${folderModal.path}»`
-                  : 'Новая корневая папка'
-                : `Переименовать папку «${folderModal.path}»`}
+                  ? t('newSubfolderModalTitle', { path: topicLabel(folderModal.path) })
+                  : t('newRootFolderModalTitle')
+                : t('renameFolderModalTitle', { path: topicLabel(folderModal.path) })}
             </h3>
             <input
               type="text"
               autoFocus
               value={folderModal.input}
               onChange={(e) => setFolderModal({ ...folderModal, input: e.target.value })}
-              placeholder={folderModal.mode === 'create' ? 'Например: Jobcenter или Налоги/2026' : 'Новый путь папки'}
+              placeholder={folderModal.mode === 'create' ? t('folderInputCreatePlaceholder') : t('folderInputRenamePlaceholder')}
               className="mb-4 w-full rounded-lg border px-3 py-2 text-xs outline-none"
               style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
             />
             <div className="flex justify-end gap-2 text-xs">
               <button type="button" onClick={() => setFolderModal(null)} className="rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)' }}>
-                Отмена
+                {t('cancelBtn')}
               </button>
               <button type="submit" className="rounded-lg px-4 py-1.5 font-medium text-white" style={{ background: 'var(--accent)' }}>
-                Сохранить
+                {t('saveBtn')}
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Safe Document Move & Metadata Modal */}
+      {/* Single Move / Metadata Modal */}
       {moveModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
           <form
@@ -1668,12 +1816,12 @@ export function DocumentsView({
             className="w-full max-w-lg space-y-3 rounded-xl border p-5 shadow-xl"
             style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
           >
-            <h3 className="break-words text-sm font-semibold">Перенести и отредактировать: {moveModal.filename}</h3>
+            <h3 className="break-words text-sm font-semibold">{t('moveModalTitle', { name: moveModal.filename })}</h3>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Ручной перенос сохраняет статус очереди AI (<code>raw</code>) и защищает изменённые поля от перезаписи агентом.
+              {t('moveModalHint')}
             </p>
             <div>
-              <label className="mb-1 block text-xs font-medium">Папка / подпапка (через /)</label>
+              <label className="mb-1 block text-xs font-medium">{t('folderPathSlashLabel')}</label>
               <input
                 type="text"
                 value={moveModal.topic}
@@ -1683,7 +1831,7 @@ export function DocumentsView({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium">Дата документа (YYYY-MM-DD)</label>
+              <label className="mb-1 block text-xs font-medium">{t('docDateInputLabel')}</label>
               <input
                 type="date"
                 value={moveModal.docDate}
@@ -1693,7 +1841,7 @@ export function DocumentsView({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium">Краткое описание</label>
+              <label className="mb-1 block text-xs font-medium">{t('summaryInputLabel')}</label>
               <textarea
                 rows={3}
                 value={moveModal.summary}
@@ -1704,10 +1852,98 @@ export function DocumentsView({
             </div>
             <div className="flex justify-end gap-2 text-xs">
               <button type="button" onClick={() => setMoveModal(null)} className="rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)' }}>
-                Отмена
+                {t('cancelBtn')}
               </button>
               <button type="submit" className="rounded-lg px-4 py-1.5 font-medium text-white" style={{ background: 'var(--accent)' }}>
-                Применить
+                {t('applyBtn')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Bulk Move Modal */}
+      {bulkMoveModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+          <form
+            onSubmit={handleBulkMove}
+            className="w-full max-w-md space-y-3 rounded-xl border p-5 shadow-xl"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <h3 className="text-sm font-semibold">{t('bulkMoveModalTitle', { count: selectedIds.length })}</h3>
+            <div>
+              <label className="mb-1 block text-xs font-medium">{t('folderPathSlashLabel')}</label>
+              <input
+                type="text"
+                autoFocus
+                value={bulkMoveTopic}
+                onChange={(e) => setBulkMoveTopic(e.target.value)}
+                placeholder={t('folderInputCreatePlaceholder')}
+                className="w-full rounded-lg border px-3 py-1.5 text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+              />
+            </div>
+            <div className="max-h-44 overflow-auto rounded-lg border p-2" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+              <FolderTreePicker folders={folders} selectedPath={bulkMoveTopic} onSelect={setBulkMoveTopic} showAllOption={false} />
+            </div>
+            <div className="flex justify-end gap-2 text-xs">
+              <button type="button" onClick={() => setBulkMoveModalOpen(false)} className="rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)' }}>
+                {t('cancelBtn')}
+              </button>
+              <button
+                type="submit"
+                disabled={bulkBusy || !bulkMoveTopic.trim()}
+                className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+                style={{ background: 'var(--accent)' }}
+              >
+                {t('applyBtn')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form
+            onSubmit={handleBulkDelete}
+            className="w-full max-w-md space-y-3 rounded-xl border p-5 shadow-xl"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--danger)' }}>
+              {t('bulkDeleteConfirmTitle', { count: selectedIds.length })}
+            </h3>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {t('bulkDeleteConfirmDesc')}
+            </p>
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={bulkDeleteOriginals}
+                onChange={(e) => setBulkDeleteOriginals(e.target.checked)}
+              />
+              {t('bulkDeleteIncludeOriginals')}
+            </label>
+            <div className="flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkDeleteModalOpen(false);
+                  setBulkDeleteOriginals(false);
+                }}
+                className="rounded-lg border px-3 py-1.5"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                {t('cancelBtn')}
+              </button>
+              <button
+                type="submit"
+                disabled={bulkBusy}
+                className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+                style={{ background: 'var(--danger)' }}
+              >
+                {t('bulkDeleteConfirmBtn', { count: selectedIds.length })}
               </button>
             </div>
           </form>

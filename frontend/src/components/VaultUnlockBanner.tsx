@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { apiPost } from '../api';
+import { useI18n } from '../i18n';
 
 interface Props {
   onUnlocked: () => Promise<void> | void;
@@ -8,6 +9,7 @@ interface Props {
 }
 
 export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
+  const { t } = useI18n();
   const [passphrase, setPassphrase] = useState('');
   const [rememberKeyring, setRememberKeyring] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -24,7 +26,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
         remember_keyring: rememberKeyring,
       });
       setPassphrase('');
-      notify('Зашифрованное ядро разблокировано', 'ok');
+      notify(t('vaultUnlockedOk'), 'ok');
       await onUnlocked();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
@@ -48,19 +50,18 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
             <Lock className="h-5 w-5" />
           </div>
           <div>
-            <h2 className="text-base font-semibold">Разблокировка ядра DocVault</h2>
+            <h2 className="text-base font-semibold">{t('vaultUnlockTitle')}</h2>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Индекс, граф связей, память и таблицы зашифрованы AES-256-GCM
+              {t('vaultUnlockSub')}
             </p>
           </div>
         </div>
 
         <p className="mb-3 rounded-lg border p-2.5 text-xs leading-relaxed" style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
-          Ваши оригиналы в <code>data/archive/</code> и <code>data/originals/</code> остаются открытыми.
-          Введите мастер-ключ (или задайте <code>HARNESS_MASTER_KEY</code>) для расшифровки базы в памяти.
+          {t('vaultUnlockInfo')}
         </p>
 
-        <label className="mb-1 block text-xs font-medium">Мастер-ключ</label>
+        <label className="mb-1 block text-xs font-medium">{t('vaultMasterKeyLabel')}</label>
         <div className="relative mb-3">
           <KeyRound className="pointer-events-none absolute top-2.5 left-3 h-4 w-4" style={{ color: 'var(--text-muted)' }} />
           <input
@@ -68,7 +69,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
             autoFocus
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
-            placeholder="Введите мастер-ключ..."
+            placeholder={t('vaultMasterKeyPlaceholder')}
             className="w-full rounded-lg border py-2 pr-3 pl-9 text-sm outline-none focus:ring-2"
             style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
           />
@@ -80,7 +81,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
             checked={rememberKeyring}
             onChange={(e) => setRememberKeyring(e.target.checked)}
           />
-          Сохранить ключ в системном менеджере паролей OS (Keychain / Credential Manager)
+          {t('vaultRememberKeyring')}
         </label>
 
         {errMsg && (
@@ -96,7 +97,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
           style={{ background: 'var(--accent)' }}
         >
           <ShieldCheck className="h-4 w-4" />
-          {busy ? 'Проверка ключа...' : 'Разблокировать DocVault'}
+          {busy ? t('vaultUnlockChecking') : t('vaultUnlockSubmit')}
         </button>
       </form>
     </div>

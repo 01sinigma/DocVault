@@ -20,6 +20,7 @@ from .crypto_vault import (
     seal_active_vault_session,
 )
 from .db import HarnessDB
+from .i18n import t as i18n_t
 from .ingest import watch_inbox
 from .logging_utils import log_event
 from .setup_cli import generate_mcp_configs
@@ -79,11 +80,13 @@ def main() -> None:
     watch_thread = threading.Thread(target=_start_watcher_when_unlocked, name="dv-watch-loop", daemon=True)
     watch_thread.start()
 
+    loc = cfg.effective_locale()
     host = cfg.web_host
     port = cfg.web_port
-    print(f"DocVault Web UI: http://{'127.0.0.1' if host in {'0.0.0.0', '::', ''} else host}:{port}", flush=True)
+    ui_url = f"http://{'127.0.0.1' if host in {'0.0.0.0', '::', ''} else host}:{port}"
+    print(i18n_t("cli_starting_server", loc, url=ui_url), flush=True)
     if is_locked:
-        print("[DocVault] Аналитическое ядро заблокировано. Откройте Web UI и введите мастер-ключ.", flush=True)
+        print(f"[DocVault] {i18n_t('vault_locked_error', loc)}", flush=True)
 
     uv_config = uvicorn.Config(
         "src.web_ui:app",

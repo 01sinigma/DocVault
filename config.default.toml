@@ -1,4 +1,10 @@
-config_version = 3
+config_version = 4
+
+[ui]
+language = "auto"
+
+[watched]
+rules = []
 
 [paths]
 inbox_dir = "data/inbox"
@@ -72,6 +78,21 @@ allow_agent_create_subfolders = true
     "nebenkosten",
     "contract",
     "agreement",
+    "contrato",
+    "acuerdo",
+    "arrendamiento",
+    "contrat",
+    "accord",
+    "bail",
+    "contratto",
+    "accordo",
+    "合同",
+    "协议",
+    "契约",
+    "契約",
+    "契約書",
+    "계약",
+    "계약서",
 ]
 "Финансы" = [
     "сч[её]т",
@@ -87,6 +108,26 @@ allow_agent_create_subfolders = true
     "leistungsnachweis",
     "invoice",
     "receipt",
+    "factura",
+    "recibo",
+    "extracto",
+    "facture",
+    "reçu",
+    "relevé",
+    "fattura",
+    "ricevuta",
+    "fatura",
+    "recibo",
+    "extrato",
+    "发票",
+    "账单",
+    "收据",
+    "請求書",
+    "領収書",
+    "明細",
+    "청구서",
+    "영수증",
+    "명세서",
 ]
 "Госорганы_и_Справки" = [
     "справк",
@@ -105,6 +146,22 @@ allow_agent_create_subfolders = true
     "krankenkasse",
     "aktenzeichen",
     "bg-?nr",
+    "tax\\s+return",
+    "certificate",
+    "certificado",
+    "impuesto",
+    "impôts",
+    "attestation",
+    "certificato",
+    "fiscale",
+    "certidão",
+    "imposto",
+    "证明",
+    "税务",
+    "証明書",
+    "納税",
+    "증명서",
+    "세금",
 ]
 "Кадры" = [
     "резюме",
@@ -116,6 +173,18 @@ allow_agent_create_subfolders = true
     "\\bcv\\b",
     "zeugnis",
     "zertifikat",
+    "resume",
+    "diploma",
+    "currículo",
+    "curriculum",
+    "diplôme",
+    "laurea",
+    "简历",
+    "文凭",
+    "履歴書",
+    "卒業証書",
+    "이력서",
+    "졸업장",
 ]
 "Техдокументация" = [
     "инструкц",
@@ -126,6 +195,17 @@ allow_agent_create_subfolders = true
     "manual",
     "specification",
     "datasheet",
+    "handbuch",
+    "spezifikation",
+    "manuale",
+    "especificación",
+    "spécification",
+    "说明书",
+    "技术规范",
+    "マニュアル",
+    "仕様書",
+    "매뉴얼",
+    "사양서",
 ]
 "Переписка" = [
     "уведомлен",
@@ -136,6 +216,45 @@ allow_agent_create_subfolders = true
     "mahnung",
     "zahlungserinnerung",
     "anhörung",
+    "notification",
+    "notificación",
+    "courrier",
+    "notifica",
+    "notificação",
+    "通知",
+    "信函",
+    "通知書",
+    "案内",
+    "안내문",
+    "통지서",
+]
+"Медицина" = [
+    "диагноз",
+    "анализ",
+    "рецепт",
+    "клиник",
+    "befund",
+    "rezept",
+    "arztbrief",
+    "diagnose",
+    "medical",
+    "prescription",
+    "diagnosis",
+    "diagnóstico",
+    "receta",
+    "ordonnance",
+    "médical",
+    "diagnosi",
+    "ricetta",
+    "diagnóstico",
+    "receita",
+    "诊断",
+    "病历",
+    "处方",
+    "診断",
+    "処方箋",
+    "진단서",
+    "처방전",
 ]
 
 [security]

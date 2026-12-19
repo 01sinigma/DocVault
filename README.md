@@ -1,116 +1,135 @@
-# DocVault — Локальный архив документов, граф знаний и память для AI-агентов
+# DocVault — Portable Local Document Archive & MCP Knowledge Vault
 
-[![DocVault Cross-Platform CI](https://github.com/01sinigma/DocVault/actions/workflows/ci.yml/badge.svg)](https://github.com/01sinigma/DocVault/actions/workflows/ci.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/01sinigma/DocVault)](https://github.com/01sinigma/DocVault/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](./pyproject.toml)
+[![Cross-Platform CI](https://github.com/01sinigma/DocVault/actions/workflows/ci.yml/badge.svg)](https://github.com/01sinigma/DocVault/actions/workflows/ci.yml)
+[![Security](https://github.com/01sinigma/DocVault/actions/workflows/security.yml/badge.svg)](https://github.com/01sinigma/DocVault/actions/workflows/security.yml)
+[![Release](https://img.shields.io/github/v/release/01sinigma/DocVault)](https://github.com/01sinigma/DocVault/releases)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](./pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
-**DocVault** — локальный инструмент для разбора, индексации и связывания документов (`.pdf`, сканы/фото OCR, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.rtf`, `.eml`, `.msg`, `.ics`, `.zip`, `.txt`, `.md`, `.csv`) на CPU с единой базой SQLite (`FTS5 + trigram + sqlite-vec + bge-reranker`), графом Obsidian и подключением любого внешнего AI-агента по **MCP** (28 инструментов с компактным протоколом и Batch API).
+DocVault is a portable, local-first document archive, hybrid search engine, entity/table extractor, and knowledge graph built on **SQLite** (`FTS5` + `trigram` + `sqlite-vec` + `bge-reranker`), CPU OCR (`LiteParse OCRia-nano`), a **React 19 + FastAPI Web UI**, and a **FastMCP server (28 tools)** for external AI agents.
 
-Встроенной локальной LLM и чата в браузере нет: весь интеллектуальный анализ, классификацию по многоуровневым папкам, аудит связей и ответы со ссылками на страницы (`Evidence-First`) выполняет подключённый внешний AI-агент по MCP.
-
----
-
-## Интерфейс DocVault (Light & Dark)
-
-| Документы и инспектор «Что извлечено» | Загрузка папок и фильтр форматов |
-| :---: | :---: |
-| ![Инспектор документа и Что извлечено](docs/screenshots/documents-extracted-light.png) | ![Предпросмотр загрузки и фильтр форматов](docs/screenshots/upload-manifest-light.png) |
-
-| Интерактивный граф связей и подграфы (Dark) |
-| :---: |
-| ![Граф связей и изоляция подграфов](docs/screenshots/graph-subgraphs-dark.png) |
+There is **no built-in local LLM or chat sidebar** inside the Web UI: deep reasoning, nested-folder classification, multi-document synthesis, and graph verification are performed directly by the external AI agent you connect over MCP (Antigravity, Claude Code, Cursor, Codex, Claude Desktop, Windsurf).
 
 ---
 
-## Установка и запуск (macOS / Linux / Windows)
+## Core Architecture (Two Storage Zones)
 
-```bash
-git clone https://github.com/01sinigma/DocVault.git
-cd DocVault
-```
+DocVault splits storage cleanly so your personal files remain normal OS documents while all extracted text, embeddings, and indexes stay encrypted:
 
-**macOS / Linux:**
+1. **Open User Files (NOT encrypted):**
+   - `data/archive/` — canonically renamed files sorted into nested topic folders (e.g., `Contracts/Rent/`, `Medical/Labs/`, `Finance/Taxes/`).
+   - `data/originals/` — byte-for-byte original copies of ingested files.
+   - Double-click any document or graph node in the Web UI to open it natively in **Preview, Word, Excel, LibreOffice, Finder, or Windows Explorer**.
+
+2. **Encrypted Analytical Core (`encrypt_vault = true` by default, AES-256-GCM):**
+   - `data/db/harness.db.enc` — SQLite vault index (`FTS5`, trigram index, `sqlite-vec` embeddings, `relations` knowledge graph, `memory_log`, `todo_items`, `notebooks`, `events`, `watched_sync_state`).
+   - `data/parsed/` — encrypted parsed Markdown pages, extracted tables, structured entities, and rendered page PNGs (`*.enc`).
+   - `data/obsidian_vault/vault_bundle.enc` — encrypted Obsidian knowledge graph snapshot (plain `.md` export is strictly opt-in).
+   - `data/backups/` — encrypted point-in-time vault snapshots (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`), plus `.metadata_never_index` markers so Spotlight and Windows Search never index private extracted text.
+
+---
+
+## Key Capabilities (`v1.1.0`)
+
+- **Full 10-Language UI, CLI & Document Parsing (`LTR`):** English, Russian, German, Spanish, French, Chinese, Japanese, Portuguese, Korean, and Italian (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`). Runtime header language selector persists to `config.toml` (`[ui] language`), built-in folders translate cleanly while preserving existing internal archive paths, and deterministic date/sorting extractors support all 10 languages.
+- **Interactive Upload Manifest & Format Guard:** Drag-and-drop multiple files or entire nested folders anywhere onto the window (`readEntries()`), paste screenshots with `Ctrl+V`, preview SHA-256 duplicate checks and format validation (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.bmp`, `.webp`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.csv`, `.txt`, `.md`, `.rtf`, `.eml`, `.zip`), and pick destination subfolders before ingesting.
+- **Bulk Document Actions & Safe Vault Reset:** Select multiple documents in the Web UI (`POST /api/documents/bulk-action`) to move folders, request AI recheck, mark manually verified, export multi-file ZIP bundles, or selectively remove index entries vs. open files. Explicit `RESET DOCVAULT` confirmation flow creates an optional encrypted backup before wiping.
+- **Watched Local Folders Sync:** Subscribe external local folders (`copy` mode by default or `move`), recursively map subfolders, track file `mtime_ns` / `size_bytes` / `sha256` incrementally in SQLite, refresh live `watchdog` observers automatically, and enforce strict path security (blocks system credential dirs, symlinks, `data/`, and ancestors of `root_dir`).
+- **Evidence-First Hybrid Search & Reranking:** Combines exact regex/entity matching (`find_exact` for IBANs, tax IDs, phone numbers, contract numbers), date lookup (`find_by_date`), semantic KNN (`intfloat/multilingual-e5-small`), and `BAAI/bge-reranker-v2-m3`. Every MCP response uses compact schemas (`detail="compact"`) and attaches compact evidence citations (`ev`: `doc_id`, `page`, `quote`, deep-link URL).
+- **Audited Knowledge Graph (`Cytoscape.js`):** Connected subgraphs explorer, explicit separation of `verified` / `auto` links vs. `proposed` drafts, and batch auditing via `review_graph_relations()`.
+
+---
+
+## Screenshots
+
+### Documents Inspector, Bulk Selection & Nested Folders (Light Theme)
+![Documents Inspector](./docs/screenshots/documents-extracted-light.png)
+
+### Drag-and-Drop Multi-File & Folder Upload Manifest (Light Theme)
+![Upload Manifest Modal](./docs/screenshots/upload-manifest-light.png)
+
+### Audited Knowledge Graph & Connected Subgraphs Explorer (Dark Theme)
+![Knowledge Graph Subgraphs](./docs/screenshots/graph-subgraphs-dark.png)
+
+---
+
+## Quick Start
+
+### macOS (Apple Silicon / Intel) & Linux
+
 ```bash
 chmod +x install.sh start.sh
-./install.sh --verify
+./install.sh
 ./start.sh
 ```
 
-**Windows 10/11 (`install.bat` / `start.bat` или PowerShell):**
-```bat
-install.bat --verify
-start.bat
+### Windows 10 / 11
+
+Double-click **`install.bat`** (or run in PowerShell):
+
+```powershell
+.\install.ps1
+.\start.ps1
 ```
 
-Единый лаунчер (`python -m src.launcher`) запускает **Web UI (`http://127.0.0.1:8765`)**, наблюдатель `INBOX_DROP_HERE/` и локальный защищённый IPC-канал разблокировки в одном процессе.
+Then open **`http://127.0.0.1:8765/`** in your browser.
+
+Platform virtual environments stay isolated side-by-side in the same portable directory:
+- macOS: `.venv-mac/`
+- Windows: `.venv-win/`
+- Linux: `.venv-linux/`
 
 ---
 
-## Две зоны хранения и защита от индексации
+## Connecting Your AI Agent (MCP)
 
-```text
-DocVault/
-├── data/archive/         # Открыто для ОС: рассортированные файлы и подпапки (до 4 уровней)
-├── data/originals/       # Открыто для ОС: неизменённые оригиналы (двойной клик / «Открыть на ПК»)
-├── data/db/harness.db.enc# Зашифровано AES-256-GCM: FTS5 + trigram + sqlite-vec + граф + память + задачи
-├── data/parsed/*.enc     # Зашифровано AES-256-GCM: Markdown, таблицы, превью страниц
-└── data/obsidian_vault/  # Зашифрованный снимок графа (vault_bundle.enc); открытый .md-экспорт по запросу
+`setup.py` / `install.sh` / `install.ps1` generates `.mcp.json` and client-ready snippets inside `generated_mcp_configs/` without ever embedding secrets:
+
+```bash
+# Auto-register DocVault globally for a specific AI client
+python setup.py --register-mcp antigravity   # or cursor | claude-code | claude-desktop | codex | windsurf
+
+# Run full cross-platform environment diagnostics
+python setup.py --doctor
+
+# Override UI/CLI language (auto | en | ru | de | es | fr | zh | ja | pt | ko | it)
+python setup.py --doctor --lang en
 ```
 
-- **Открытые файлы пользователя:** `data/archive/` и `data/originals/` не шифруются и открываются в родных программах (Preview, Word, Excel, Finder, Explorer).
-- **Зашифрованное аналитическое ядро (`encrypt_vault = true` по умолчанию, AES-256-GCM):** база, распарсенные тексты, граф и бэкапы защищены от системных индексаторов (`.metadata_never_index`); ключ хранится в `HARNESS_MASTER_KEY`, системном `keyring` или вводится через Web UI (никогда не записывается в `.mcp.json`).
-- **Облачная оговорка:** подключённый по MCP внешний AI-агент получает доступ ко всему разблокированному архиву; при выборе облачной модели ответы MCP передаются её провайдеру. Подробнее в [SECURITY.md](./SECURITY.md).
+### 28 MCP Tools Overview
+
+| Category | MCP Tools |
+| --- | --- |
+| **Session & Ingest** | `get_harness_status`, `scan_inboxes_now`, `ingest_file_now`, `get_daily_brief` |
+| **Review Queue & Batch** | `get_review_queue`, `batch_get_passports`, `batch_update_document_analysis`, `request_recheck` |
+| **Documents & OCR** | `list_documents`, `get_document_passport`, `get_document_markdown`, `get_document_tables`, `get_page_image`, `update_page_markdown`, `update_document_analysis`, `mark_document_superseded` |
+| **Hybrid Search** | `find_exact`, `find_by_date`, `search_documents` |
+| **Folders & Graph** | `manage_folders`, `get_graph_context`, `review_graph_relations`, `export_obsidian_vault` |
+| **Memory, Tasks & Notes** | `memory_save`, `memory_search`, `add_event`, `manage_todos`, `manage_notebooks` |
+
+See [AGENTS.md](./AGENTS.md) for the mandatory External AI Agent MCP protocol.
 
 ---
 
-## Подключение внешнего AI-агента по MCP
+## Security & Safe Updates
 
-Установщик автоматически генерирует готовые конфиги (без секретов) в `generated_mcp_configs/`, `.mcp.json`, `.cursor/mcp.json` и `.vscode/mcp.json`, а во вкладке **«MCP и система»** есть регистрация в 1 клик для Antigravity, Cursor, Windsurf, Codex CLI, Claude Desktop и Claude Code.
+- **Security Model & Responsible Disclosure:** Read [SECURITY.md](./SECURITY.md). Remember that any connected MCP agent sees unlocked archive contents, and cloud LLM responses are sent to the model provider you select.
+- **Safe Updates (`git pull --ff-only` / GitHub Releases ZIP):** Click **Check Updates** -> **Apply Update** in the **MCP & System** tab or run `python setup.py --apply-update`. DocVault automatically creates a pre-update encrypted backup, deep-merges new `config.default.toml` keys into your local `config.toml`, validates SHA-256 checksums, and guards against schema downgrades.
+- **Third-Party Licenses:** See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
-Пример записи для `.mcp.json` (macOS/Linux):
-```json
-{
-  "mcpServers": {
-    "portable-doc-harness": {
-      "command": "/path/to/DocVault/.venv-mac/bin/python",
-      "args": ["-m", "src.mcp_server"]
-    }
-  }
-}
+---
+
+## Development & Verification
+
+```bash
+# Backend unit & integration tests (macOS example)
+.venv-mac/bin/pytest -v tests/test_harness.py
+
+# 200-document multi-format & multilingual stress benchmark
+.venv-mac/bin/python tests/benchmark_corpus.py --count 200
+
+# Frontend production bundle & strict TypeScript i18n check
+cd frontend && npm ci && npm run build
 ```
 
-Регламент работы агента (пакетный разбор очереди, `detail="compact"`, вложенные папки, аудит графа и `Evidence-First`) описан в [AGENTS.md](./AGENTS.md).
-
----
-
-## 5 экранов Web UI
-
-1. **Документы** — дерево вложенных папок, прямая DropZone-панель для массового перетаскивания файлов и целых папок (плюс `Ctrl+V`) с жёсткой фильтрацией поддерживаемых форматов, перечнем предпросмотра (`UploadStageModal`) и проверкой дубликатов, инспектором **«Что извлечено»** (структура, сущности, теги, таблицы с CSV), двойным кликом и кнопками нативного открытия на ПК («Открыть на ПК», «Оригинал на ПК», «Показать в папке», «В браузере», «Скачать оригинал» и «Скачать .md»).
-2. **Граф связей** — многослойный интерактивный граф (`Cytoscape.js`) со слоями документов, сущностей и тем, панелью **«Подграфы»** (связные компоненты и кластеры по папкам с изоляцией), двойным кликом открытия файла на ПК, переключателем черновиков (`proposed`), 1-hop фокусом, проверкой рёбер (`Подтвердить / Отклонить`) и быстрым переходом к карточке «Что извлечено».
-3. **Задачи и блокноты** — чек-листы и Markdown-блокноты, синхронизированные с MCP и Obsidian.
-4. **Память и события** — факты памяти AI-агентов и календарь дедлайнов/визитов (`.ics`).
-5. **MCP и система** — предупреждение о передаче данных облачным MCP, статус и блокировка/разблокировка шифрованного ядра, восстановление из бэкапов, сверка целостности `--reconcile`, безопасное автообновление из GitHub / Releases (`Проверить GitHub` / `Обновить сейчас`), явный экспорт открытого Obsidian Vault, реестр CSV/XLSX и конфиги для AI-клиентов.
-
----
-
-## Полезные команды
-
-- Диагностика: `.venv-mac/bin/python setup.py --doctor` (Windows: `.venv-win\Scripts\python.exe setup.py --doctor`)
-- Сверка файлов и БД: `.venv-mac/bin/python setup.py --reconcile`
-- Перегенерация MCP-конфигов: `.venv-mac/bin/python setup.py --mcp-configs`
-- Ручной бэкап: `.venv-mac/bin/python -m src.ingest --backup`
-- Тесты: `.venv-mac/bin/pytest -v tests/test_harness.py`
-
-## Документация, open-source проекты и лицензии
-
-- Лицензия проекта: **MIT** ([LICENSE](./LICENSE))
-- Список сторонних компонентов и копирайтов: [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)
-- Политика безопасности: [SECURITY.md](./SECURITY.md)
-- История изменений: [CHANGELOG.md](./CHANGELOG.md)
-
-Используемые технологии:
-- **Парсинг и OCR:** [LiteParse](https://pypi.org/project/liteparse/) (`OCRia-nano`), `pypdfium2`, `python-docx`, `openpyxl`, `xlrd`, `striprtf`
-- **Поиск и база данных:** SQLite FTS5 + `trigram`, [sqlite-vec](https://github.com/asg017/sqlite-vec), [FastEmbed](https://github.com/qdrant/fastembed) (`intfloat/multilingual-e5-small`, `BAAI/bge-reranker-v2-m3`)
-- **MCP и Web UI:** [FastMCP](https://github.com/jlowin/fastmcp), [FastAPI](https://fastapi.tiangolo.com/), React, [Cytoscape.js](https://js.cytoscape.org/), Tailwind CSS, Lucide Icons
-- **Криптография:** `cryptography` (AES-256-GCM + PBKDF2-HMAC-SHA256) и системный `keyring`
+Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md).

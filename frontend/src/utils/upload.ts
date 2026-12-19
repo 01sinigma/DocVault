@@ -1,3 +1,4 @@
+import type { TranslationKey } from '../i18n';
 import type { RejectedUploadFile } from '../types';
 
 export const DEFAULT_SUPPORTED_EXTENSIONS = [
@@ -24,12 +25,12 @@ export const DEFAULT_SUPPORTED_EXTENSIONS = [
   '.zip',
 ];
 
-export const SUPPORTED_FORMAT_GROUPS: Array<{ label: string; exts: string[] }> = [
-  { label: 'Документы', exts: ['.pdf', '.docx', '.doc', '.odt', '.rtf', '.txt', '.md'] },
-  { label: 'Таблицы', exts: ['.xlsx', '.xls', '.csv'] },
-  { label: 'Почта и календарь', exts: ['.eml', '.msg', '.ics'] },
-  { label: 'Сканы и фото (OCR)', exts: ['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff', '.bmp'] },
-  { label: 'Архивы', exts: ['.zip'] },
+export const SUPPORTED_FORMAT_GROUPS: Array<{ labelKey: TranslationKey; exts: string[] }> = [
+  { labelKey: 'fmtGroupDocs', exts: ['.pdf', '.docx', '.doc', '.odt', '.rtf', '.txt', '.md'] },
+  { labelKey: 'fmtGroupTables', exts: ['.xlsx', '.xls', '.csv'] },
+  { labelKey: 'fmtGroupMail', exts: ['.eml', '.msg', '.ics'] },
+  { labelKey: 'fmtGroupScans', exts: ['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff', '.bmp'] },
+  { labelKey: 'fmtGroupArchives', exts: ['.zip'] },
 ];
 
 const IGNORED_SYSTEM_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
@@ -130,6 +131,7 @@ export function collectFileList(files: FileList | File[]): RawUploadItem[] {
 export function partitionUploadItems(
   rawItems: RawUploadItem[],
   supportedExts: string[],
+  tFn?: (key: TranslationKey, vars?: Record<string, string | number>) => string,
 ): {
   accepted: RawUploadItem[];
   rejected: RejectedUploadFile[];
@@ -149,15 +151,20 @@ export function partitionUploadItems(
     if (isSupportedExtension(it.file.name, supportedExts)) {
       accepted.push({ file: it.file, relativePath: rel });
     } else {
+      const reason = ext
+        ? tFn
+          ? tFn('unsupportedFormatReason', { ext })
+          : `Format ${ext} is not supported`
+        : tFn
+          ? tFn('noExtUnsupportedReason')
+          : 'Files without extension are not supported';
       rejected.push({
         id: `rej_${Date.now()}_${idx}_${rel}`,
         name: it.file.name,
         relativePath: rel,
-        ext: ext || '(без расширения)',
+        ext: ext || (tFn ? tFn('extNone') : '(no extension)'),
         size: it.file.size,
-        reason: ext
-          ? `Формат ${ext} не поддерживается`
-          : 'Файл без расширения не поддерживается',
+        reason,
       });
     }
   });
@@ -165,7 +172,7 @@ export function partitionUploadItems(
   return { accepted, rejected, ignoredSystemCount };
 }
 
-export function computeTargetPreviewPath(baseTopic: string, relativePath: string): string {
+export function computeTargetPreviewPath(baseTopic: string, relativePath: string, autoDetectLabel = 'Auto-detect'): string {
   const cleanRel = (relativePath || '').replace(/\\/g, '/');
   const slashIdx = cleanRel.lastIndexOf('/');
   const relDir = slashIdx > 0 ? cleanRel.slice(0, slashIdx) : '';
@@ -173,5 +180,5 @@ export function computeTargetPreviewPath(baseTopic: string, relativePath: string
   if (relDir && base) return `${base}/${relDir}`;
   if (relDir) return relDir;
   if (base) return base;
-  return 'Автоопределение';
+  return autoDetectLabel;
 }

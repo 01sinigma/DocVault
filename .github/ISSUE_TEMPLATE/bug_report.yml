@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug or reproducible issue in DocVault
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 10/11
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DocVault Version / Commit
+      placeholder: "e.g. v1.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: locale
+    attributes:
+      label: UI / Document Language
+      options:
+        - en
+        - ru
+        - de
+        - es
+        - fr
+        - zh
+        - ja
+        - pt
+        - ko
+        - it
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly. Do NOT paste personal documents, private keys, or credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start DocVault...
+        2. Upload or call MCP tool...
+        3. Observe error...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output (setup.py --doctor / logs)
+      render: text

@@ -1,29 +1,29 @@
-# Политика безопасности DocVault
+# Security Policy — DocVault
 
-## Модель безопасности и две зоны хранения
+## Two-Zone Security Architecture
 
-DocVault придерживается архитектуры с разделением на две чёткие зоны хранения:
+DocVault separates storage into two distinct security zones:
 
-1. **Открытые пользовательские файлы (НЕ шифруются):**
-   - `data/archive/` — рассортированные по многоуровневым папкам документы;
-   - `data/originals/` — неизменённые копии загруженных оригиналов.
-   Эти файлы предназначены для мгновенного нативного открытия по двойному клику в ОС (Preview, Word, Excel, Finder, Explorer).
+1. **Open User Files (NOT encrypted):**
+   - `data/archive/` — documents sorted into nested folders with canonical filenames;
+   - `data/originals/` — byte-for-byte copies of originally ingested files.
+   These folders remain standard OS files so you can open them natively on double-click in Finder, Explorer, Preview, Word, Excel, or LibreOffice.
 
-2. **Зашифрованное аналитическое ядро (`encrypt_vault = true` по умолчанию, AES-256-GCM):**
-   - Индекс SQLite (`data/db/harness.db.enc`), распарсенный Markdown, таблицы, реквизиты и PNG-превью страниц (`data/parsed/*.enc`), снимок графа Obsidian (`data/obsidian_vault/vault_bundle.enc`) и резервные копии (`data/backups/*.db.enc`) шифруются алгоритмом **AES-256-GCM** с выводом ключа **PBKDF2-HMAC-SHA256**.
-   - Служебные каталоги помечаются `.metadata_never_index`, чтобы Spotlight / Windows Search / grep по диску не индексировали извлечённый текст и базу.
+2. **Encrypted Analytical Core (`encrypt_vault = true` by default, AES-256-GCM):**
+   - The SQLite index (`data/db/harness.db.enc`), parsed Markdown pages, extracted tables, structured entities, rendered PNG page previews (`data/parsed/*.enc`), encrypted Obsidian graph bundle (`data/obsidian_vault/vault_bundle.enc`), and backups (`data/backups/*.db.enc`) are encrypted with **AES-256-GCM** using **PBKDF2-HMAC-SHA256** key derivation.
+   - Internal service directories include `.metadata_never_index` markers so Spotlight, Windows Search, and disk indexers avoid indexing extracted text or database artifacts.
 
-## Управление мастер-ключом и защита локального сервера
+## Key Management & Local Server Hardening
 
-- **Приоритет источника ключа:** переменная окружения `HARNESS_MASTER_KEY` → системное хранилище ОС (`keyring`) → ручной ввод в Web UI / IPC (`423 Locked`). Мастер-ключ **никогда** не записывается в `.mcp.json` или конфиги AI-клиентов.
-- **Только `localhost` + CSRF-защита:** FastAPI-сервер по умолчанию слушает только `127.0.0.1:8765`, проверяет `Host`, `Origin` и `Referer` на модифицирующих запросах (`POST`/`PATCH`/`DELETE`) и ограничивает `open-native` / `reveal` строгим `is_relative_to(root_dir)`.
-- **Безопасность импорта и архивов:** `ingest_file_now()` блокирует `~/.ssh`, `~/.aws`, `~/.gnupg`, `/etc`, `.env`, `mcp_config.json`, симлинки и внутренний каталог `data/`. Распаковка ZIP защищена от Zip-Slip, симлинков и Zip-Bomb (лимит файлов, объёма, степени сжатия и глубины вложенности).
+- **Key resolution order:** `HARNESS_MASTER_KEY` environment variable -> OS credential store (`keyring`) -> interactive Web UI / IPC unlock (`423 Locked`). The master key is **never** written into `.mcp.json` or external AI client configuration files.
+- **Loopback-only + CSRF protection:** The FastAPI Web UI binds strictly to `127.0.0.1:8765`, validates `Host`, `Origin`, and `Referer` headers on state-changing requests (`POST`, `PATCH`, `DELETE`), and constrains `/open-native` and `/reveal` strictly via `is_relative_to(root_dir)`.
+- **Ingest, watched-folder & archive safety:** `ingest_file_now()` and watched-folder rules block `~/.ssh`, `~/.aws`, `~/.gnupg`, `/etc`, `.env`, `mcp_config.json`, symlinks, ancestor directories of `root_dir`, and direct access to `data/`. ZIP extraction enforces Zip-Slip path containment, symlink rejection, and Zip-Bomb limits (max files, decompressed size, compression ratio, and recursion depth).
 
-## Важные предупреждения пользователю
+## Important Operational Notices
 
-- **Внешние AI-агенты по MCP:** подключённый агент получает доступ ко всему разблокированному архиву через 28 инструментов MCP. При использовании облачных моделей данные из ответов MCP отправляются провайдеру выбранной модели.
-- **Облачная синхронизация (OneDrive / iCloud Drive / Dropbox / Google Drive):** не рекомендуется хранить каталог `data/` в облачном диске — даже зашифрованное ядро при одновременном запуске на двух устройствах может создать конфликты синхронизации, а открытые файлы в `data/archive/` и `data/originals/` синхронизируются в облако как обычные файлы. Диагностика `--doctor` предупреждает, если проект расположен в облачном каталоге.
+- **External MCP AI Agents:** Any connected MCP client has access to all unlocked documents through DocVault's 28 MCP tools. When using a cloud-hosted model, data returned in MCP tool responses is transmitted to that model's provider.
+- **Cloud Sync Folders (iCloud Drive / OneDrive / Dropbox / Google Drive):** Do not place the DocVault `data/` directory inside a cloud-synced folder. Concurrent runs across devices can corrupt file state, and open files in `data/archive/` and `data/originals/` will synchronize externally. Run `python setup.py --doctor` to detect synced workspace paths.
 
-## Сообщение об уязвимостях
+## Reporting a Vulnerability
 
-Если вы обнаружили проблему безопасности, **не открывайте публичный issue с эксплойтом** — отправьте приватное сообщение через вкладку **Security → Advisories** в репозитории GitHub `01sinigma/DocVault`.
+If you discover a security vulnerability, **please do not open a public GitHub issue with exploit details**. Submit a private report through **Security -> Advisories** in `01sinigma/DocVault`.

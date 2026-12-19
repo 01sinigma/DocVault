@@ -22,10 +22,12 @@ import numpy as np
 
 from .config import (
     HarnessConfig,
+    check_sensitive_system_path,
     normalize_folder_path,
     sanitize_windows_filename,
     to_portable_relpath,
 )
+from .i18n import t as i18n_t
 from .crypto_vault import (
     get_active_vault_session,
     refresh_active_vault_session,
@@ -49,6 +51,7 @@ from .parser import (
 )
 
 _INGEST_THREAD_LOCK = threading.RLock()
+_WATCHED_SYNC_LOCK = threading.Lock()
 _ZIP_MAX_FILES = 500
 _ZIP_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _ZIP_MAX_RATIO = 100
@@ -1169,6 +1172,179 @@ def ingest_pending_inbox(cfg: HarnessConfig | None = None) -> list[dict[str, Any
     return results
 
 
+def validate_watched_folder_path(
+    raw_path: str,
+    cfg: HarnessConfig,
+    *,
+    locale: str = "en",
+) -> tuple[Path | None, str | None]:
+    """Validate an external watched folder path for existence and security policy."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return None, i18n_t("watched_invalid_path", locale, path=raw_path)
+    cand = Path(raw).expanduser()
+    try:
+        if cand.is_symlink():
+            return None, i18n_t("watched_symlink_forbidden", locale)
+    except OSError:
+        return None, i18n_t("watched_invalid_path", locale, path=raw_path)
+    if not cand.exists() or not cand.is_dir():
+        return None, i18n_t("watched_invalid_path", locale, path=raw_path)
+    blocked = check_sensitive_system_path(cand, cfg=cfg, for_watched_dir=True)
+    if blocked:
+        return None, i18n_t("watched_forbidden_path", locale, path=raw_path)
+    return cand.resolve(), None
+
+
+def _resolve_watched_target_topic(rule: dict[str, Any], file_path: Path, watch_root: Path, cfg: HarnessConfig) -> str | None:
+    base_topic = str(rule.get("target_topic") or "").strip()
+    rel_parent = ""
+    if rule.get("recursive", True):
+        try:
+            rel_p = file_path.resolve().parent.relative_to(watch_root.resolve())
+            if str(rel_p) not in {".", ""}:
+                rel_parent = rel_p.as_posix()
+        except Exception:
+            rel_parent = ""
+    combined = f"{base_topic}/{rel_parent}".strip("/") if (base_topic and rel_parent) else (base_topic or rel_parent)
+    if not combined:
+        return None
+    return cfg.resolve_existing_topic(combined)
+
+
+def _ingest_watched_file(
+    file_path: Path,
+    rule: dict[str, Any],
+    watch_root: Path,
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    parser: DocumentParser,
+    embedder: LocalEmbedder,
+    *,
+    defer_obsidian: bool = False,
+) -> dict[str, Any] | None:
+    if not file_path.is_file() or file_path.is_symlink():
+        return None
+    if _is_ignored_inbox_file(file_path, watch_root) or file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return None
+    if check_sensitive_system_path(file_path, cfg=cfg, for_watched_dir=False):
+        return None
+    try:
+        st = file_path.stat()
+    except OSError:
+        return None
+
+    cached = db.get_watched_sync_entry(str(rule["id"]), str(file_path.resolve()))
+    if cached and int(cached["mtime_ns"]) == int(st.st_mtime_ns) and int(cached["size_bytes"]) == int(st.st_size):
+        st_name = str(cached.get("status") or "")
+        if (cached.get("doc_id") and db.document_exists(str(cached["doc_id"]))) or st_name in {"quarantined", "zip_unpacked"}:
+            return None
+
+    sha = sha256_file(file_path)
+    move_file = str(rule.get("mode") or "copy").lower() == "move"
+    topic_hint = _resolve_watched_target_topic(rule, file_path, watch_root, cfg)
+    res = ingest_file(
+        file_path,
+        cfg,
+        db,
+        parser,
+        embedder,
+        move_from_inbox=move_file,
+        forced_topic=topic_hint,
+        defer_obsidian_export=defer_obsidian,
+    )
+    if not move_file:
+        db.upsert_watched_sync_entry(
+            rule_id=str(rule["id"]),
+            source_path=str(file_path.resolve()),
+            mtime_ns=int(st.st_mtime_ns),
+            size_bytes=int(st.st_size),
+            sha256=sha,
+            doc_id=str(res.get("doc_id") or ""),
+            status=str(res.get("status") or "ingested"),
+        )
+    return res
+
+
+def sync_watched_folders(
+    cfg: HarnessConfig | None = None,
+    *,
+    rule_id: str | None = None,
+    locale: str = "en",
+) -> dict[str, Any]:
+    """Scan configured local watched folders and ingest new/modified supported files."""
+    with _WATCHED_SYNC_LOCK:
+        c, db, parser, embedder = build_pipeline(cfg)
+        rules = [
+            r
+            for r in c.watched_folders
+            if r.get("enabled", True) and (not rule_id or r.get("id") == rule_id)
+        ]
+        summary: dict[str, Any] = {
+            "ok": True,
+            "folders_checked": len(rules),
+            "processed": 0,
+            "skipped_unchanged": 0,
+            "errors": [],
+            "results": [],
+        }
+        for rule in rules:
+            watch_root, err = validate_watched_folder_path(str(rule["path"]), c, locale=locale)
+            if err or watch_root is None:
+                summary["errors"].append({"id": rule["id"], "path": rule["path"], "error": err or "invalid path"})
+                continue
+            iterator = watch_root.rglob("*") if rule.get("recursive", True) else watch_root.iterdir()
+            for item in sorted(iterator):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                if _is_ignored_inbox_file(item, watch_root) or item.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                try:
+                    res = _ingest_watched_file(
+                        item,
+                        rule,
+                        watch_root,
+                        c,
+                        db,
+                        parser,
+                        embedder,
+                        defer_obsidian=True,
+                    )
+                    if res is None:
+                        summary["skipped_unchanged"] += 1
+                    else:
+                        summary["processed"] += 1
+                        summary["results"].append(
+                            {
+                                "rule_id": rule["id"],
+                                "filename": item.name,
+                                "status": res.get("status"),
+                                "doc_id": res.get("doc_id", ""),
+                                "topic": res.get("topic", ""),
+                            }
+                        )
+                except Exception as exc:
+                    summary["errors"].append({"id": rule["id"], "file": item.name, "error": str(exc)})
+
+        if summary["processed"] > 0:
+            if c.auto_export_obsidian:
+                try:
+                    from .obsidian_export import export_obsidian_vault
+
+                    export_obsidian_vault(c, db, export_plain=False)
+                except Exception:
+                    pass
+            if c.encrypt_vault:
+                seal_active_vault_session(c)
+        log_event(
+            c.logs_dir,
+            "watched_folders",
+            "sync_completed",
+            {"folders": len(rules), "processed": summary["processed"], "errors": len(summary["errors"])},
+        )
+        return summary
+
+
 def _wait_until_file_stable(path: Path, checks: int | None = None, interval: float | None = None, max_wait: float = 15.0) -> bool:
     """Wait until dropped/copied file stops changing size and can be opened exclusively for reading."""
     deadline = time.monotonic() + max_wait
@@ -1206,13 +1382,37 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
 
     c, db, parser, embedder = build_pipeline(cfg)
     ingest_pending_inbox(c)
+    sync_watched_folders(c, locale=c.effective_locale())
 
-    work_q: queue.Queue[Path] = queue.Queue()
+    work_q: queue.Queue[tuple[Path, dict[str, Any] | None, Path | None]] = queue.Queue()
     pending_lock = threading.Lock()
     pending_paths: set[str] = set()
     ev_stop = stop_event or threading.Event()
+    watched_rules_by_id: dict[str, tuple[dict[str, Any], Path]] = {}
 
-    def _process_path(p: Path) -> None:
+    def _find_watched_match(p: Path) -> tuple[dict[str, Any], Path] | None:
+        try:
+            rp = p.resolve()
+        except Exception:
+            return None
+        for _, (rule, wroot) in list(watched_rules_by_id.items()):
+            if rp.is_relative_to(wroot):
+                if rule.get("recursive", True) or rp.parent == wroot:
+                    return rule, wroot
+        return None
+
+    def _process_path(p: Path, watched_rule: dict[str, Any] | None = None, watch_root: Path | None = None) -> None:
+        if watched_rule is not None and watch_root is not None:
+            if not _wait_until_file_stable(p):
+                return
+            try:
+                res = _ingest_watched_file(p, watched_rule, watch_root, c, db, parser, embedder)
+                if res is not None:
+                    print(f"[watch:synced] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+            except Exception as exc:
+                print(f"[watch:synced:error] {p.name}: {exc}")
+            return
+
         inbox_root = next((r for r in c.all_inbox_dirs if p.resolve().is_relative_to(r.resolve())), None)
         if _is_ignored_inbox_file(p, inbox_root) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
             return
@@ -1237,11 +1437,11 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
     def _worker() -> None:
         while not ev_stop.is_set() or not work_q.empty():
             try:
-                p = work_q.get(timeout=0.4)
+                p, w_rule, w_root = work_q.get(timeout=0.4)
             except queue.Empty:
                 continue
             try:
-                _process_path(p)
+                _process_path(p, w_rule, w_root)
             finally:
                 with pending_lock:
                     pending_paths.discard(str(p))
@@ -1252,18 +1452,20 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
 
     class _Handler(FileSystemEventHandler):
         def _enqueue(self, p: Path) -> None:
-            inbox_root = next((r for r in c.all_inbox_dirs if p.resolve().is_relative_to(r.resolve())), None)
-            if _is_ignored_inbox_file(p, inbox_root) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            w_match = _find_watched_match(p)
+            w_rule, w_root = w_match if w_match else (None, None)
+            root_ref = w_root or next((r for r in c.all_inbox_dirs if p.resolve().is_relative_to(r.resolve())), None)
+            if _is_ignored_inbox_file(p, root_ref) or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 return
             if not c.ingest_sequential:
-                _process_path(p)
+                _process_path(p, w_rule, w_root)
                 return
             key = str(p)
             with pending_lock:
                 if key in pending_paths:
                     return
                 pending_paths.add(key)
-            work_q.put(p)
+            work_q.put((p, w_rule, w_root))
 
         def on_created(self, event):
             if event.is_directory:
@@ -1281,17 +1483,62 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
             self._enqueue(Path(event.src_path))
 
     observer = Observer()
-    watched: list[str] = []
+    watched_handles: dict[str, Any] = {}
+    watched_inbox: list[str] = []
     for inbox_dir in c.all_inbox_dirs:
         inbox_dir.mkdir(parents=True, exist_ok=True)
         observer.schedule(_Handler(), str(inbox_dir), recursive=True)
-        watched.append(str(inbox_dir))
+        watched_inbox.append(str(inbox_dir))
+
+    def _refresh_watched_observers() -> bool:
+        added_new = False
+        desired: dict[str, tuple[dict[str, Any], Path]] = {}
+        for rule in c.watched_folders:
+            if not rule.get("enabled", True):
+                continue
+            wroot, err = validate_watched_folder_path(str(rule["path"]), c, locale=c.effective_locale())
+            if err or wroot is None:
+                continue
+            desired[str(rule["id"])] = (rule, wroot)
+
+        for rid in list(watched_handles.keys()):
+            old_rule, old_root = watched_rules_by_id.get(rid, (None, None))
+            new_pair = desired.get(rid)
+            if new_pair is None or new_pair[1] != old_root or bool(new_pair[0].get("recursive", True)) != bool((old_rule or {}).get("recursive", True)):
+                try:
+                    observer.unschedule(watched_handles.pop(rid))
+                except Exception:
+                    watched_handles.pop(rid, None)
+                watched_rules_by_id.pop(rid, None)
+
+        for rid, (rule, wroot) in desired.items():
+            if rid not in watched_handles:
+                try:
+                    watched_handles[rid] = observer.schedule(_Handler(), str(wroot), recursive=bool(rule.get("recursive", True)))
+                    watched_rules_by_id[rid] = (rule, wroot)
+                    added_new = True
+                except Exception:
+                    pass
+            else:
+                watched_rules_by_id[rid] = (rule, wroot)
+        return added_new
+
+    _refresh_watched_observers()
     observer.start()
-    print(f"[watch] Monitoring inboxes (sequential={c.ingest_sequential}): {', '.join(watched)}")
+    last_cfg_mtime = c.config_path.stat().st_mtime if c.config_path.is_file() else 0.0
+    print(f"[watch] Monitoring inboxes (sequential={c.ingest_sequential}): {', '.join(watched_inbox)}")
     try:
         interval = max(0.5, float(c.raw.get("server", {}).get("watch_interval_sec", 2)))
         while not ev_stop.wait(interval):
-            pass
+            try:
+                cur_mtime = c.config_path.stat().st_mtime if c.config_path.is_file() else 0.0
+                if cur_mtime > last_cfg_mtime:
+                    last_cfg_mtime = cur_mtime
+                    c = HarnessConfig.load(c.config_path)
+                    if _refresh_watched_observers():
+                        sync_watched_folders(c, locale=c.effective_locale())
+            except Exception:
+                pass
     except KeyboardInterrupt:
         ev_stop.set()
     finally:

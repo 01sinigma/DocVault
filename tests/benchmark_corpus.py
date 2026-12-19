@@ -76,7 +76,7 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
         "table_probes": [],
         "semantic_probes": [],
         "graph_pairs": [],
-        "local_only_canaries": [],
+        "multilingual_date_probes": [],
     }
 
     # Semantic scenarios planted in distinct formats without exact IDs in the query
@@ -89,11 +89,16 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
     ]
 
     formats = ["txt", "md", "csv", "docx", "xlsx", "odt", "doc", "rtf", "eml", "pdf", "png", "jpg"]
-    n_private = max(4, count // 20)
+    multilingual_samples = [
+        ("2026-08-21", "契約書 2026年8月21日 請求明細"),
+        ("2026-09-14", "계약서 2026년 9월 14일 지급 내역"),
+        ("2026-10-18", "Mietvertrag vom 18. Oktober 2026 Anlage"),
+        ("2026-11-04", "Contrat du 4 novembre 2026 facture"),
+        ("2026-07-12", "Contrato de 12 de julio de 2026 pago"),
+    ]
 
     for idx in range(count):
         fmt = formats[idx % len(formats)]
-        is_private = idx >= (count - n_private)
         inn = f"77{10000000 + idx:08d}"
         phone = f"+7 (916) {100 + (idx % 899):03d}-{(idx * 7) % 90 + 10:02d}-{(idx * 13) % 90 + 10:02d}"
         iban = f"DE8937040044{1000000000 + idx:010d}"
@@ -104,8 +109,12 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
         email_addr = f"partner{idx}@bench-vault.example"
 
         extra_text = ""
-        if not is_private and idx < len(scenarios):
+        if idx < len(scenarios):
             extra_text = scenarios[idx][0]
+        elif fmt == "txt" and (idx // len(formats)) < len(multilingual_samples):
+            ml_iso, ml_snippet = multilingual_samples[idx // len(formats)]
+            extra_text = ml_snippet
+            gt["multilingual_date_probes"].append({"idx": idx, "exact_date": ml_iso})
 
         base_body = (
             f"Документ {doc_num} от {ru_date}. ИНН {inn}. Телефон {phone}. "
@@ -113,7 +122,7 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
         )
 
         # Share INN between pair (0, 12) and (1, 13) for graph relation testing
-        if idx in (12, 13) and not is_private:
+        if idx in (12, 13):
             pair_inn = f"77{10000000 + (idx - 12):08d}"
             base_body += f" Связанный ИНН партнёра: ИНН {pair_inn}."
             gt["graph_pairs"].append({"a_idx": idx - 12, "b_idx": idx, "inn": pair_inn})
@@ -166,7 +175,6 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
             "path": str(fpath),
             "filename": fname,
             "fmt": fmt,
-            "privacy_level": "local_only" if is_private else "standard",
             "inn": inn,
             "phone": phone,
             "iban": iban,
@@ -177,19 +185,16 @@ def generate_corpus(corpus_dir: Path, count: int) -> dict[str, Any]:
         }
         gt["files"].append(rec)
 
-        if is_private:
-            gt["local_only_canaries"].append({"inn": inn, "sku": sku, "iban": iban})
-        else:
-            if fmt not in ("png", "jpg", "pdf") and idx % 5 == 0:
-                gt["exact_probes"].append({"idx": idx, "query": inn, "fmt": fmt})
-            if fmt in ("docx", "xlsx", "odt", "csv") and (idx // 12) % 2 == 0:
-                gt["table_probes"].append({"idx": idx, "sku": sku, "fmt": fmt})
-            if fmt in ("png", "jpg", "pdf") and (idx // 12) % 3 == 0:
-                gt.setdefault("visual_probes", []).append({"idx": idx, "query": sku, "fmt": fmt})
-            if fmt not in ("png", "jpg", "pdf") and idx % 15 == 0:
-                gt["date_probes"].append({"idx": idx, "exact_date": iso_date})
-            if idx < len(scenarios):
-                gt["semantic_probes"].append({"idx": idx, "query": scenarios[idx][1]})
+        if fmt not in ("png", "jpg", "pdf") and idx % 5 == 0:
+            gt["exact_probes"].append({"idx": idx, "query": inn, "fmt": fmt})
+        if fmt in ("docx", "xlsx", "odt", "csv") and (idx // 12) % 2 == 0:
+            gt["table_probes"].append({"idx": idx, "sku": sku, "fmt": fmt})
+        if fmt in ("png", "jpg", "pdf") and (idx // 12) % 3 == 0:
+            gt.setdefault("visual_probes", []).append({"idx": idx, "query": sku, "fmt": fmt})
+        if fmt not in ("png", "jpg", "pdf") and idx % 15 == 0:
+            gt["date_probes"].append({"idx": idx, "exact_date": iso_date})
+        if idx < len(scenarios):
+            gt["semantic_probes"].append({"idx": idx, "query": scenarios[idx][1]})
 
     return gt
 
@@ -198,13 +203,15 @@ def run_benchmark(count: int) -> dict[str, Any]:
     tmp_root = Path(tempfile.mkdtemp(prefix="docvault_bench_")).resolve()
     try:
         cfg_path = tmp_root / "config.toml"
-        shutil.copy2(REPO_ROOT / "config.toml", cfg_path)
+        src_cfg = (REPO_ROOT / "config.toml") if (REPO_ROOT / "config.toml").is_file() else (REPO_ROOT / "config.default.toml")
+        shutil.copy2(src_cfg, cfg_path)
         with cfg_path.open("rb") as fh:
             raw_cfg = tomllib.load(fh)
         raw_cfg.setdefault("paths", {})
         raw_cfg["paths"]["ocria_cache_dir"] = str(REPO_ROOT / "models" / "ocria-nano")
         raw_cfg["paths"]["embedder_cache_dir"] = str(REPO_ROOT / "models" / "embedder")
         raw_cfg["paths"]["reranker_cache_dir"] = str(REPO_ROOT / "models" / "reranker")
+        raw_cfg.setdefault("security", {})["encrypt_vault"] = False
         cfg = HarnessConfig(raw=raw_cfg, config_path=cfg_path, root_dir=tmp_root)
         cfg.save()
         cfg.ensure_directories()
@@ -220,10 +227,10 @@ def run_benchmark(count: int) -> dict[str, Any]:
 
         # Bind MCP runtime to isolated temp environment
         mcp_server._CFG = cfg
+        mcp_server._CFG_MTIME = 0.0
         mcp_server._DB = db
         mcp_server._EMBEDDER = embedder
         mcp_server._RERANKER = None
-        mcp_server._TRUSTED_OFFLINE_MCP = False
 
         corpus_dir = tmp_root / "corpus"
         gt = generate_corpus(corpus_dir, count)
@@ -243,7 +250,6 @@ def run_benchmark(count: int) -> dict[str, Any]:
                 parser,
                 embedder,
                 move_from_inbox=False,
-                privacy_level=item["privacy_level"],
             )
             if res.get("doc_id"):
                 idx_to_doc_id[item["idx"]] = res["doc_id"]
@@ -296,7 +302,8 @@ def run_benchmark(count: int) -> dict[str, Any]:
                 sem_hit1 += 1
             if did and did in top_ids[:3]:
                 sem_hit3 += 1
-            if hits and hits[0].get("evidence", {}).get("web_ui_url"):
+            ev_obj = (hits[0].get("ev") or hits[0].get("evidence") or {}) if hits else {}
+            if ev_obj.get("u") or ev_obj.get("web_ui_url"):
                 evidence_ok += 1
 
         # 5. Graph relation probes
@@ -310,26 +317,15 @@ def run_benchmark(count: int) -> dict[str, Any]:
                 if db_id in node_ids:
                     graph_hits += 1
 
-        # 6. Zero local_only leaks in MCP
-        private_doc_ids = {
-            idx_to_doc_id[f["idx"]]
-            for f in gt["files"]
-            if f["privacy_level"] == "local_only" and f["idx"] in idx_to_doc_id
-        }
-        leaks = 0
-        for canary in gt["local_only_canaries"]:
-            fe = mcp_server.find_exact(canary["inn"], limit=10)
-            if fe.get("entity_matches") or fe.get("text_matches"):
-                leaks += 1
-            sh = mcp_server.search_documents(canary["sku"], limit=5, use_reranker=False)
-            if any(
-                h.get("doc_id") in private_doc_ids
-                or h.get("privacy_level") == "local_only"
-                or canary["sku"] in (h.get("parent_text", "") + h.get("snippet", ""))
-                or canary["inn"] in (h.get("parent_text", "") + h.get("snippet", ""))
-                for h in sh
-            ):
-                leaks += 1
+        # 6. Multilingual date probes (CJK, DE, FR, ES)
+        ml_date_hits = 0
+        ml_probes = gt.get("multilingual_date_probes", [])
+        for mp in ml_probes:
+            did = idx_to_doc_id.get(mp["idx"])
+            d_res = mcp_server.find_by_date(exact_date=mp["exact_date"], limit=20)
+            found = {m["doc_id"] for m in d_res.get("date_mentions", [])} | {d["doc_id"] for d in d_res.get("documents", [])}
+            if did and did in found:
+                ml_date_hits += 1
 
         # 7. Real OCR extraction check on rendered PDF/PNG/JPG scans
         visual_exact_hits = 0
@@ -361,10 +357,11 @@ def run_benchmark(count: int) -> dict[str, Any]:
             "semantic_hit1": f"{sem_hit1}/{len(gt['semantic_probes'])}",
             "semantic_hit3": f"{sem_hit3}/{len(gt['semantic_probes'])}",
             "evidence_present": f"{evidence_ok}/{len(gt['semantic_probes'])}",
+            "multilingual_date_recall": f"{ml_date_hits}/{len(ml_probes)}",
+            "multilingual_date_recall_pct": round(100.0 * ml_date_hits / max(1, len(ml_probes)), 2),
             "graph_recall": f"{graph_hits}/{len(gt['graph_pairs'])}",
             "visual_ocr_ingested": f"{visual_ok}/{visual_total}",
             "visual_ocr_exact_recall": f"{visual_exact_hits}/{len(visual_probes)}",
-            "local_only_leaks": leaks,
             "db_integrity_ok": bool(integrity["ok"]),
         }
     finally:
@@ -385,7 +382,7 @@ def main() -> None:
         rep["exact_recall_pct"] < 100.0
         or rep["table_recall_pct"] < 100.0
         or rep["date_recall_pct"] < 100.0
-        or rep["local_only_leaks"] != 0
+        or rep["multilingual_date_recall_pct"] < 100.0
         or not rep["db_integrity_ok"]
     ):
         sys.exit(1)

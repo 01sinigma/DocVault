@@ -143,21 +143,46 @@ _MONTH_MAP: dict[str, int] = {
     # English
     "january": 1, "february": 2, "march": 3, "may": 5,
     "june": 6, "july": 7, "october": 10, "december": 12, "dec": 12,
+    # Spanish
+    "enero": 1, "ene": 1, "febrero": 2, "marzo": 3, "abril": 4, "abr": 4,
+    "mayo": 5, "junio": 6, "julio": 7, "agosto": 8, "ago": 8,
+    "septiembre": 9, "setiembre": 9, "octubre": 10, "oct": 10,
+    "noviembre": 11, "diciembre": 12, "dic": 12,
+    # French
+    "janvier": 1, "janv": 1, "février": 2, "fevrier": 2, "févr": 2,
+    "mars": 3, "avril": 4, "avr": 4, "juin": 6, "juillet": 7, "juil": 7,
+    "août": 8, "aout": 8, "septembre": 9, "octobre": 10, "novembre": 11,
+    "décembre": 12, "decembre": 12, "déc": 12,
+    # Portuguese
+    "janeiro": 1, "fevereiro": 2, "março": 3, "marco": 3, "maio": 5,
+    "junho": 6, "julho": 7, "setembro": 9, "set": 9, "outubro": 10, "out": 10,
+    "novembro": 11, "dezembro": 12, "dez": 12,
+    # Italian
+    "gennaio": 1, "gen": 1, "febbraio": 2, "marzo": 3, "aprile": 4,
+    "maggio": 5, "mag": 5, "giugno": 6, "giu": 6, "luglio": 7, "lug": 7,
+    "settembre": 9, "ottobre": 10, "ott": 10, "dicembre": 12,
 }
 _MONTH_WORDS = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
 DATE_RE = re.compile(
-    rf"\b(?:\d{{2}}\.\d{{2}}\.\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}}"
-    rf"|«?\d{{1,2}}»?\s*\.?\s*(?:{_MONTH_WORDS})\s+\d{{4}}"
-    rf"|(?:{_MONTH_WORDS})\s+\d{{1,2}},?\s+\d{{4}})\b",
+    rf"(?:\b(?:\d{{2}}\.\d{{2}}\.\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}}"
+    rf"|«?\d{{1,2}}»?\s*\.?\s*(?:de\s+|del\s+)?(?:{_MONTH_WORDS})\s+(?:de\s+|del\s+)?\d{{4}}"
+    rf"|(?:{_MONTH_WORDS})\s+\d{{1,2}},?\s+\d{{4}})\b"
+    rf"|\d{{4}}\s*年\s*\d{{1,2}}\s*月\s*\d{{1,2}}\s*日"
+    rf"|\d{{4}}\s*년\s*\d{{1,2}}\s*월\s*\d{{1,2}}\s*일)",
     re.IGNORECASE,
 )
 
 
 def normalize_multilingual_date(raw: str) -> str:
-    """Normalize RU/DE/EN dates (15.05.2026, 15 мая 2026, 3. März 2026, May 15, 2026) into YYYY-MM-DD."""
+    """Normalize dates across EN/RU/DE/ES/FR/PT/IT/ZH/JA/KO into YYYY-MM-DD."""
     s = (raw or "").strip().replace("«", "").replace("»", "")
     if not s:
         return ""
+    m_cjk = re.match(r"^(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]?$", s)
+    if m_cjk:
+        y, mo, d = int(m_cjk.group(1)), int(m_cjk.group(2)), int(m_cjk.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
     m_iso = re.match(r"^(\d{4})[-./](\d{2})[-./](\d{2})", s)
     if m_iso:
         return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
@@ -166,13 +191,13 @@ def normalize_multilingual_date(raw: str) -> str:
         d, mo, y = int(m_eu.group(1)), int(m_eu.group(2)), int(m_eu.group(3))
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return f"{y:04d}-{mo:02d}-{d:02d}"
-    m_dmy = re.match(r"^(\d{1,2})\s*\.?\s*([A-Za-zА-Яа-яЁёäöüÄÖÜß]+)\s+(\d{4})$", s)
+    m_dmy = re.match(r"^(\d{1,2})\s*\.?\s*(?:de\s+|del\s+)?([A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё]+)\s+(?:de\s+|del\s+)?(\d{4})$", s, re.IGNORECASE)
     if m_dmy:
         d, mword, y = int(m_dmy.group(1)), m_dmy.group(2).lower(), int(m_dmy.group(3))
         mo = _MONTH_MAP.get(mword)
         if mo and 1 <= d <= 31:
             return f"{y:04d}-{mo:02d}-{d:02d}"
-    m_mdy = re.match(r"^([A-Za-zА-Яа-яЁёäöüÄÖÜß]+)\s+(\d{1,2}),?\s+(\d{4})$", s)
+    m_mdy = re.match(r"^([A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё]+)\s+(\d{1,2}),?\s+(\d{4})$", s, re.IGNORECASE)
     if m_mdy:
         mword, d, y = m_mdy.group(1).lower(), int(m_mdy.group(2)), int(m_mdy.group(3))
         mo = _MONTH_MAP.get(mword)
@@ -181,28 +206,30 @@ def normalize_multilingual_date(raw: str) -> str:
     try:
         import dateparser  # type: ignore
 
-        dt = dateparser.parse(s, languages=["ru", "de", "en"])
+        dt = dateparser.parse(s, languages=["en", "ru", "de", "es", "fr", "pt", "it", "zh", "ja", "ko"])
         if dt:
             return dt.strftime("%Y-%m-%d")
     except Exception:
         pass
     return ""
 DOC_NUM_RE = re.compile(
-    r"(?:договор|контракт|сч[её]т|акт|упд|накладная|спецификация|приложение|приказ|№)\s*(?:№|N|#)?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{1,24})",
+    r"(?:договор|контракт|сч[её]т|акт|упд|накладная|спецификация|приложение|приказ|№"
+    r"|contract|invoice|agreement|vertrag|rechnung|factura|facture|fattura|fatura|合同|发票|契約|請求書|계약|청구서)"
+    r"\s*(?:№|N°|No\.?|Nr\.?|#|:)?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{1,24})",
     re.IGNORECASE,
 )
 _MONEY_NUM = r"\d+(?:[\s\u00a0.,]\d{3})*(?:[.,]\d{1,2})?"
 MONEY_RE = re.compile(
     rf"(?:"
-    rf"(?<!\w)(?P<num_post>{_MONEY_NUM})\s*(?:(?:руб\.?|RUB|USD|EUR|Euro|евро|CHF|GBP)(?!\w)|[₽$€£])"
+    rf"(?<!\w)(?P<num_post>{_MONEY_NUM})\s*(?:(?:руб\.?|RUB|USD|EUR|Euro|евро|CHF|GBP|JPY|CNY|RMB|KRW|BRL|BRL\$|원|円|元)(?!\w)|[₽$€£¥₩])"
     rf"|"
-    rf"(?:(?<!\w)(?:EUR|USD|CHF|GBP)(?!\w)|[₽$€£])\s*(?P<num_pre>{_MONEY_NUM})(?!\w)"
+    rf"(?:(?<!\w)(?:EUR|USD|CHF|GBP|JPY|CNY|RMB|KRW|BRL|R\$)(?!\w)|[₽$€£¥₩])\s*(?P<num_pre>{_MONEY_NUM})(?!\w)"
     rf")",
     re.IGNORECASE,
 )
 IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]{4}){2,7}(?:[\s\-]?[A-Z0-9]{1,4})?)\b")
 CASE_NUM_RE = re.compile(
-    r"(?:BG-?Nr\.?|Aktenzeichen|Az\.|Kundennummer|Дело\s*№|Номер\s+дела)\s*[:№#]?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{3,32})",
+    r"(?:BG-?Nr\.?|Aktenzeichen|Az\.|Kundennummer|Case\s*(?:No\.?|#)|Expediente|Dossier|Дело\s*№|Номер\s+дела)\s*[:№#]?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{3,32})",
     re.IGNORECASE,
 )
 TAX_ID_EU_RE = re.compile(
@@ -447,17 +474,17 @@ DEFAULT_TAG_DEFINITIONS: list[dict[str, Any]] = [
     {"tag_type": "kpp", "label": "КПП", "description": "Код причины постановки на учёт (9 цифр)", "regex_pattern": "", "table_column_hints": ["кпп", "kpp"], "link_documents": True, "is_builtin": True},
     {"tag_type": "ogrn", "label": "ОГРН/ОГРНИП", "description": "Основной государственный регистрационный номер (13 или 15 цифр)", "regex_pattern": "", "table_column_hints": ["огрн", "огрнип", "ogrn"], "link_documents": True, "is_builtin": True},
     {"tag_type": "email", "label": "Email", "description": "Адреса электронной почты", "regex_pattern": "", "table_column_hints": ["email", "e-mail", "почта"], "link_documents": True, "is_builtin": True},
-    {"tag_type": "date", "label": "Дата", "description": "Даты документов, операций и сроков", "regex_pattern": "", "table_column_hints": ["дата", "срок", "период", "date"], "link_documents": False, "is_builtin": True},
-    {"tag_type": "doc_number", "label": "Номер документа", "description": "Номера договоров, счетов, актов, УПД, приказов", "regex_pattern": "", "table_column_hints": ["№ документа", "номер договора", "номер счета", "номер счёта", "упд"], "link_documents": True, "is_builtin": True},
-    {"tag_type": "money", "label": "Сумма", "description": "Денежные суммы в рублях и валюте", "regex_pattern": "", "table_column_hints": ["сумма", "итого", "стоимость", "цена", "оплата", "к оплате"], "link_documents": False, "is_builtin": True},
+    {"tag_type": "date", "label": "Дата", "description": "Даты документов, операций и сроков", "regex_pattern": "", "table_column_hints": ["дата", "срок", "период", "date", "datum", "fecha", "data", "日付", "날짜", "日期"], "link_documents": False, "is_builtin": True},
+    {"tag_type": "doc_number", "label": "Номер документа", "description": "Номера договоров, счетов, актов, УПД, приказов", "regex_pattern": "", "table_column_hints": ["№ документа", "номер договора", "номер счета", "номер счёта", "упд", "invoice no", "contract no", "rechnungsnummer", "factura", "facture"], "link_documents": True, "is_builtin": True},
+    {"tag_type": "money", "label": "Сумма", "description": "Денежные суммы в рублях и валюте", "regex_pattern": "", "table_column_hints": ["сумма", "итого", "стоимость", "цена", "оплата", "к оплате", "amount", "total", "betrag", "importe", "montant", "valor", "importo", "金额", "金額", "금액"], "link_documents": False, "is_builtin": True},
     {"tag_type": "iban", "label": "IBAN", "description": "Международный банковский счёт IBAN", "regex_pattern": "", "table_column_hints": ["iban", "банковский счет", "konto", "bankverbindung"], "link_documents": True, "is_builtin": True},
     {"tag_type": "case_number", "label": "Номер дела (BG-Nr / Az.)", "description": "Номера дел ведомств (BG-Nr, Aktenzeichen, Kundennummer, Дело №)", "regex_pattern": "", "table_column_hints": ["bg-nr", "aktenzeichen", "kundennummer", "номер дела", "дело"], "link_documents": True, "is_builtin": True},
     {"tag_type": "tax_id_eu", "label": "Налоговый ID (Steuer-ID / VAT)", "description": "Европейский/немецкий налоговый или VAT номер (Steuer-ID, W-IdNr, USt-IdNr)", "regex_pattern": "", "table_column_hints": ["steuer-id", "steuerid", "w-idnr", "ust-idnr", "vat"], "link_documents": True, "is_builtin": True},
     {"tag_type": "bik", "label": "БИК", "description": "Банковский идентификационный код (9 цифр)", "regex_pattern": r"(?:БИК|BIK)\s*[:№#]?\s*(\d{9})\b", "table_column_hints": ["бик", "bik"], "link_documents": True, "is_builtin": True},
     {"tag_type": "bank_account", "label": "Расчётный / корр. счёт", "description": "20-значный банковский счёт (р/с, к/с)", "regex_pattern": r"(?:р/с|р\.с\.|к/с|к\.с\.|расч[её]тный\s+сч[её]т|корр\.?\s+сч[её]т)\s*[:№#]?\s*(\d{20})\b", "table_column_hints": ["р/с", "расчетный счет", "расчётный счёт", "счет получателя"], "link_documents": True, "is_builtin": True},
     {"tag_type": "cadastral_number", "label": "Кадастровый номер", "description": "Кадастровый номер объекта недвижимости", "regex_pattern": r"\b(\d{2}:\d{2}:\d{6,7}:\d{1,6})\b", "table_column_hints": ["кадастровый", "кадастр"], "link_documents": True, "is_builtin": True},
-    {"tag_type": "sku", "label": "Артикул / SKU", "description": "Товарные артикулы и коды позиций в тексте и таблицах", "regex_pattern": r"(?:артикул|арт\.|sku)\s*[:№#]?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-_/\.]{1,30})", "table_column_hints": ["артикул", "sku", "код товара", "код позиции"], "link_documents": True, "is_builtin": True},
-    {"tag_type": "counterparty", "label": "Контрагент", "description": "Поставщики, заказчики, покупатели из таблиц", "regex_pattern": "", "table_column_hints": ["контрагент", "поставщик", "заказчик", "покупатель", "плательщик", "получатель"], "link_documents": True, "is_builtin": True},
+    {"tag_type": "sku", "label": "Артикул / SKU", "description": "Товарные артикулы и коды позиций в тексте и таблицах", "regex_pattern": r"(?:артикул|арт\.|sku)\s*[:№#]?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-_/\.]{1,30})", "table_column_hints": ["артикул", "sku", "код товара", "код позиции", "part no", "artikel", "código", "référence"], "link_documents": True, "is_builtin": True},
+    {"tag_type": "counterparty", "label": "Контрагент", "description": "Поставщики, заказчики, покупатели из таблиц", "regex_pattern": "", "table_column_hints": ["контрагент", "поставщик", "заказчик", "покупатель", "плательщик", "получатель", "vendor", "client", "supplier", "cliente", "fournisseur"], "link_documents": True, "is_builtin": True},
     {"tag_type": "vat", "label": "НДС", "description": "Ставка или сумма НДС", "regex_pattern": r"(?:НДС|без\s+НДС)\s*[:\-]?\s*(\d{1,2}\s*%|\d[\d\s\u00a0]*(?:[.,]\d{2})?|не\s+облагается)", "table_column_hints": ["ндс", "ставка ндс", "сумма ндс"], "link_documents": False, "is_builtin": True},
     {"tag_type": "organization", "label": "Организация / ведомство", "description": "Компании, ведомства, учреждения и отправители", "regex_pattern": "", "table_column_hints": ["организация", "компания", "контрагент", "ведомство", "отправитель", "получатель", "behörde", "firma"], "link_documents": True, "is_builtin": True},
     {"tag_type": "person", "label": "Персона / ФИО", "description": "Имена сотрудников, руководителей и контактных лиц", "regex_pattern": "", "table_column_hints": ["фио", "сотрудник", "руководитель", "контакт", "клиент", "получатель", "name"], "link_documents": True, "is_builtin": True},

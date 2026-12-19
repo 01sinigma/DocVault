@@ -6,7 +6,7 @@ $env:PYTHONUTF8 = "1"
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RootDir
 
-Write-Host "=== DocVault: Установка (Windows) ==="
+Write-Host "=== DocVault: Setup (Windows) ==="
 
 $VenvDir = Join-Path $RootDir ".venv-win"
 if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe")) -and (Test-Path (Join-Path $RootDir ".venv\Scripts\python.exe"))) {
@@ -43,7 +43,7 @@ if ($uvCmd) {
 } else {
     $SysPy = Resolve-SystemPython
     if (-not $SysPy) {
-        Write-Error "Требуется Python 3.10+ (или менеджер пакетов uv)."
+        Write-Error "Python 3.10+ is required (or install uv package manager)."
         exit 1
     }
     if (-not (Test-Path $PyBin)) {
@@ -57,7 +57,7 @@ $DistIndex = Join-Path $RootDir "frontend\dist\index.html"
 $PkgJson   = Join-Path $RootDir "frontend\package.json"
 $npmCmd    = Get-Command npm -ErrorAction SilentlyContinue
 if ((-not (Test-Path $DistIndex)) -and (Test-Path $PkgJson) -and $npmCmd) {
-    Write-Host "[UI] Сборка React-фронтенда..."
+    Write-Host "[UI] Building React frontend..."
     Push-Location (Join-Path $RootDir "frontend")
     try {
         & npm install

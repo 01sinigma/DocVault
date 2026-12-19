@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { FileText, Search, X } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type { DocItem } from '../types';
 
 interface Props {
@@ -9,7 +10,8 @@ interface Props {
   placeholder?: string;
 }
 
-export function DocumentPicker({ documents, value, onChange, placeholder = 'Привязать документ (поиск по названию/папке)...' }: Props) {
+export function DocumentPicker({ documents, value, onChange, placeholder }: Props) {
+  const { t, topicLabel } = useI18n();
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
 
@@ -22,10 +24,11 @@ export function DocumentPicker({ documents, value, onChange, placeholder = 'Пр
         (d) =>
           d.filename.toLowerCase().includes(q) ||
           (d.original_filename || '').toLowerCase().includes(q) ||
-          d.topic.toLowerCase().includes(q),
+          d.topic.toLowerCase().includes(q) ||
+          topicLabel(d.topic).toLowerCase().includes(q),
       )
       .slice(0, 40);
-  }, [documents, query]);
+  }, [documents, query, topicLabel]);
 
   return (
     <div className="relative">
@@ -42,7 +45,7 @@ export function DocumentPicker({ documents, value, onChange, placeholder = 'Пр
           >
             <FileText className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
             <span className="truncate font-medium">{selected.filename}</span>
-            <span className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>({selected.topic})</span>
+            <span className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>({topicLabel(selected.topic)})</span>
           </button>
         ) : (
           <input
@@ -54,7 +57,7 @@ export function DocumentPicker({ documents, value, onChange, placeholder = 'Пр
               setQuery(e.target.value);
               setOpen(true);
             }}
-            placeholder={placeholder}
+            placeholder={placeholder || t('docPickerPlaceholder')}
             className="w-full bg-transparent text-xs outline-none"
             style={{ color: 'var(--text)' }}
           />
@@ -62,7 +65,7 @@ export function DocumentPicker({ documents, value, onChange, placeholder = 'Пр
         {(value || query) && (
           <button
             type="button"
-            aria-label="Очистить выбор документа"
+            aria-label={t('docPickerClearAria')}
             onClick={() => {
               onChange('');
               setQuery('');
@@ -89,7 +92,7 @@ export function DocumentPicker({ documents, value, onChange, placeholder = 'Пр
             className="w-full rounded px-2 py-1.5 text-left text-xs hover:bg-black/5"
             style={{ color: 'var(--text-muted)' }}
           >
-            — Без привязки к документу —
+            {t('docPickerNone')}
           </button>
           {filtered.map((d) => (
             <button
@@ -103,12 +106,12 @@ export function DocumentPicker({ documents, value, onChange, placeholder = 'Пр
               className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-black/5"
             >
               <span className="truncate font-medium">{d.filename}</span>
-              <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>{d.topic}</span>
+              <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>{topicLabel(d.topic)}</span>
             </button>
           ))}
           {filtered.length === 0 && (
             <div className="px-2 py-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-              Совпадений не найдено
+              {t('docPickerNoMatch')}
             </div>
           )}
         </div>

@@ -24,6 +24,8 @@ else:
     import tomli as tomllib
 
 from .config import HarnessConfig, normalize_folder_path
+from .i18n import resolve_locale
+from .i18n import t as i18n_t
 from .crypto_vault import (
     VaultKeyError,
     decrypt_bytes,
@@ -272,8 +274,20 @@ def _parse_github_release(repo_slug: str) -> dict[str, Any]:
         }
 
 
-def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str, Any]:
+def _relocalize_cached_update(cached: dict[str, Any], loc: str, **overrides: Any) -> dict[str, Any]:
+    out = {**cached, **overrides}
+    if cached.get("locale") != loc:
+        out["locale"] = loc
+        if cached.get("update_available"):
+            out["message"] = i18n_t("updater_available", loc)
+        elif cached.get("ok") and not cached.get("detached_head") and int(cached.get("commits_ahead") or 0) == 0 and cached.get("has_remote", True):
+            out["message"] = i18n_t("updater_up_to_date", loc)
+    return out
+
+
+def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str | None = None) -> dict[str, Any]:
     """Check updates via Git (fast-forward) or GitHub Releases (portable ZIP + SHA-256)."""
+    loc = resolve_locale(preferred=locale, cfg=cfg)
     repo = cfg.root_dir
     schema_ver, vault_locked = _read_schema_version_safe(cfg)
     current_version = _read_app_version(repo)
@@ -325,7 +339,8 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
                 "fetch_error": "",
                 "error": "",
                 "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "message": "Remote origin не настроен. Чтобы включить автообновление через Git, подключите remote origin или задайте server.github_repo.",
+                "locale": loc,
+                "message": "Remote origin is not configured. Configure origin remote or server.github_repo to enable updates.",
             }
             cfg.logs_dir.mkdir(parents=True, exist_ok=True)
             cache_file.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -347,7 +362,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
                 prev_dt = datetime.fromisoformat(str(cached["checked_at"]))
                 age_sec = (datetime.now(timezone.utc) - prev_dt).total_seconds()
                 if age_sec < 86400 and cached.get("current_commit") == commit:
-                    return {**cached, "schema_version": schema_ver, "current_version": current_version}
+                    return _relocalize_cached_update(cached, loc, schema_version=schema_ver, current_version=current_version)
             except Exception:
                 pass
 
@@ -373,15 +388,15 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
 
         can_auto = bool(fetch_ok and not detached_head and not dirty_tracked and commits_ahead == 0 and upstream)
         if not fetch_ok:
-            msg = f"Не удалось проверить GitHub: {fetch_err}"
+            msg = f"Failed to check GitHub: {fetch_err}"
         elif detached_head:
-            msg = f"Detached HEAD ({commit}). Автообновление доступно только на ветке; сравнение выполнено с {upstream or 'origin'}."
+            msg = f"Detached HEAD ({commit}). Auto-update requires a branch; compared against {upstream or 'origin'}."
         elif commits_behind > 0:
-            msg = f"Доступно обновлений: {commits_behind} коммитов ({commit} → {remote_commit})."
+            msg = f"{i18n_t('updater_available', loc)} ({commits_behind} commits: {commit} -> {remote_commit})."
         elif commits_ahead > 0:
-            msg = f"Локальная ветка опережает {upstream} на {commits_ahead} коммитов."
+            msg = f"Local branch is {commits_ahead} commits ahead of {upstream}."
         else:
-            msg = "Установлена актуальная версия."
+            msg = i18n_t("updater_up_to_date", loc)
 
         res = {
             "ok": fetch_ok,
@@ -407,6 +422,7 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
             "fetch_error": fetch_err,
             "error": fetch_err,
             "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "locale": loc,
             "message": msg,
         }
         cfg.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -432,11 +448,11 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
             "vault_locked": vault_locked,
             "fetch_error": "",
             "error": "",
-            "message": "Запущено без .git и без server.github_repo в config.toml — автообновление отключено.",
+            "message": i18n_t("updater_disabled", loc),
         }
 
     if not fetch and cached.get("mode") == "release_zip" and cached.get("current_version") == current_version:
-        return {**cached, "schema_version": schema_ver}
+        return _relocalize_cached_update(cached, loc, schema_version=schema_ver)
 
     if not fetch:
         return {
@@ -454,7 +470,8 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
             "vault_locked": vault_locked,
             "fetch_error": "",
             "error": "",
-            "message": "Нажмите «Проверить обновления» для запроса GitHub Releases.",
+            "locale": loc,
+            "message": i18n_t("updater_up_to_date", loc),
         }
 
     try:
@@ -476,7 +493,8 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
             "vault_locked": vault_locked,
             "fetch_error": err,
             "error": err,
-            "message": f"Не удалось проверить релизы GitHub ({slug}): {err}",
+            "locale": loc,
+            "message": f"Failed to check GitHub Releases ({slug}): {err}",
         }
 
     remote_tag = rel["tag_name"]
@@ -502,11 +520,12 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True) -> dict[str,
         "fetch_error": "",
         "error": "",
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "locale": loc,
         "message": (
-            f"Доступен релиз {remote_tag} (текущая {current_version})"
-            + ("" if has_sha else " — нет SHA-256 контрольной суммы, ручное обновление")
+            f"{i18n_t('updater_available', loc)} {remote_tag} ({current_version})"
+            + ("" if has_sha else " — missing SHA-256 checksum, manual update required")
             if is_newer
-            else f"Установлена актуальная версия ({current_version})."
+            else i18n_t("updater_up_to_date", loc) + f" ({current_version})"
         ),
     }
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -646,8 +665,10 @@ def apply_safe_github_update(
     *,
     target_zip_url: str | None = None,
     expected_sha256: str | None = None,
+    locale: str | None = None,
 ) -> dict[str, Any]:
     """Safely update DocVault via git fast-forward or SHA-256-verified Release ZIP with full rollback."""
+    loc = resolve_locale(preferred=locale, cfg=cfg)
     repo = cfg.root_dir
     seal_active_vault_session(cfg, force=False)
     backup_meta = create_pre_update_backup(cfg, tag="pre_update")
@@ -663,7 +684,7 @@ def apply_safe_github_update(
             "remote_version": "custom-zip",
         }
     else:
-        chk = check_github_updates(cfg, fetch=True)
+        chk = check_github_updates(cfg, fetch=True, locale=loc)
         if not chk.get("ok"):
             return {
                 "ok": False,
@@ -695,7 +716,7 @@ def apply_safe_github_update(
                 "ok": False,
                 "updated": False,
                 "backup_path": backup_meta.get("db_backup", ""),
-                "error": "В отслеживаемых файлах кода есть незакоммиченные изменения. Обновление остановлено, бэкап создан.",
+                "error": i18n_t("updater_dirty", loc),
             }
         if int(chk.get("commits_ahead") or 0) > 0:
             return {
@@ -713,7 +734,7 @@ def apply_safe_github_update(
                 "updated": False,
                 "backup_path": backup_meta.get("db_backup", ""),
                 "schema_version": chk.get("schema_version"),
-                "message": "Уже установлена актуальная версия. Резервная копия БД сохранена.",
+                "message": i18n_t("updater_up_to_date", loc),
             }
 
         prev_commit = _git_run(["rev-parse", "HEAD"], repo).stdout.strip()
@@ -770,7 +791,7 @@ def apply_safe_github_update(
             "mode": "release_zip",
             "backup_path": backup_meta.get("db_backup", ""),
             "schema_version": chk.get("schema_version"),
-            "message": f"Уже установлена актуальная версия ({chk.get('current_version', '')}).",
+            "message": f"{i18n_t('updater_up_to_date', loc)} ({chk.get('current_version', '')})",
         }
 
     zip_url = str(chk.get("zip_url") or "")

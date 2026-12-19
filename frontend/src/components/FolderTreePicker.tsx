@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Pencil } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type { FolderNode } from '../types';
 
 interface Props {
@@ -21,6 +22,7 @@ export function FolderTreePicker({
   onCreateFolder,
   onRenameFolder,
 }: Props) {
+  const { t, topicLabel } = useI18n();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
   const childrenMap = useMemo(() => {
@@ -61,7 +63,7 @@ export function FolderTreePicker({
         >
           <span className="flex items-center gap-1.5 truncate">
             <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-            Все документы
+            {t('allDocuments')}
           </span>
           {totalDocumentsCount !== undefined && (
             <span className="rounded px-1.5 py-0.5 text-[11px]" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
@@ -76,6 +78,8 @@ export function FolderTreePicker({
         const isSel = selectedPath === node.path;
         const isCollapsed = Boolean(collapsed[node.path]);
         const indentPx = Math.max(0, (node.depth - 1) * 14);
+        const displayName = node.depth === 1 ? topicLabel(node.path) : node.name;
+        const fullDisplay = topicLabel(node.path);
         return (
           <div
             key={node.path}
@@ -89,7 +93,7 @@ export function FolderTreePicker({
             {hasKids ? (
               <button
                 type="button"
-                aria-label="Свернуть/развернуть подпапку"
+                aria-label={t('toggleSubfolderAria')}
                 onClick={(e) => {
                   e.stopPropagation();
                   setCollapsed((prev) => ({ ...prev, [node.path]: !prev[node.path] }));
@@ -106,16 +110,16 @@ export function FolderTreePicker({
               type="button"
               onClick={() => onSelect(node.path)}
               className="flex min-w-0 flex-1 items-center gap-1.5 py-1.5 text-left"
-              title={node.path}
+              title={`${fullDisplay} (${node.path})`}
             >
               {isSel ? <FolderOpen className="h-3.5 w-3.5 shrink-0" /> : <Folder className="h-3.5 w-3.5 shrink-0" />}
-              <span className="truncate font-medium">{node.name}</span>
+              <span className="truncate font-medium">{displayName}</span>
             </button>
 
             {onCreateFolder && node.depth < 4 && (
               <button
                 type="button"
-                title={`Создать подпапку в ${node.path}`}
+                title={t('createSubfolderInTitle', { path: fullDisplay })}
                 onClick={(e) => {
                   e.stopPropagation();
                   onCreateFolder(node.path);
@@ -128,7 +132,7 @@ export function FolderTreePicker({
             {onRenameFolder && (
               <button
                 type="button"
-                title={`Переименовать ${node.path}`}
+                title={t('renameFolderTitle', { path: fullDisplay })}
                 onClick={(e) => {
                   e.stopPropagation();
                   onRenameFolder(node.path);

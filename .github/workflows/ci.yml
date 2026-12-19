@@ -10,9 +10,9 @@ jobs:
   frontend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -23,6 +23,7 @@ jobs:
         run: |
           npm ci
           npm run build
+          test -f dist/index.html
 
   test:
     strategy:
@@ -35,9 +36,9 @@ jobs:
       HARNESS_DISABLE_KEYRING: "1"
       HARNESS_MASTER_KEY: "ci-test-master-key-docvault"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: runner.os != 'macOS'
         with:
           python-version: "3.11"
@@ -62,7 +63,7 @@ jobs:
           python -c "import sqlite3, sqlite_vec; c = sqlite3.connect(':memory:'); c.enable_load_extension(True); sqlite_vec.load(c); print('sqlite-vec OK')"
 
       - name: Cache local OCR & embedding models
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             models/ocria-nano

@@ -19,6 +19,9 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
+from .i18n import normalize_locale, resolve_builtin_topic_alias, resolve_locale
+from .i18n import t as i18n_t
+
 try:
     import tomlkit  # type: ignore
 except Exception:
@@ -131,11 +134,11 @@ def normalize_folder_path(
             if low == "_private":
                 # Legacy _PRIVATE prefix is stripped cleanly under the new storage zone design
                 continue
-            s = s.lstrip("._") or "Папка"
+            s = s.lstrip("._") or "Folder"
         if s.lower() in _WIN_RESERVED_NAMES:
             s = f"{s}_dir"
         if len(s) > max_segment_len:
-            s = s[:max_segment_len].rstrip(" ._") or "Папка"
+            s = s[:max_segment_len].rstrip(" ._") or "Folder"
         clean_parts.append(s)
 
     if max_depth > 0 and len(clean_parts) > max_depth:
@@ -178,6 +181,70 @@ def _mark_no_index_dir(directory: Path) -> None:
                 pass
     except Exception:
         pass
+
+
+_SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
+_SENSITIVE_FILENAMES = {
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "mcp_config.json",
+    "credentials.json",
+    "secrets.json",
+}
+_SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx"}
+_SENSITIVE_PREFIXES = ("/etc", "/private/etc", "/var/db", "/system", "c:\\windows\\system32")
+
+
+def check_sensitive_system_path(path: Path, cfg: Any = None, *, for_watched_dir: bool = False) -> str | None:
+    """Block sensitive system/credential paths, symlinks, and internal DocVault directories."""
+    try:
+        if path.is_symlink():
+            return "Symlink paths are blocked by security policy"
+    except OSError:
+        pass
+    try:
+        resolved = path.expanduser().resolve()
+    except Exception:
+        resolved = path
+
+    if cfg is not None:
+        internal_data = (cfg.root_dir / "data").resolve()
+        if resolved.is_relative_to(internal_data):
+            return "Blocked direct access to internal DocVault data/ directory"
+        if for_watched_dir:
+            root_res = cfg.root_dir.resolve()
+            if resolved == root_res or root_res.is_relative_to(resolved):
+                return "Cannot watch DocVault root directory or its ancestor"
+            for ex in getattr(cfg, "all_inbox_dirs", []):
+                if resolved == ex.resolve():
+                    return "Inbox directory is already monitored automatically"
+
+    raw_lower = str(path).replace("\\", "/").lower()
+    res_lower = str(resolved).replace("\\", "/").lower()
+    parts_lower = {p.lower() for p in (*path.parts, *resolved.parts)}
+    hit_dir = parts_lower & _SENSITIVE_DIR_PARTS
+    if hit_dir:
+        return f"Blocked sensitive directory ({sorted(hit_dir)[0]})"
+    for pfx in _SENSITIVE_PREFIXES:
+        norm_pfx = pfx.replace("\\", "/")
+        if (
+            raw_lower == norm_pfx
+            or raw_lower.startswith(norm_pfx + "/")
+            or res_lower == norm_pfx
+            or res_lower.startswith(norm_pfx + "/")
+        ):
+            return f"Blocked system path ({pfx})"
+    if not for_watched_dir:
+        fname = resolved.name.lower()
+        if fname == ".env" or fname.startswith(".env.") or fname in _SENSITIVE_FILENAMES or resolved.suffix.lower() in _SENSITIVE_SUFFIXES:
+            return f"Blocked sensitive/credential file ({resolved.name})"
+    if "/keychain" in raw_lower or "/keychain" in res_lower:
+        return "Blocked system keychain path"
+    return None
 
 
 def _deep_merge_defaults(target: dict[str, Any], defaults: dict[str, Any]) -> bool:
@@ -240,6 +307,10 @@ class HarnessConfig:
 
         if defaults:
             _deep_merge_defaults(raw, defaults)
+            def_ver = int(defaults.get("config_version") or 0)
+            cur_ver = int(raw.get("config_version") or 0)
+            if def_ver > cur_ver:
+                raw["config_version"] = def_ver
             # Clean deprecated local_only security keys if migrating from v1/v2
             sec = raw.get("security")
             if isinstance(sec, dict):
@@ -571,6 +642,68 @@ class HarnessConfig:
         return int(self.raw.get("embeddings", {}).get("dimensions", 384))
 
     @property
+    def ui_language(self) -> str:
+        raw_lang = str(self.raw.get("ui", {}).get("language", "auto") or "auto").strip()
+        if raw_lang.lower() == "auto":
+            return "auto"
+        return normalize_locale(raw_lang) or "auto"
+
+    def effective_locale(self, preferred: str | None = None, accept_language: str | None = None) -> str:
+        return resolve_locale(preferred=preferred, accept_language=accept_language, cfg=self)
+
+    def set_ui_language(self, language: str) -> str:
+        clean = str(language or "auto").strip().lower()
+        target = "auto" if clean == "auto" else (normalize_locale(clean) or "en")
+        self.raw.setdefault("ui", {})["language"] = target
+        self.save()
+        return target
+
+    @property
+    def watched_folders(self) -> list[dict[str, Any]]:
+        raw_rules = self.raw.get("watched", {}).get("rules", [])
+        if not isinstance(raw_rules, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_rules):
+            if not isinstance(item, dict):
+                continue
+            path_str = str(item.get("path") or "").strip()
+            if not path_str:
+                continue
+            mode = str(item.get("mode") or "copy").strip().lower()
+            out.append(
+                {
+                    "id": str(item.get("id") or f"wf_{idx + 1}"),
+                    "path": path_str,
+                    "target_topic": str(item.get("target_topic") or "").strip(),
+                    "mode": "move" if mode == "move" else "copy",
+                    "recursive": bool(item.get("recursive", True)),
+                    "enabled": bool(item.get("enabled", True)),
+                }
+            )
+        return out
+
+    def save_watched_folders(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        clean: list[dict[str, Any]] = []
+        for item in rules:
+            p = str(item.get("path") or "").strip()
+            if not p:
+                continue
+            clean.append(
+                {
+                    "id": str(item.get("id") or uuid.uuid4().hex[:10]),
+                    "path": p,
+                    "target_topic": str(item.get("target_topic") or "").strip(),
+                    "mode": "move" if str(item.get("mode") or "").lower() == "move" else "copy",
+                    "recursive": bool(item.get("recursive", True)),
+                    "enabled": bool(item.get("enabled", True)),
+                }
+            )
+        self.raw.setdefault("watched", {})["rules"] = clean
+        self.save()
+        return self.watched_folders
+
+    @property
     def topic_categories(self) -> list[str]:
         return list(self.raw.get("topics", {}).get("categories", ["Без_темы"]))
 
@@ -579,7 +712,7 @@ class HarnessConfig:
         return str(self.raw.get("topics", {}).get("default_topic", "Без_темы"))
 
     def resolve_existing_topic(self, raw_topic: str) -> str:
-        """Normalize raw_topic and match existing category case-/separator-insensitively."""
+        """Normalize raw_topic and match existing category or localized built-in alias."""
         norm, _, fkey = normalize_folder_path(
             raw_topic,
             default_topic=self.default_topic,
@@ -588,11 +721,18 @@ class HarnessConfig:
         by_fold = {folder_fold_key(c): c for c in self.topic_categories}
         if fkey in by_fold:
             return by_fold[fkey]
-        # Also match top segment to avoid case duplicates on root topic
         parts = norm.split("/")
         top_fk = folder_fold_key(parts[0])
-        if top_fk in by_fold and len(parts) > 1:
-            parts[0] = by_fold[top_fk].split("/")[0]
+        if top_fk in by_fold:
+            if len(parts) > 1:
+                parts[0] = by_fold[top_fk].split("/")[0]
+                return "/".join(parts)
+            return by_fold[top_fk]
+        # Resolve localized labels of built-in categories back to canonical folder keys
+        top_alias = resolve_builtin_topic_alias(parts[0])
+        alias_fk = folder_fold_key(top_alias)
+        if alias_fk in by_fold:
+            parts[0] = by_fold[alias_fk].split("/")[0]
             return "/".join(parts)
         return norm
 
@@ -659,20 +799,14 @@ class HarnessConfig:
                     sub = extra_dir.joinpath(*parts[:drop_depth]).resolve()
                     if sub.is_relative_to(extra_dir.resolve()):
                         sub.mkdir(parents=True, exist_ok=True)
-                guide = extra_dir / "_КАК_ЗАГРУЖАТЬ.txt"
-                guide.write_text(
-                    "КАК ПОЛЬЗОВАТЬСЯ ПАПКОЙ ИМПОРТА (INBOX_DROP_HERE)\n"
-                    "=====================================================\n\n"
-                    "1. Бросьте файл прямо в корень этой папки — DocVault сам разберёт PDF/Office/EML/ZIP,\n"
-                    "   распознает текст/таблицы, извлечёт реквизиты и автоматически отсортирует в тему.\n"
-                    "2. Если нужно задать папку или подпапку принудительно — положите файл в нужную директорию\n"
-                    "   (например: Договоры/, Финансы/Налоги/, Медицина/Анализы/).\n"
-                    "   Вложенные временные подпапки после переноса файла автоматически очищаются.\n"
-                    "3. Оригиналы и рассортированные копии в data/archive/ и data/originals/ остаются открытыми,\n"
-                    "   а БД, индексы, распарсенный текст и граф в data/db/, data/parsed/, data/obsidian_vault/ шифруются.\n"
-                    "4. Битые/запароленные файлы попадают в data/quarantine/, дубликаты — в data/archive/_duplicates/.\n",
-                    encoding="utf-8",
-                )
+                loc = self.effective_locale()
+                guide_name = "_КАК_ЗАГРУЖАТЬ.txt" if loc == "ru" else "_HOW_TO_UPLOAD.txt"
+                stale_name = "_HOW_TO_UPLOAD.txt" if loc == "ru" else "_КАК_ЗАГРУЖАТЬ.txt"
+                stale_path = extra_dir / stale_name
+                if stale_path.exists():
+                    stale_path.unlink(missing_ok=True)
+                guide = extra_dir / guide_name
+                guide.write_text(i18n_t("inbox_guide_text", locale=loc), encoding="utf-8")
 
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.reranker_cache_dir.mkdir(parents=True, exist_ok=True)

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== DocVault: Установка ==="
+echo "=== DocVault: Setup ==="
 
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" = "Darwin" ]; then
@@ -32,7 +32,7 @@ if command -v uv >/dev/null 2>&1; then
 else
   PY_SYS="python3"
   if ! command -v "$PY_SYS" >/dev/null 2>&1 || ! check_py "$PY_SYS"; then
-    echo "Требуется Python 3.10+ (или установите uv)."
+    echo "Python 3.10+ is required (or install uv)."
     exit 1
   fi
   if [ ! -x "$VENV_DIR/bin/python" ]; then
@@ -43,7 +43,7 @@ else
 fi
 
 if [ ! -f "$ROOT_DIR/frontend/dist/index.html" ] && [ -f "$ROOT_DIR/frontend/package.json" ] && command -v npm >/dev/null 2>&1; then
-  echo "[UI] Сборка React-фронтенда..."
+  echo "[UI] Building React frontend..."
   (cd "$ROOT_DIR/frontend" && npm install && npm run build)
 fi
 

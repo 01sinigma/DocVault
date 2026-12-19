@@ -11,7 +11,7 @@ $Candidates = @(
 )
 $PyBin = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $PyBin) {
-    Write-Error "Окружение .venv-win не найдено. Сначала запустите install.bat или install.ps1."
+    Write-Error "Virtual environment .venv-win not found. Run install.bat or install.ps1 first."
     exit 1
 }
 

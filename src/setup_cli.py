@@ -16,6 +16,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 from .config import ROOT_DIR as _CFG_ROOT, HarnessConfig, detect_cloud_sync_path
 from .crypto_vault import VaultKeyError, ensure_or_init_master_key, resolve_runtime_db_path, seal_active_vault_session
+from .i18n import SUPPORTED_LOCALES
+from .i18n import t as i18n_t
 from .updater import apply_safe_github_update, check_github_updates
 
 
@@ -347,11 +349,11 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         encoding="utf-8",
     )
     (out_dir / "PASTE_TO_AGENT_PROMPT.txt").write_text(
-        f"Подключи локальный архив документов DocVault (portable-doc-harness) по MCP и проверь готовность.\n"
-        f"Папка: {root_str}\n"
-        f'1. Проверь: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
-        f'2. При необходимости зарегистрируй: "{py_bin}" "{cfg.root_dir / "setup.py"}" --register-mcp antigravity\n'
-        f"3. Прочитай {cfg.root_dir / 'AGENTS.md'} и вызови get_harness_status(), scan_inboxes_now(), get_review_queue().\n",
+        f"Connect the local DocVault archive (portable-doc-harness) via MCP and verify readiness.\n"
+        f"Workspace: {root_str}\n"
+        f'1. Verify: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
+        f'2. Register if needed: "{py_bin}" "{cfg.root_dir / "setup.py"}" --register-mcp antigravity\n'
+        f"3. Read {cfg.root_dir / 'AGENTS.md'} and call get_harness_status(), scan_inboxes_now(), get_review_queue().\n",
         encoding="utf-8",
     )
     return out_dir
@@ -408,7 +410,7 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
         _, _, locked = ensure_or_init_master_key(cfg)
         vault_locked = bool(locked)
         if locked:
-            warnings.append("Зашифрованное хранилище заблокировано — разблокируйте через Web UI или HARNESS_MASTER_KEY.")
+            warnings.append(i18n_t("vault_locked_error", cfg.effective_locale()))
         else:
             rt_db = resolve_runtime_db_path(cfg)
             db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
@@ -422,8 +424,8 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
 
     cloud_provider = detect_cloud_sync_path(cfg.root_dir)
     cloud_warning = (
-        f"Проект расположен в папке облачной синхронизации ({cloud_provider}). "
-        "Синхронизация активной базы может привести к конфликтам; рекомендуется локальная папка."
+        f"Project resides inside a cloud-sync folder ({cloud_provider}). "
+        "Syncing an active encrypted database can cause lock conflicts; a local folder is recommended."
         if cloud_provider
         else ""
     )
@@ -554,6 +556,7 @@ def run_post_update(cfg: HarnessConfig, *, install_deps: bool = False) -> dict[s
             return {"ok": False, "error": f"Dependency update failed: {dep_msg}"}
 
     cfg = HarnessConfig.load(cfg.config_path)
+    cfg.save()
     cfg.ensure_directories()
     rt_db = resolve_runtime_db_path(cfg)
     db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
@@ -589,10 +592,14 @@ def main() -> None:
     ap.add_argument("--check-update", action="store_true")
     ap.add_argument("--apply-update", action="store_true")
     ap.add_argument("--prune-screenshots", action="store_true")
+    ap.add_argument("--lang", choices=sorted([*SUPPORTED_LOCALES, "auto"]), default="", help="UI/CLI language")
     args = ap.parse_args()
 
     cfg_path = Path(args.config) if args.config else None
     cfg = HarnessConfig.load(cfg_path)
+    if args.lang:
+        cfg.set_ui_language(args.lang)
+    loc = cfg.effective_locale(preferred=args.lang or None)
     cfg.ensure_directories()
 
     if args.post_update:
@@ -704,13 +711,13 @@ def main() -> None:
 
     start_hint = "start.bat" if os.name == "nt" else "./start.sh"
     _print(
-        f"\nDocVault готов: {cfg.db_path} (encrypt_vault={cfg.encrypt_vault}, sqlite-vec: {stats.get('sqlite_vec_enabled')}, trigram: {stats.get('trigram_enabled')})"
+        f"\n{i18n_t('cli_setup_done', loc)} {cfg.db_path} (encrypt_vault={cfg.encrypt_vault}, sqlite-vec: {stats.get('sqlite_vec_enabled')}, trigram: {stats.get('trigram_enabled')})"
     )
-    _print(f"MCP-конфиги: {out_dir} и .mcp.json | Запуск UI: {start_hint} -> http://127.0.0.1:{cfg.web_port}")
+    _print(f"MCP configs: {out_dir} & .mcp.json | Start UI: {start_hint} -> http://127.0.0.1:{cfg.web_port}")
 
     if args.verify:
         rep = verify_installation(cfg)
-        _print("\n[verify] Проверка:")
+        _print("\n[verify]:")
         _print(json.dumps(rep, ensure_ascii=False, indent=2))
         if not rep["ok"]:
             sys.exit(1)

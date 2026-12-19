@@ -12,11 +12,31 @@ export interface VaultStatus {
   enc_db_exists: boolean;
 }
 
+export interface LocaleMeta {
+  code: string;
+  native_name: string;
+  english_name: string;
+  bcp47: string;
+  dir: string;
+}
+
+export interface WatchedFolderRule {
+  id: string;
+  path: string;
+  target_topic: string;
+  mode: 'copy' | 'move';
+  recursive: boolean;
+  enabled: boolean;
+  exists?: boolean;
+  error?: string;
+}
+
 export interface FolderNode {
   path: string;
   fold_key: string;
   parent_path: string;
   name: string;
+  display_name?: string;
   depth: number;
   description: string;
   created_by: string;
@@ -56,18 +76,23 @@ export interface HarnessStats {
 
 export interface StatusInfo {
   brand: string;
+  ui_language?: string;
+  effective_language?: string;
+  supported_locales?: LocaleMeta[];
   quality_tier: string;
   quality_warning: string;
   mcp_data_notice: string;
   ocr_backend: string;
   max_pages: number;
   topics: string[];
+  topic_labels?: Record<string, string>;
   supported_extensions?: string[];
   quarantine_count: number;
   inbox_dirs: string[];
   originals_dir: string;
   archive_dir: string;
   pending_inbox_files: number;
+  watched_folders_count?: number;
   auto_sort_by_keywords: boolean;
   obsidian_export_dir: string;
   encrypt_vault: boolean;

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiGet, apiOpenNative, apiPost, apiRevealInOs } from '../api';
+import { useI18n } from '../i18n';
 import type { DocInnerTab, FolderNode, GraphData, GraphEdge, GraphNode, StatusInfo } from '../types';
 import {
   buildNodeSubgraphLookup,
@@ -162,6 +163,7 @@ function buildCyStylesheet(theme: 'light' | 'dark', edgeCount: number, colorBySu
 }
 
 export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Props) {
+  const { t, topicLabel } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
   const appliedFocusDocRef = useRef<string>('');
@@ -206,9 +208,13 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
   const subgraphs = useMemo(() => {
     if (!graph) return [];
     return subgraphMode === 'component'
-      ? computeConnectedSubgraphs(graph.nodes, graph.edges)
-      : computeFolderSubgraphs(graph.nodes, graph.edges);
-  }, [graph, subgraphMode]);
+      ? computeConnectedSubgraphs(graph.nodes, graph.edges, {
+          subgraphTitle: (idx) => t('subgraphIndexedTitle', { idx }),
+          isolatedTitle: t('subgraphIsolatedTitle'),
+          topicLabel,
+        })
+      : computeFolderSubgraphs(graph.nodes, graph.edges, topicLabel);
+  }, [graph, subgraphMode, t, topicLabel]);
 
   const nodeSubgraphMap = useMemo(() => buildNodeSubgraphLookup(subgraphs), [subgraphs]);
 
@@ -260,7 +266,6 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
     }
   }
 
-  // Build / rebuild Cytoscape layout when visibleGraph changes
   useEffect(() => {
     if (!containerRef.current || !visibleGraph) return;
     const defaultBorder = theme === 'dark' ? '#334155' : '#cbd5e1';
@@ -329,7 +334,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
       const data = evt.target.data() as GraphNode;
       if ((data.node_type || 'document') === 'document') {
         void apiOpenNative(data.id, 'archive')
-          .then((res) => notify(`Открыт файл: ${res.filename}`, 'ok'))
+          .then((res) => notify(t('openFileOk', { name: res.filename }), 'ok'))
           .catch((err) => notify(err instanceof Error ? err.message : String(err), 'err'));
       }
     });
@@ -350,13 +355,11 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
     };
   }, [visibleGraph]);
 
-  // Update styles cleanly when theme or subgraph border highlighting changes
   useEffect(() => {
     if (!cyRef.current || !visibleGraph) return;
     cyRef.current.style(buildCyStylesheet(theme, visibleGraph.edges.length, colorBySubgraph));
   }, [theme, colorBySubgraph]);
 
-  // 1-hop ego neighborhood highlighting
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy) return;
@@ -374,7 +377,6 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
 
   return (
     <div className="space-y-3">
-      {/* Graph Controls */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs"
         style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
@@ -389,10 +391,10 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
             className="rounded-lg border px-2 py-1.5"
             style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
           >
-            <option value="">Все папки ({graph?.doc_node_count ?? 0})</option>
+            <option value="">{t('graphAllFolders', { count: graph?.doc_node_count ?? 0 })}</option>
             {folders.map((f) => (
               <option key={f.path} value={f.path}>
-                {'— '.repeat(Math.max(0, f.depth - 1)) + f.name} ({f.total_doc_count})
+                {'— '.repeat(Math.max(0, f.depth - 1)) + (f.depth === 1 ? topicLabel(f.path) : f.name)} ({f.total_doc_count})
               </option>
             ))}
           </select>
@@ -406,7 +408,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
             className="rounded-lg border px-2 py-1.5"
             style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
           >
-            <option value="">Все связи ({graph?.edge_count ?? 0})</option>
+            <option value="">{t('graphAllRelations', { count: graph?.edge_count ?? 0 })}</option>
             {(graph?.relation_types || []).map((rt) => (
               <option key={rt} value={rt}>{rt}</option>
             ))}
@@ -414,29 +416,29 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
             <input type="checkbox" checked={includeProposed} onChange={(e) => setIncludeProposed(e.target.checked)} />
-            Предложенные ({graph?.proposed_edge_count ?? 0})
+            {t('graphProposedToggle', { count: graph?.proposed_edge_count ?? 0 })}
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
             <input type="checkbox" checked={includeEntities} onChange={(e) => setIncludeEntities(e.target.checked)} />
             <Layers className="h-3.5 w-3.5" />
-            Сущности
+            {t('graphEntitiesToggle')}
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
             <input type="checkbox" checked={includeTopics} onChange={(e) => setIncludeTopics(e.target.checked)} />
-            Разделы
+            {t('graphTopicsToggle')}
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
             <input type="checkbox" checked={hideSemantic} onChange={(e) => setHideSemantic(e.target.checked)} />
-            Без semantic
+            {t('graphHideSemantic')}
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
             <input type="checkbox" checked={egoOneHop} onChange={(e) => setEgoOneHop(e.target.checked)} />
             <Focus className="h-3.5 w-3.5" />
-            1-hop фокус
+            {t('graphEgoFocus')}
           </label>
         </div>
 
@@ -448,7 +450,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
             style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
           >
             <Maximize2 className="h-3.5 w-3.5" />
-            Fit
+            {t('graphFitBtn')}
           </button>
 
           <button
@@ -458,7 +460,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
               setRebuilding(true);
               try {
                 await apiPost('/api/relations/rebuild');
-                notify('Кандидатные связи пересчитаны', 'ok');
+                notify(t('graphRebuiltOk'), 'ok');
                 await loadGraph();
               } finally {
                 setRebuilding(false);
@@ -468,12 +470,11 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
             style={{ background: 'var(--accent)' }}
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Пересчитать
+            {t('graphRebuildBtn')}
           </button>
         </div>
       </div>
 
-      {/* Subgraphs Explorer Strip */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
         style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
@@ -481,7 +482,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1 font-semibold">
             <GitBranch className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-            Подграфы ({subgraphs.length}):
+            {t('graphSubgraphsLabel', { count: subgraphs.length })}
           </span>
 
           <button
@@ -496,7 +497,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
               color: subgraphMode === 'component' ? 'var(--accent)' : 'var(--text-muted)',
             }}
           >
-            Связные
+            {t('graphModeConnected')}
           </button>
           <button
             type="button"
@@ -510,7 +511,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
               color: subgraphMode === 'folder' ? 'var(--accent)' : 'var(--text-muted)',
             }}
           >
-            По папкам
+            {t('graphModeFolders')}
           </button>
 
           <button
@@ -523,7 +524,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
               color: activeSubgraphId === null ? 'var(--accent)' : 'var(--text)',
             }}
           >
-            Весь граф ({graph?.nodes.length ?? 0} узл. · {graph?.edges.length ?? 0} рёб.)
+            {t('graphWholeGraphBtn', { nodes: graph?.nodes.length ?? 0, edges: graph?.edges.length ?? 0 })}
           </button>
 
           {subgraphs.map((sg) => {
@@ -539,7 +540,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                   background: active ? 'var(--accent-soft)' : 'var(--bg)',
                   color: active ? 'var(--text)' : 'var(--text-muted)',
                 }}
-                title={`${sg.title}: ${sg.docNodes.length} док., ${sg.edges.length} рёбер`}
+                title={`${sg.title}: ${t('graphExplorerItemCounts', { docs: sg.docNodes.length, edges: sg.edges.length })}`}
               >
                 <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: sg.color }} />
                 <span className="truncate">{sg.title}</span>
@@ -553,11 +554,10 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
 
         <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
           <input type="checkbox" checked={colorBySubgraph} onChange={(e) => setColorBySubgraph(e.target.checked)} />
-          Цвет рамки по подграфам
+          {t('graphColorBySubgraph')}
         </label>
       </div>
 
-      {/* Canvas + Inspector */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_360px]">
         <div
           className="relative overflow-hidden rounded-xl border"
@@ -572,17 +572,23 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
               <>
                 <span className="h-2.5 w-2.5 rounded-full" style={{ background: activeSubgraph.color }} />
                 <strong style={{ color: 'var(--text)' }}>{activeSubgraph.title}</strong>
-                <span>· {visibleGraph?.nodes.length ?? 0} узл., {visibleGraph?.edges.length ?? 0} связей</span>
+                <span>{t('graphActiveSubgraphOverlay', { nodes: visibleGraph?.nodes.length ?? 0, edges: visibleGraph?.edges.length ?? 0 })}</span>
               </>
             ) : (
-              <span>Все подграфы: {subgraphs.length} · узлов: {visibleGraph?.nodes.length ?? 0} · рёбер: {visibleGraph?.edges.length ?? 0}</span>
+              <span>
+                {t('graphAllSubgraphsOverlay', {
+                  subgraphs: subgraphs.length,
+                  nodes: visibleGraph?.nodes.length ?? 0,
+                  edges: visibleGraph?.edges.length ?? 0,
+                })}
+              </span>
             )}
           </div>
           <div
             className="pointer-events-none absolute bottom-2 left-3 rounded px-2 py-1 text-[11px]"
             style={{ background: 'var(--surface)', color: 'var(--text-muted)', opacity: 0.9 }}
           >
-            Клик — свойства и связи · Двойной клик по документу — открыть файл на ПК
+            {t('graphCanvasHint')}
           </div>
         </div>
 
@@ -593,19 +599,19 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
           {selectedEdge ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <div className="font-semibold">Связь: {selectedEdge.relation_label}</div>
+                <div className="font-semibold">{t('graphEdgeHeader', { label: selectedEdge.relation_label })}</div>
                 <button
                   type="button"
                   onClick={() => setSelectedEdge(null)}
                   className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  Назад
+                  {t('graphBackBtn')}
                 </button>
               </div>
               <div className="space-y-1.5" style={{ color: 'var(--text-muted)' }}>
                 <div>
-                  От:{' '}
+                  {t('graphFromLabel')}{' '}
                   <button
                     type="button"
                     onClick={() => selectGraphNodeById(selectedEdge.source)}
@@ -616,7 +622,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                   </button>
                 </div>
                 <div>
-                  К:{' '}
+                  {t('graphToLabel')}{' '}
                   <button
                     type="button"
                     onClick={() => selectGraphNodeById(selectedEdge.target)}
@@ -626,8 +632,10 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     {selectedEdge.target_filename}
                   </button>
                 </div>
-                <div>Значение: <code>{selectedEdge.shared_value}</code></div>
-                <div>Статус: <strong>{selectedEdge.status}</strong> (уверенность {selectedEdge.confidence})</div>
+                <div>{t('graphValueLabel')} <code>{selectedEdge.shared_value}</code></div>
+                <div>
+                  {t('relationStatusPrefix')} <strong>{selectedEdge.status}</strong> ({t('graphConfidenceLabel')} {selectedEdge.confidence})
+                </div>
                 {selectedEdge.evidence_note && (
                   <div className="rounded border p-2" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                     {selectedEdge.evidence_note}
@@ -640,7 +648,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     type="button"
                     onClick={async () => {
                       await apiPost(`/api/relations/${selectedEdge.relation_id}/review`, { action: 'verify' });
-                      notify('Связь подтверждена', 'ok');
+                      notify(t('graphEdgeVerifiedOk'), 'ok');
                       setSelectedEdge(null);
                       await loadGraph();
                     }}
@@ -648,13 +656,13 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     style={{ background: 'var(--ok)' }}
                   >
                     <Check className="h-3.5 w-3.5" />
-                    Подтвердить
+                    {t('verifyBtn')}
                   </button>
                   <button
                     type="button"
                     onClick={async () => {
                       await apiPost(`/api/relations/${selectedEdge.relation_id}/review`, { action: 'reject' });
-                      notify('Связь отклонена', 'ok');
+                      notify(t('graphEdgeRejectedOk'), 'ok');
                       setSelectedEdge(null);
                       await loadGraph();
                     }}
@@ -662,7 +670,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     style={{ background: 'var(--danger)' }}
                   >
                     <X className="h-3.5 w-3.5" />
-                    Отклонить
+                    {t('rejectBtn')}
                   </button>
                 </div>
               )}
@@ -673,7 +681,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                 <div className="min-w-0 flex-1">
                   <div className="break-words font-semibold [overflow-wrap:anywhere]">{selectedNode.filename}</div>
                   <div className="mt-0.5 break-words text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {selectedNode.topic} · связей: {selectedNode.degree}
+                    {topicLabel(selectedNode.topic)} · {t('graphDegreeCount', { count: selectedNode.degree })}
                   </div>
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
@@ -690,7 +698,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     className="text-[11px] underline"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    К подграфам
+                    {t('graphToSubgraphsBtn')}
                   </button>
                 </div>
               </div>
@@ -701,11 +709,11 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                   onClick={() => openSubgraph(selectedNodeSubgraph.id)}
                   className="inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-[11px]"
                   style={{ borderColor: selectedNodeSubgraph.color, background: 'var(--bg)' }}
-                  title="Изолировать и открыть этот подграф"
+                  title={t('graphIsolateTitle')}
                 >
                   <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: selectedNodeSubgraph.color }} />
                   <span className="truncate font-medium">{selectedNodeSubgraph.title}</span>
-                  <span className="shrink-0 underline" style={{ color: 'var(--accent)' }}>Открыть</span>
+                  <span className="shrink-0 underline" style={{ color: 'var(--accent)' }}>{t('graphOpenSubgraphBtn')}</span>
                 </button>
               )}
 
@@ -713,15 +721,15 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                 <div className="grid grid-cols-3 gap-1.5 text-center text-[11px]">
                   <div className="rounded border px-2 py-1" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                     <div className="font-semibold">{selectedNode.page_count}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>стр.</div>
+                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('graphPagesMini')}</div>
                   </div>
                   <div className="rounded border px-2 py-1" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                     <div className="font-semibold">{selectedNode.table_count}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>табл.</div>
+                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('graphTablesMini')}</div>
                   </div>
                   <div className="rounded border px-2 py-1" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                     <div className="font-semibold">{selectedNode.tag_count + selectedNode.entity_count}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>тег./сущ.</div>
+                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('graphTagsEntMini')}</div>
                   </div>
                 </div>
               )}
@@ -738,27 +746,27 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     type="button"
                     onClick={() =>
                       void apiOpenNative(selectedNode.id, 'archive')
-                        .then((r) => notify(`Открыт: ${r.filename}`, 'ok'))
+                        .then((r) => notify(t('openFileOk', { name: r.filename }), 'ok'))
                         .catch((e) => notify(String(e), 'err'))
                     }
                     className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium text-white"
                     style={{ background: 'var(--accent)' }}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Открыть на ПК
+                    {t('openOnPcBtn')}
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       void apiRevealInOs(selectedNode.id, 'archive')
-                        .then((r) => notify(`В папке: ${r.filename}`, 'ok'))
+                        .then((r) => notify(t('showInFolderOk', { name: r.filename }), 'ok'))
                         .catch((e) => notify(String(e), 'err'))
                     }
                     className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
-                    В папке
+                    {t('graphInFolderBtn')}
                   </button>
                   <button
                     type="button"
@@ -767,13 +775,13 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     style={{ borderColor: 'var(--border)' }}
                   >
                     <FileSearch className="h-3.5 w-3.5" />
-                    Что извлечено
+                    {t('graphExtractedBtn')}
                   </button>
                 </div>
               )}
 
               <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
-                <div className="mb-2 font-semibold">Связанные рёбра ({connectedEdgesForSelected.length})</div>
+                <div className="mb-2 font-semibold">{t('graphConnectedEdgesHeader', { count: connectedEdgesForSelected.length })}</div>
                 <div className="max-h-64 space-y-1.5 overflow-y-auto overflow-x-hidden">
                   {connectedEdgesForSelected.map((e, i) => {
                     const otherId = e.source === selectedNode.id ? e.target : e.source;
@@ -808,7 +816,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                                 className="underline"
                                 style={{ color: 'var(--ok)' }}
                               >
-                                Подтвердить
+                                {t('verifyBtn')}
                               </button>
                             )}
                             <button
@@ -820,7 +828,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                               className="underline"
                               style={{ color: 'var(--danger)' }}
                             >
-                              Отклонить
+                              {t('rejectBtn')}
                             </button>
                           </div>
                         )}
@@ -839,8 +847,8 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                     <span className="break-words [overflow-wrap:anywhere]">{activeSubgraph.title}</span>
                   </div>
                   <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    Документов: {activeSubgraph.docNodes.length} · Связей: {activeSubgraph.edges.length}
-                    {activeSubgraph.crossEdgeCount > 0 && ` (+${activeSubgraph.crossEdgeCount} внешних)`}
+                    {t('graphSubgraphDocsCount', { docs: activeSubgraph.docNodes.length, edges: activeSubgraph.edges.length })}
+                    {activeSubgraph.crossEdgeCount > 0 && t('graphCrossEdgesSuffix', { count: activeSubgraph.crossEdgeCount })}
                   </div>
                 </div>
                 <button
@@ -850,36 +858,36 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                   style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                 >
                   <ArrowLeft className="h-3 w-3" />
-                  Весь граф
+                  {t('graphBackBtn')}
                 </button>
               </div>
 
               <div className="flex flex-wrap gap-1.5 text-[11px]">
                 <span className="rounded px-2 py-0.5" style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}>
-                  Проверено: {activeSubgraph.verifiedCount}
+                  {t('graphVerifiedBadge', { count: activeSubgraph.verifiedCount })}
                 </span>
                 <span className="rounded px-2 py-0.5" style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
-                  Авто: {activeSubgraph.autoCount}
+                  {t('graphAutoBadge', { count: activeSubgraph.autoCount })}
                 </span>
                 {activeSubgraph.proposedCount > 0 && (
                   <span className="rounded px-2 py-0.5" style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}>
-                    Предложено: {activeSubgraph.proposedCount}
+                    {t('graphProposedBadge', { count: activeSubgraph.proposedCount })}
                   </span>
                 )}
               </div>
 
               {activeSubgraph.topics.length > 0 && (
                 <div className="flex flex-wrap gap-1">
-                  {activeSubgraph.topics.map((t) => (
-                    <span key={t} className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg)', color: 'var(--text-muted)' }}>
-                      {t}
+                  {activeSubgraph.topics.map((tp) => (
+                    <span key={tp} className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg)', color: 'var(--text-muted)' }}>
+                      {topicLabel(tp)}
                     </span>
                   ))}
                 </div>
               )}
 
               <div className="border-t pt-2.5" style={{ borderColor: 'var(--border)' }}>
-                <div className="mb-1.5 font-semibold">Документы в подграфе ({activeSubgraph.docNodes.length})</div>
+                <div className="mb-1.5 font-semibold">{t('graphSubgraphDocsListHeader', { count: activeSubgraph.docNodes.length })}</div>
                 <div className="max-h-56 space-y-1.5 overflow-auto">
                   {activeSubgraph.docNodes.map((dn) => (
                     <div
@@ -894,7 +902,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                       >
                         <div className="break-words text-[11px] font-medium [overflow-wrap:anywhere]">{dn.filename}</div>
                         <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                          {dn.topic} · связей: {dn.degree}
+                          {topicLabel(dn.topic)} · {t('graphDegreeCount', { count: dn.degree })}
                         </div>
                       </button>
                       <div className="flex shrink-0 gap-1">
@@ -902,11 +910,11 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                           type="button"
                           onClick={() =>
                             void apiOpenNative(dn.id, 'archive')
-                              .then((r) => notify(`Открыт: ${r.filename}`, 'ok'))
+                              .then((r) => notify(t('openFileOk', { name: r.filename }), 'ok'))
                               .catch((e) => notify(String(e), 'err'))
                           }
                           className="rounded p-1 hover:bg-black/10"
-                          title="Открыть файл на ПК"
+                          title={t('openOnPcTitle')}
                         >
                           <ExternalLink className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
                         </button>
@@ -914,7 +922,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                           type="button"
                           onClick={() => onOpenDoc(dn.id, 1, 'overview')}
                           className="rounded p-1 hover:bg-black/10"
-                          title="Что извлечено из документа"
+                          title={t('graphExtractedBtn')}
                         >
                           <FileSearch className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />
                         </button>
@@ -926,7 +934,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
 
               {activeSubgraph.edges.length > 0 && (
                 <div className="border-t pt-2.5" style={{ borderColor: 'var(--border)' }}>
-                  <div className="mb-1.5 font-semibold">Связи внутри подграфа ({activeSubgraph.edges.length})</div>
+                  <div className="mb-1.5 font-semibold">{t('graphSubgraphEdgesHeader', { count: activeSubgraph.edges.length })}</div>
                   <div className="max-h-40 space-y-1 overflow-auto text-[11px]">
                     {activeSubgraph.edges.map((ed, i) => (
                       <button
@@ -954,9 +962,9 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
           ) : (
             <div className="space-y-3">
               <div>
-                <div className="font-semibold">Разбиение графа на подграфы ({subgraphs.length})</div>
+                <div className="font-semibold">{t('graphExplorerTitle', { count: subgraphs.length })}</div>
                 <p className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  Выберите подграф, чтобы изолировать его на схеме и посмотреть документы и связи внутри, или кликните по любому узлу.
+                  {t('graphExplorerHint')}
                 </p>
               </div>
               <div className="max-h-[460px] space-y-2 overflow-auto">
@@ -973,8 +981,8 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                           <span className="break-words [overflow-wrap:anywhere]">{sg.title}</span>
                         </div>
                         <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          {sg.docNodes.length} док. · {sg.edges.length} связей
-                          {sg.verifiedCount > 0 && ` (${sg.verifiedCount} пров.)`}
+                          {t('graphExplorerItemCounts', { docs: sg.docNodes.length, edges: sg.edges.length })}
+                          {sg.verifiedCount > 0 && t('graphExplorerVerifiedCount', { count: sg.verifiedCount })}
                         </div>
                       </div>
                       <button
@@ -983,7 +991,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                         className="shrink-0 rounded-md px-2.5 py-1 text-[11px] font-medium text-white"
                         style={{ background: 'var(--accent)' }}
                       >
-                        Открыть
+                        {t('graphOpenSubgraphBtn')}
                       </button>
                     </div>
                     {sg.topics.length > 0 && (
@@ -994,7 +1002,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                             className="rounded px-1.5 py-0.5 text-[10px]"
                             style={{ background: 'var(--surface)', color: 'var(--text-muted)' }}
                           >
-                            {tp}
+                            {topicLabel(tp)}
                           </span>
                         ))}
                       </div>
@@ -1003,7 +1011,7 @@ export function GraphView({ folders, focusDocId, theme, onOpenDoc, notify }: Pro
                 ))}
                 {subgraphs.length === 0 && (
                   <div className="py-8 text-center" style={{ color: 'var(--text-muted)' }}>
-                    Документов в графе пока нет.
+                    {t('graphEmpty')}
                   </div>
                 )}
               </div>

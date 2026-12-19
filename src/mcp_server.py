@@ -10,7 +10,13 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from .config import HarnessConfig, normalize_folder_path, resolve_path, to_portable_relpath
+from .config import (
+    HarnessConfig,
+    check_sensitive_system_path,
+    normalize_folder_path,
+    resolve_path,
+    to_portable_relpath,
+)
 from .crypto_vault import (
     VaultKeyError,
     read_protected_bytes,
@@ -48,60 +54,9 @@ _DB: HarnessDB | None = None
 _EMBEDDER: LocalEmbedder | None = None
 _RERANKER: LocalReranker | None = None
 
-_SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
-_SENSITIVE_FILENAMES = {
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    "mcp_config.json",
-    "credentials.json",
-    "secrets.json",
-}
-_SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx"}
-_SENSITIVE_PREFIXES = ("/etc", "/private/etc", "/var/db", "/system", "c:\\windows\\system32")
-
 
 def _is_sensitive_system_path(path: Path, cfg: HarnessConfig | None = None) -> str | None:
-    # Block symlinks anywhere in the target or direct parents under workspace
-    try:
-        if path.is_symlink():
-            return "Заблокирована символическая ссылка (symlink)"
-    except OSError:
-        pass
-    try:
-        resolved = path.expanduser().resolve()
-    except Exception:
-        resolved = path
-
-    if cfg is not None:
-        internal_data = (cfg.root_dir / "data").resolve()
-        if resolved.is_relative_to(internal_data):
-            return "Заблокирован прямой импорт из внутреннего каталога data/ DocVault"
-
-    raw_lower = str(path).replace("\\", "/").lower()
-    res_lower = str(resolved).replace("\\", "/").lower()
-    parts_lower = {p.lower() for p in (*path.parts, *resolved.parts)}
-    hit_dir = parts_lower & _SENSITIVE_DIR_PARTS
-    if hit_dir:
-        return f"Заблокирован системный секретный каталог ({sorted(hit_dir)[0]})"
-    for pfx in _SENSITIVE_PREFIXES:
-        norm_pfx = pfx.replace("\\", "/")
-        if (
-            raw_lower == norm_pfx
-            or raw_lower.startswith(norm_pfx + "/")
-            or res_lower == norm_pfx
-            or res_lower.startswith(norm_pfx + "/")
-        ):
-            return f"Заблокирован системный путь ({pfx})"
-    fname = resolved.name.lower()
-    if fname == ".env" or fname.startswith(".env.") or fname in _SENSITIVE_FILENAMES or resolved.suffix.lower() in _SENSITIVE_SUFFIXES:
-        return f"Заблокирован секретный/конфигурационный файл ({resolved.name})"
-    if "/keychain" in raw_lower or "/keychain" in res_lower:
-        return "Заблокирован системный keychain"
-    return None
+    return check_sensitive_system_path(path, cfg=cfg, for_watched_dir=False)
 
 
 def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:

@@ -20,7 +20,7 @@ for cand in "${CANDIDATES[@]}"; do
 done
 
 if [ -z "$PY_BIN" ]; then
-  echo "Окружение не найдено (.venv-mac / .venv-linux / .venv). Сначала выполните ./install.sh"
+  echo "Virtual environment not found (.venv-mac / .venv-linux / .venv). Run ./install.sh first."
   exit 1
 fi
 

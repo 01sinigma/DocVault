@@ -505,6 +505,18 @@ class HarnessDB:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS watched_sync_state (
+                    rule_id TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    doc_id TEXT DEFAULT '',
+                    status TEXT DEFAULT 'ingested',
+                    synced_at TEXT NOT NULL,
+                    PRIMARY KEY (rule_id, source_path)
+                );
                 """
             )
             self._ensure_columns(conn)
@@ -5154,3 +5166,227 @@ class HarnessDB:
             conn.commit()
         self.log_history(event_type="notebook_deleted", actor=actor, details={"notebook_id": notebook_id})
         return {"ok": True, "deleted": notebook_id}
+
+    def get_watched_sync_entry(self, rule_id: str, source_path: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM watched_sync_state WHERE rule_id = ? AND source_path = ?",
+                (str(rule_id), str(source_path)),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def upsert_watched_sync_entry(
+        self,
+        *,
+        rule_id: str,
+        source_path: str,
+        mtime_ns: int,
+        size_bytes: int,
+        sha256: str,
+        doc_id: str = "",
+        status: str = "ingested",
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO watched_sync_state (rule_id, source_path, mtime_ns, size_bytes, sha256, doc_id, status, synced_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rule_id, source_path) DO UPDATE SET
+                    mtime_ns = excluded.mtime_ns,
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256,
+                    doc_id = excluded.doc_id,
+                    status = excluded.status,
+                    synced_at = excluded.synced_at
+                """,
+                (str(rule_id), str(source_path), int(mtime_ns), int(size_bytes), str(sha256), str(doc_id), str(status), now),
+            )
+            conn.commit()
+
+    def _safe_unlink_doc_artifacts(
+        self,
+        row: dict[str, Any],
+        cfg: Any,
+        *,
+        delete_archive_files: bool,
+        delete_original_files: bool,
+    ) -> int:
+        """Delete encrypted parsed artifacts and optional open user files within safe Vault roots."""
+        removed = 0
+        did = str(row.get("doc_id") or "")
+        root = cfg.root_dir.resolve()
+        parsed_root = cfg.parsed_dir.resolve()
+        arch_root = cfg.archive_dir.resolve()
+        orig_root = cfg.originals_dir.resolve()
+
+        if did and parsed_root.is_dir():
+            for cand in parsed_root.glob(f"{did}*"):
+                try:
+                    rc = cand.resolve()
+                    if not rc.is_relative_to(parsed_root):
+                        continue
+                    if cand.is_dir():
+                        shutil.rmtree(cand, ignore_errors=True)
+                    elif cand.is_file():
+                        cand.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+            pages_dir = parsed_root / "pages" / did
+            if pages_dir.is_dir() and pages_dir.resolve().is_relative_to(parsed_root):
+                shutil.rmtree(pages_dir, ignore_errors=True)
+
+        if delete_archive_files and row.get("archive_path"):
+            arch_cand = (root / _portable_rel_str(str(row["archive_path"]))).resolve()
+            if arch_cand.is_file() and arch_cand.is_relative_to(arch_root):
+                try:
+                    arch_cand.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+
+        if delete_original_files and row.get("original_path"):
+            orig_cand = (root / _portable_rel_str(str(row["original_path"]))).resolve()
+            if orig_cand.is_file() and orig_cand.is_relative_to(orig_root):
+                try:
+                    orig_cand.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+
+        return removed
+
+    def delete_documents(
+        self,
+        doc_ids: list[str],
+        *,
+        cfg: Any = None,
+        delete_archive_files: bool = True,
+        delete_original_files: bool = False,
+        actor: str = "web_ui_user",
+    ) -> dict[str, Any]:
+        """Atomically delete documents and all indexed FTS/trigram/vector/relation rows."""
+        clean_ids = list(dict.fromkeys(str(d).strip() for d in doc_ids if str(d).strip()))
+        if not clean_ids:
+            return {"ok": True, "deleted_count": 0, "deleted_ids": [], "files_removed": 0}
+
+        rows_to_clean: list[dict[str, Any]] = []
+        deleted_ids: list[str] = []
+        with self._connect() as conn:
+            ph = ",".join("?" for _ in clean_ids)
+            rows = conn.execute(
+                f"SELECT doc_id, filename, archive_path, original_path, md_path, json_path FROM documents WHERE doc_id IN ({ph})",
+                clean_ids,
+            ).fetchall()
+            rows_to_clean = [dict(r) for r in rows]
+            deleted_ids = [r["doc_id"] for r in rows_to_clean]
+            if not deleted_ids:
+                return {"ok": True, "deleted_count": 0, "deleted_ids": [], "files_removed": 0}
+
+            dph = ",".join("?" for _ in deleted_ids)
+            if self.vec_enabled:
+                conn.execute(
+                    f"DELETE FROM vec_pages WHERE page_id IN (SELECT id FROM pages WHERE doc_id IN ({dph}))",
+                    deleted_ids,
+                )
+                conn.execute(
+                    f"DELETE FROM vec_chunks WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id IN ({dph}))",
+                    deleted_ids,
+                )
+            conn.execute(f"DELETE FROM pages_fts WHERE doc_id IN ({dph})", deleted_ids)
+            if self.trigram_enabled:
+                conn.execute(f"DELETE FROM pages_fts_trigram WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM chunks_fts WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM chunks WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM document_tags WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM tables_data WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM entities WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(
+                f"DELETE FROM relations WHERE source_doc_id IN ({dph}) OR target_doc_id IN ({dph})",
+                [*deleted_ids, *deleted_ids],
+            )
+            conn.execute(f"DELETE FROM pages WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM watched_sync_state WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"UPDATE memory_log SET doc_id = '' WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"UPDATE events SET doc_id = '' WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"UPDATE todo_items SET doc_id = '' WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"UPDATE notebooks SET doc_id = '' WHERE doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"UPDATE documents SET superseded_by = '' WHERE superseded_by IN ({dph})", deleted_ids)
+            conn.execute(f"UPDATE documents SET parent_doc_id = '' WHERE parent_doc_id IN ({dph})", deleted_ids)
+            conn.execute(f"DELETE FROM documents WHERE doc_id IN ({dph})", deleted_ids)
+            conn.commit()
+
+        files_removed = 0
+        if cfg is not None:
+            for r in rows_to_clean:
+                files_removed += self._safe_unlink_doc_artifacts(
+                    r,
+                    cfg,
+                    delete_archive_files=delete_archive_files,
+                    delete_original_files=delete_original_files,
+                )
+
+        self.log_history(
+            event_type="documents_deleted",
+            actor=actor,
+            details={"count": len(deleted_ids), "doc_ids": deleted_ids[:20], "files_removed": files_removed},
+        )
+        return {
+            "ok": True,
+            "deleted_count": len(deleted_ids),
+            "deleted_ids": deleted_ids,
+            "files_removed": files_removed,
+        }
+
+    def reset_all_vault_data(self, cfg: Any, *, actor: str = "web_ui_user") -> dict[str, Any]:
+        """Reset documents, graph, memories, tasks, notebooks, and open/parsed files while keeping config & backups."""
+        with self._connect() as conn:
+            doc_cnt = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+            if self.vec_enabled:
+                conn.execute("DELETE FROM vec_pages")
+                conn.execute("DELETE FROM vec_chunks")
+            conn.execute("DELETE FROM pages_fts")
+            if self.trigram_enabled:
+                conn.execute("DELETE FROM pages_fts_trigram")
+            conn.execute("DELETE FROM chunks_fts")
+            for tbl in (
+                "chunks",
+                "document_tags",
+                "tables_data",
+                "entities",
+                "relations",
+                "pages",
+                "watched_sync_state",
+                "memory_log",
+                "events",
+                "todo_items",
+                "notebooks",
+                "documents",
+                "folders",
+                "history_log",
+            ):
+                conn.execute(f"DELETE FROM {tbl}")
+            conn.commit()
+
+        for d in (cfg.archive_dir, cfg.originals_dir, cfg.parsed_dir, cfg.quarantine_dir):
+            if d.is_dir():
+                for child in list(d.iterdir()):
+                    if child.name in {".gitkeep", ".metadata_never_index"}:
+                        continue
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        obs_dir = cfg.obsidian_export_dir
+        if obs_dir.is_dir():
+            for child in list(obs_dir.iterdir()):
+                if child.name in {".gitkeep", ".metadata_never_index"}:
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+        cfg.ensure_directories()
+        self.log_history(event_type="vault_reset", actor=actor, details={"previous_documents": doc_cnt})
+        return {"ok": True, "previous_documents": doc_cnt}

@@ -920,7 +920,7 @@ def test_vlm_page_markdown_writeback_xls_rtf_quarantine_and_registry(env, monkey
 def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     drop_dir = env.cfg.extra_inbox_dirs[0]
     assert drop_dir.is_dir()
-    assert (drop_dir / "_КАК_ЗАГРУЖАТЬ.txt").is_file()
+    assert any((drop_dir / n).is_file() for n in ("_HOW_TO_UPLOAD.txt", "_КАК_ЗАГРУЖАТЬ.txt"))
     assert (drop_dir / "Госорганы_и_Справки").is_dir()
 
     # 1. File in root of INBOX_DROP_HERE -> keyword auto-sorting + international bureaucratic tags
@@ -950,7 +950,7 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     scan_res = mcp_server.scan_inboxes_now()
     assert scan_res["ok"] is True and scan_res["processed"] == 2
     assert not f_gov.exists() and not f_hr.exists()
-    assert (drop_dir / "_КАК_ЗАГРУЖАТЬ.txt").is_file()
+    assert any((drop_dir / n).is_file() for n in ("_HOW_TO_UPLOAD.txt", "_КАК_ЗАГРУЖАТЬ.txt"))
 
     docs = {d.get("original_filename") or d["filename"]: d for d in mcp_server.list_documents(detail="standard")}
     assert docs["jobcenter_bescheid.txt"]["topic"] == "Госорганы_и_Справки"
@@ -1404,7 +1404,7 @@ def test_two_zone_encrypted_core_and_open_originals(env):
     client = TestClient(web_ui.app)
     drop_dir = env.cfg.extra_inbox_dirs[0]
     assert drop_dir.is_dir()
-    assert (drop_dir / "_КАК_ЗАГРУЖАТЬ.txt").is_file()
+    assert any((drop_dir / n).is_file() for n in ("_HOW_TO_UPLOAD.txt", "_КАК_ЗАГРУЖАТЬ.txt"))
     assert not (drop_dir / "_PRIVATE").exists()
     assert mcp_server.get_harness_status()["pending_inbox_files"] == 0
 
@@ -2196,5 +2196,198 @@ def test_ui_polish_upload_format_guard_md_images_and_extraction_stats(env):
     assert es["archive_file_exists"] is True
     assert es["original_file_exists"] is True
     assert es["file_size_bytes"] > 0
+
+
+def test_i18n_10_languages_parity_dates_folders_and_topics(env):
+    from src.i18n import (
+        BUILTIN_TOPICS_I18N,
+        LOCALE_META,
+        MESSAGES,
+        SUPPORTED_LOCALES,
+        list_supported_locales,
+        parse_accept_language,
+        resolve_locale,
+        topic_display_name,
+    )
+    from src.parser import normalize_multilingual_date
+
+    assert SUPPORTED_LOCALES == ("en", "ru", "de", "es", "fr", "zh", "ja", "pt", "ko", "it")
+    assert len(list_supported_locales()) == 10
+
+    assert len(MESSAGES) > 10
+    for loc in SUPPORTED_LOCALES:
+        assert loc in LOCALE_META
+        for msg_key, tr_map in MESSAGES.items():
+            assert loc in tr_map and str(tr_map[loc]).strip(), f"Missing MESSAGES[{msg_key}][{loc}]"
+        for topic_key, label_map in BUILTIN_TOPICS_I18N.items():
+            assert loc in label_map and label_map[loc].strip(), f"Missing topic translation {topic_key}[{loc}]"
+
+    assert parse_accept_language("de-DE,de;q=0.9,en;q=0.8") == "de"
+    assert parse_accept_language("ja,en-US;q=0.7") == "ja"
+    assert resolve_locale("pt-BR") == "pt"
+
+    # Multilingual dates across all 10 languages
+    date_samples = [
+        "15 May 2026",
+        "15 мая 2026",
+        "15. Mai 2026",
+        "15 de mayo de 2026",
+        "15 mai 2026",
+        "15 de maio de 2026",
+        "15 maggio 2026",
+        "2026年5月15日",
+        "2026년 5월 15일",
+    ]
+    for s in date_samples:
+        assert normalize_multilingual_date(s) == "2026-05-15", f"Failed to parse date: {s}"
+
+    # Built-in topic alias resolution preserves internal Cyrillic keys while accepting any UI language
+    assert env.cfg.resolve_existing_topic("Verträge") == "Договоры"
+    assert env.cfg.resolve_existing_topic("Contracts/Rent") == "Договоры/Rent"
+    assert env.cfg.resolve_existing_topic("Medicina") == "Медицина"
+    assert env.cfg.resolve_existing_topic("Santé") == "Медицина"
+    assert env.cfg.resolve_existing_topic("Медицина") == "Медицина"
+    assert topic_display_name("Договоры/Miete", "de") == "Verträge / Miete"
+    assert topic_display_name("Финансы", "ja") == BUILTIN_TOPICS_I18N["Финансы"]["ja"]
+
+    # Localized Web UI guide creation and HTTP Accept-Language + preferences persistence
+    client = TestClient(web_ui.app)
+    st_de = client.get("/api/status", headers={"Accept-Language": "de-DE,de;q=0.9"}).json()
+    assert st_de["effective_language"] == "de"
+    assert len(st_de["supported_locales"]) == 10
+
+    client.post("/api/folders", json={"path": "Договоры"})
+    folders_ja = client.get("/api/folders", headers={"Accept-Language": "ja"}).json()
+    contracts_node = next(f for f in folders_ja if f["path"] == "Договоры")
+    assert contracts_node["display_name"] == BUILTIN_TOPICS_I18N["Договоры"]["ja"]
+
+    pref = client.patch("/api/system/preferences", json={"language": "es"}).json()
+    assert pref["ok"] is True
+    assert pref["ui_language"] == "es"
+    assert pref["effective_language"] == "es"
+    st_after = client.get("/api/status").json()
+    assert st_after["ui_language"] == "es"
+    assert st_after["effective_language"] == "es"
+    client.patch("/api/system/preferences", json={"language": "auto"})
+
+
+def test_bulk_actions_watched_folders_and_vault_reset(env):
+    from src.ingest import sync_watched_folders, validate_watched_folder_path
+
+    # 1. Ingest 2 documents and exercise bulk move / recheck / mark_verified / delete
+    f1 = env.tmp_path / "bulk_a.txt"
+    f2 = env.tmp_path / "bulk_b.txt"
+    f1.write_text("Mietvertrag Nr. MV-99 vom 03.03.2026 uber 1200 EUR.", encoding="utf-8")
+    f2.write_text("Contrat d'entretien n° CE-44 du 15 mai 2026 montant 350 EUR.", encoding="utf-8")
+    d1 = ingest_file(f1, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)["doc_id"]
+    d2 = ingest_file(f2, env.cfg, env.db, env.parser, env.embedder, move_from_inbox=False)["doc_id"]
+
+    client = TestClient(web_ui.app)
+    r_move = client.post(
+        "/api/documents/bulk-action",
+        json={"doc_ids": [d1, d2], "action": "move", "topic": "Договоры/BulkTest"},
+    ).json()
+    assert r_move["ok"] is True and r_move["updated_count"] == 2
+    assert r_move["topic"] == "Договоры/BulkTest"
+
+    r_recheck = client.post(
+        "/api/documents/bulk-action",
+        json={"doc_ids": [d1, d2], "action": "recheck", "reason": "Manual QA"},
+    ).json()
+    assert r_recheck["ok"] is True and r_recheck["updated_count"] == 2
+    d1_recheck = client.get(f"/api/documents/{d1}").json()
+    assert d1_recheck["recheck_requested"] == 1
+    assert d1_recheck["analysis_status"] == "needs_recheck"
+
+    r_ver = client.post(
+        "/api/documents/bulk-action",
+        json={"doc_ids": [d1], "action": "mark_verified"},
+    ).json()
+    assert r_ver["ok"] is True and r_ver["updated_count"] == 1
+    d1_detail = client.get(f"/api/documents/{d1}").json()
+    assert d1_detail["analysis_status"] == "verified_agent"
+    assert d1_detail["recheck_requested"] == 0
+
+    d2_orig = Path(env.cfg.root_dir) / client.get(f"/api/documents/{d2}").json()["original_path"]
+    assert d2_orig.is_file()
+    r_del = client.post(
+        "/api/documents/bulk-action",
+        json={
+            "doc_ids": [d2],
+            "action": "delete",
+            "delete_archive_files": True,
+            "delete_original_files": False,
+        },
+    ).json()
+    assert r_del["ok"] is True and r_del["deleted_count"] == 1
+    assert client.get(f"/api/documents/{d2}").status_code == 404
+    assert d2_orig.is_file()
+
+    # 2. Watched folders security checks
+    for forbidden in (
+        env.cfg.root_dir,
+        env.cfg.root_dir.parent,
+        env.cfg.archive_dir,
+        env.cfg.inbox_dir,
+        env.tmp_path / "does_not_exist",
+    ):
+        resolved, err = validate_watched_folder_path(str(forbidden), env.cfg)
+        assert resolved is None and err
+
+    sym_dir = env.tmp_path / "watch_sym"
+    real_ext = env.tmp_path / "external_watch"
+    real_ext.mkdir(parents=True, exist_ok=True)
+    sub_ext = real_ext / "Invoices"
+    sub_ext.mkdir(parents=True, exist_ok=True)
+    try:
+        sym_dir.symlink_to(real_ext)
+        assert client.post("/api/watched-folders", json={"path": str(sym_dir)}).status_code == 400
+    except OSError:
+        pass
+
+    ext_a = real_ext / "scan_jp.txt"
+    ext_b = sub_ext / "re_es.txt"
+    ext_a.write_text("領収書 2026年5月15日 ¥12,800 請求番号 INV-2026-10", encoding="utf-8")
+    ext_b.write_text("Factura n° F-771 de 15 de mayo de 2026 total 480 EUR.", encoding="utf-8")
+
+    # 3. Register watched folder with copy mode & immediate incremental sync
+    add_res = client.post(
+        "/api/watched-folders",
+        json={
+            "path": str(real_ext),
+            "target_topic": "Финансы",
+            "mode": "copy",
+            "recursive": True,
+            "sync_now": True,
+        },
+    ).json()
+    assert add_res["ok"] is True
+    assert add_res["sync"]["processed"] == 2
+    assert ext_a.is_file() and ext_b.is_file()  # copy mode keeps source files untouched
+
+    # Second sync via API skips unchanged files
+    sync2 = client.post("/api/watched-folders/sync").json()
+    assert sync2["folders_checked"] == 1
+    assert sync2["processed"] == 0
+    assert sync2["skipped_unchanged"] >= 2
+
+    rule_id = add_res["rule"]["id"]
+    upd_rule = client.patch(f"/api/watched-folders/{rule_id}", json={"enabled": False}).json()
+    assert upd_rule["ok"] is True and upd_rule["rule"]["enabled"] is False
+    del_rule = client.delete(f"/api/watched-folders/{rule_id}").json()
+    assert del_rule["ok"] is True and del_rule["deleted"] == rule_id
+
+    # 4. Vault reset requires exact confirmation and creates backup before purging vault
+    bad_reset = client.post("/api/system/reset-vault", json={"confirm": "reset"})
+    assert bad_reset.status_code == 400
+    good_reset = client.post(
+        "/api/system/reset-vault",
+        json={"confirm": "RESET DOCVAULT", "create_backup_first": True},
+    ).json()
+    assert good_reset["ok"] is True
+    assert good_reset["previous_documents"] >= 3
+    assert good_reset["backup_path"] and Path(good_reset["backup_path"]).is_file()
+    assert client.get("/api/documents").json() == []
+
 
 

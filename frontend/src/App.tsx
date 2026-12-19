@@ -4,6 +4,7 @@ import {
   CheckSquare,
   FileText,
   FolderSync,
+  Globe,
   Moon,
   Network,
   Server,
@@ -18,6 +19,7 @@ import { SystemMcpView } from './components/SystemMcpView';
 import { TodosNotebooksView } from './components/TodosNotebooksView';
 import { UploadStageModal } from './components/UploadStageModal';
 import { VaultUnlockBanner } from './components/VaultUnlockBanner';
+import { LOCALE_OPTIONS, normalizeLocaleCode, useI18n, type LocaleCode } from './i18n';
 import {
   collectDataTransferFiles,
   DEFAULT_SUPPORTED_EXTENSIONS,
@@ -40,6 +42,7 @@ import type {
 } from './types';
 
 export function App() {
+  const { locale, setLocale, t } = useI18n();
   const [tab, setTab] = useState<TabId>('docs');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('docvault_theme');
@@ -105,6 +108,13 @@ export function App() {
       setStatus(st);
       setFolders(fTree);
 
+      if (!localStorage.getItem('docvault_lang') && st.ui_language && st.ui_language !== 'auto') {
+        const srvNorm = normalizeLocaleCode(st.ui_language);
+        if (srvNorm && srvNorm !== locale) {
+          setLocale(srvNorm, false);
+        }
+      }
+
       if (targetTab === 'docs') {
         const [dList, tDefs, qList] = await Promise.all([
           apiGet<DocItem[]>('/api/documents?limit=500'),
@@ -138,11 +148,10 @@ export function App() {
         setVaultStatus((prev) => (prev ? { ...prev, vault_locked: true } : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true }));
         return;
       }
-      notify(`Ошибка обновления: ${err instanceof Error ? err.message : String(err)}`, 'err');
+      notify(t('refreshError', { error: err instanceof Error ? err.message : String(err) }), 'err');
     }
-  }, [tab, docs.length, notify]);
+  }, [tab, docs.length, locale, setLocale, notify, t]);
 
-  // Initial load + deep-link parser (?doc=<id>&page=<N>)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const docParam = params.get('doc') || '';
@@ -158,12 +167,10 @@ export function App() {
     void refreshData('docs');
   }, []);
 
-  // Re-fetch active tab lazily on tab switch
   useEffect(() => {
     void refreshData(tab);
   }, [tab]);
 
-  // Listen to 423 VaultLocked events globally
   useEffect(() => {
     const onLocked = () => {
       setVaultStatus((prev) => (prev ? { ...prev, vault_locked: true } : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true }));
@@ -172,7 +179,6 @@ export function App() {
     return () => window.removeEventListener('docvault:locked', onLocked);
   }, []);
 
-  // Ensure drag overlay resets if external drag cancels
   useEffect(() => {
     const resetDrag = () => {
       dragDepthRef.current = 0;
@@ -182,7 +188,6 @@ export function App() {
     return () => window.removeEventListener('dragend', resetDrag);
   }, []);
 
-  // Global clipboard Ctrl+V / Cmd+V handler -> opens/appends to UploadStageModal
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const files = Array.from(e.clipboardData?.files || []);
@@ -208,7 +213,7 @@ export function App() {
     setScanBusy(true);
     try {
       const res = await apiPost<{ processed: number }>('/api/inbox/scan');
-      notify(`Разобрано файлов из INBOX: ${res.processed}`, 'ok');
+      notify(t('inboxScannedNotify', { count: res.processed }), 'ok');
       await refreshData(tab);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
@@ -224,12 +229,19 @@ export function App() {
     setTab('docs');
   }
 
+  function handleLocaleChange(next: LocaleCode) {
+    setLocale(next, true);
+    window.setTimeout(() => {
+      void refreshData(tab);
+    }, 60);
+  }
+
   const tabs: Array<{ id: TabId; label: string; icon: typeof FileText }> = [
-    { id: 'docs', label: 'Документы', icon: FileText },
-    { id: 'graph', label: 'Граф связей', icon: Network },
-    { id: 'tasks', label: 'Задачи и блокноты', icon: CheckSquare },
-    { id: 'memory', label: 'Память и события', icon: Brain },
-    { id: 'system', label: 'MCP и система', icon: Server },
+    { id: 'docs', label: t('tabDocs'), icon: FileText },
+    { id: 'graph', label: t('tabGraph'), icon: Network },
+    { id: 'tasks', label: t('tabTasks'), icon: CheckSquare },
+    { id: 'memory', label: t('tabMemory'), icon: Brain },
+    { id: 'system', label: t('tabSystem'), icon: Server },
   ];
 
   return (
@@ -260,7 +272,7 @@ export function App() {
           if (collected.length > 0) {
             openUploadWithItems(collected);
           } else {
-            notify('В перетаскиваемой области не найдено файлов.', 'info');
+            notify(t('dropEmptyNotify'), 'info');
           }
         });
       }}
@@ -286,27 +298,27 @@ export function App() {
                     className="rounded px-1.5 py-0.5 text-[11px] font-medium"
                     style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
                   >
-                    {status.stats.documents} док.
+                    {t('docsBadge', { count: status.stats.documents })}
                   </span>
                 )}
               </div>
               <div className="hidden text-[11px] sm:block" style={{ color: 'var(--text-muted)' }}>
-                {status?.stats?.needs_review ? `${status.stats.needs_review} в очереди AI · ` : ''}
-                Перетащите файлы или папки на страницу · Двойной клик открывает файл на ПК
+                {status?.stats?.needs_review ? t('queueAiPrefix', { count: status.stats.needs_review }) : ''}
+                {t('headerHint')}
               </div>
             </div>
           </div>
 
           {/* 5 Tabs */}
-          <nav className="flex flex-wrap items-center gap-1" aria-label="Основные разделы">
-            {tabs.map((t) => {
-              const Icon = t.icon;
-              const active = tab === t.id;
+          <nav className="flex flex-wrap items-center gap-1" aria-label={t('mainNavAria')}>
+            {tabs.map((tb) => {
+              const Icon = tb.icon;
+              const active = tab === tb.id;
               return (
                 <button
-                  key={t.id}
+                  key={tb.id}
                   type="button"
-                  onClick={() => setTab(t.id)}
+                  onClick={() => setTab(tb.id)}
                   className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors"
                   style={{
                     background: active ? 'var(--accent-soft)' : 'transparent',
@@ -314,23 +326,23 @@ export function App() {
                   }}
                 >
                   <Icon className="h-3.5 w-3.5" />
-                  <span>{t.label}</span>
+                  <span>{tb.label}</span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Actions */}
+          {/* Actions + 10-Language Switcher + Theme */}
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => openUploadWithItems([])}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
               style={{ background: 'var(--accent)' }}
-              title="Загрузить файлы или папки (также работает Drag & Drop и Ctrl+V)"
+              title={t('uploadBtnTitle')}
             >
               <Upload className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Загрузить</span>
+              <span className="hidden sm:inline">{t('uploadBtn')}</span>
             </button>
 
             <button
@@ -339,7 +351,7 @@ export function App() {
               onClick={() => void handleScanInbox()}
               className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
-              title="Сканировать INBOX_DROP_HERE/ и data/inbox/"
+              title={t('inboxBtnTitle')}
             >
               <FolderSync className="h-3.5 w-3.5" />
               <span className="hidden md:inline">INBOX</span>
@@ -350,13 +362,34 @@ export function App() {
               )}
             </button>
 
+            <label
+              className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
+              title={t('langSelectAria')}
+            >
+              <Globe className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+              <select
+                aria-label={t('langSelectAria')}
+                value={locale}
+                onChange={(e) => handleLocaleChange(e.target.value as LocaleCode)}
+                className="bg-transparent text-xs font-medium outline-none"
+                style={{ color: 'var(--text)' }}
+              >
+                {LOCALE_OPTIONS.map((opt) => (
+                  <option key={opt.code} value={opt.code} style={{ background: 'var(--surface)', color: 'var(--text)' }}>
+                    {opt.nativeName}
+                  </option>
+                ))}
+              </select>
+            </label>
+
             <button
               type="button"
               onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
               className="rounded-lg border p-1.5"
               style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
-              aria-label="Переключить тему"
-              title="Светлая / Тёмная тема"
+              aria-label={t('themeSwitchAria')}
+              title={t('themeSwitchTitle')}
             >
               {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
             </button>
@@ -433,7 +466,7 @@ export function App() {
         )}
       </main>
 
-      {/* Large Fullscreen Drag-and-Drop Overlay (shown when modal isn't open) */}
+      {/* Large Fullscreen Drag-and-Drop Overlay */}
       {draggingOver && !uploadModalOpen && (
         <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-5 backdrop-blur-xs">
           <div
@@ -446,19 +479,18 @@ export function App() {
             >
               <Upload className="h-7 w-7" />
             </div>
-            <div className="text-lg font-semibold">Отпустите файлы или целые папки</div>
+            <div className="text-lg font-semibold">{t('dropOverlayTitle')}</div>
             <p className="mt-1 max-w-lg text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              Можно бросать сразу много файлов и вложенных папок. Неподдерживаемые форматы отфильтруются автоматически,
-              а перед сканированием откроется полный перечень для подтверждения.
+              {t('dropOverlayDesc')}
             </p>
             <div className="mt-4 flex flex-wrap justify-center gap-1.5">
               {SUPPORTED_FORMAT_GROUPS.map((grp) => (
                 <span
-                  key={grp.label}
+                  key={grp.labelKey}
                   className="rounded-md border px-2 py-1 text-[11px]"
                   style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
                 >
-                  <strong style={{ color: 'var(--text)' }}>{grp.label}:</strong> {grp.exts.join(', ')}
+                  <strong style={{ color: 'var(--text)' }}>{t(grp.labelKey)}:</strong> {grp.exts.join(', ')}
                 </span>
               ))}
             </div>
@@ -466,7 +498,7 @@ export function App() {
         </div>
       )}
 
-      {/* Upload Preview Manifest Modal (DnD / Ctrl+V / Button) */}
+      {/* Upload Preview Manifest Modal */}
       {uploadModalOpen && (
         <UploadStageModal
           incomingBatch={incomingUploadBatch}
@@ -490,7 +522,7 @@ export function App() {
         />
       )}
 
-      {/* Vault Unlock Prompt when locked */}
+      {/* Vault Unlock Prompt */}
       {vaultStatus?.vault_locked && (
         <VaultUnlockBanner
           onUnlocked={() => refreshData(tab)}
