@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,18 +18,26 @@ from src.config import HarnessConfig
 from src.db import HarnessDB
 from src.embedder import LocalEmbedder
 from src.hardware import (
+    AdaptiveConcurrencyController,
     HardwareProfile,
+    LiveTelemetry,
     ResourceGuard,
     build_compute_plan,
+    classify_pressure,
+    hardware_fingerprint,
+    load_cached_calibration,
 )
 from src.ingest import (
+    _classify_ingest_lane,
+    ingest_file,
     ingest_pending_inbox,
     scan_all_sources,
     scan_archive_for_new_files,
     sync_watched_folders,
 )
-from src.parser import DocumentParser
+from src.parser import DocumentParser, _split_pdf_bytes_chunks, render_pdf_pages_to_bytes
 from src.runtime import get_model_manager
+from src.upgrade_engine import run_archive_upgrade
 
 
 def _make_hw(
@@ -183,6 +193,7 @@ def test_embedder_gpu_oom_batch_halving_and_cpu_fallback(tmp_path, monkeypatch):
     from src import embedder as emb_mod
 
     guard = ResourceGuard(gpu_oom_threshold=2, gpu_cooldown_sec=60.0)
+    monkeypatch.setattr(guard, "status", lambda: {"pressure_level": "normal"})
     monkeypatch.setattr(emb_mod, "get_resource_guard", lambda: guard)
 
     calls: list[tuple[str, int]] = []
@@ -447,3 +458,471 @@ def test_non_recursive_watched_folder_ignores_subfolders(hw_env):
     assert res["processed"] == 1
     assert res["results"][0]["filename"] == "top_contract.txt"
     assert top_file.is_file() and sub_file.is_file()
+
+
+def _make_tel(
+    *,
+    available_ram_mb: int = 16384,
+    cpu_load_ratio: float = 0.25,
+    on_battery: bool = False,
+    low_power_mode: bool = False,
+    vram_free_mb: int = 0,
+    pressure_level: str = "normal",
+    sampled_at: float = 100.0,
+) -> LiveTelemetry:
+    return LiveTelemetry(
+        total_ram_mb=32768,
+        available_ram_mb=available_ram_mb,
+        cpu_load_ratio=cpu_load_ratio,
+        on_battery=on_battery,
+        low_power_mode=low_power_mode,
+        vram_free_mb=vram_free_mb,
+        pressure_level=pressure_level,
+        sampled_at=sampled_at,
+    )
+
+
+def test_live_telemetry_and_aimd_dynamic_slots(monkeypatch):
+    assert classify_pressure(8192, 1536, 0.25, False, False, False, 0) == "normal"
+    assert classify_pressure(8192, 1536, 0.25, True, False, False, 0) == "elevated"
+    assert classify_pressure(8192, 1536, 0.25, False, True, False, 0) == "elevated"
+    assert classify_pressure(8192, 1536, 0.70, False, False, False, 0) == "elevated"
+    assert classify_pressure(8192, 1536, 0.85, False, False, False, 0) == "high"
+    assert classify_pressure(2200, 1536, 0.20, False, False, False, 0) == "high"
+    assert classify_pressure(8192, 1536, 0.20, False, False, True, 512) == "high"
+    assert classify_pressure(1024, 1536, 0.10, False, False, False, 0) == "critical"
+
+    hw = _make_hw(logical_cores=12, total_ram_mb=32768, available_ram_mb=24576)
+    base_plan = build_compute_plan(hw, _cfg_stub(profile="max"), guard=ResourceGuard())
+    plan = replace(
+        base_plan,
+        ingest_workers=6,
+        ocr_pool_size=1,
+        embed_batch_size=48,
+        min_free_ram_mb=1536,
+    )
+
+    ctrl = AdaptiveConcurrencyController()
+    t0 = 100.0
+    assert ctrl.adjust(plan, _make_tel(pressure_level="normal"), now=t0) == 6
+    assert ctrl.adjust(plan, _make_tel(available_ram_mb=512, pressure_level="critical"), now=t0 + 0.1) == 1
+    assert ctrl.adjust(plan, _make_tel(pressure_level="normal"), now=t0 + 0.5) == 1
+    assert ctrl.adjust(plan, _make_tel(pressure_level="normal"), now=t0 + 2.5) == 2
+    assert ctrl.adjust(plan, _make_tel(pressure_level="normal"), now=t0 + 4.5) == 3
+
+    ctrl._current_limit = 6
+    ctrl.on_pressure_event()
+    assert ctrl._current_limit == 3
+    ctrl.on_pressure_event()
+    assert ctrl._current_limit == 1
+    ctrl.on_pressure_event()
+    assert ctrl._current_limit == 1
+
+    # effective_embed_batch_size keeps full batch on normal/elevated, halves on high/critical
+    ctrl._last_telemetry = _make_tel(pressure_level="normal")
+    assert ctrl.effective_embed_batch_size(plan) == 48
+    ctrl._last_telemetry = _make_tel(pressure_level="elevated")
+    assert ctrl.effective_embed_batch_size(plan) == 48
+    ctrl._last_telemetry = _make_tel(pressure_level="high")
+    assert ctrl.effective_embed_batch_size(plan) == 24
+    ctrl._last_telemetry = _make_tel(pressure_level="critical")
+    assert ctrl.effective_embed_batch_size(plan) == 24
+
+    # Heavy slot respects ocr_pool_size=1 cap while fast slots proceed concurrently
+    slot_ctrl = AdaptiveConcurrencyController()
+    slot_plan = replace(plan, ingest_workers=4, ocr_pool_size=1)
+    tel_ok = lambda: _make_tel(pressure_level="normal")
+    heavy1_entered = threading.Event()
+    heavy1_release = threading.Event()
+    fast_barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    state = {"heavy_active": 0, "max_heavy": 0, "fast_active": 0, "max_fast": 0, "max_total": 0}
+    fast_done = threading.Event()
+    fast_finished = 0
+
+    def _heavy_worker(is_first: bool) -> None:
+        with slot_ctrl.dynamic_slot(slot_plan, is_heavy=True, telemetry_fn=tel_ok):
+            with lock:
+                state["heavy_active"] += 1
+                state["max_heavy"] = max(state["max_heavy"], state["heavy_active"])
+                state["max_total"] = max(state["max_total"], state["heavy_active"] + state["fast_active"])
+            if is_first:
+                heavy1_entered.set()
+                heavy1_release.wait(timeout=3.0)
+            with lock:
+                state["heavy_active"] -= 1
+
+    def _fast_worker() -> None:
+        nonlocal fast_finished
+        assert heavy1_entered.wait(timeout=3.0)
+        with slot_ctrl.dynamic_slot(slot_plan, is_heavy=False, telemetry_fn=tel_ok):
+            fast_barrier.wait(timeout=3.0)
+            with lock:
+                state["fast_active"] += 1
+                state["max_fast"] = max(state["max_fast"], state["fast_active"])
+                state["max_total"] = max(state["max_total"], state["heavy_active"] + state["fast_active"])
+            time.sleep(0.03)
+            with lock:
+                state["fast_active"] -= 1
+                fast_finished += 1
+                if fast_finished == 2:
+                    fast_done.set()
+
+    h1 = threading.Thread(target=_heavy_worker, args=(True,))
+    h2 = threading.Thread(target=_heavy_worker, args=(False,))
+    f1 = threading.Thread(target=_fast_worker)
+    f2 = threading.Thread(target=_fast_worker)
+    h1.start()
+    assert heavy1_entered.wait(timeout=3.0)
+    h2.start()
+    f1.start()
+    f2.start()
+    assert fast_done.wait(timeout=3.0)
+    heavy1_release.set()
+    for t in (h1, h2, f1, f2):
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+    assert state["max_heavy"] == 1
+    assert state["max_fast"] == 2
+    assert state["max_total"] == 3
+
+
+def test_hardware_calibration_cache_fingerprint_and_plan_override(hw_env, monkeypatch):
+    from src.crypto_vault import close_vault_sessions
+
+    cfg = hw_env.cfg
+    hw = _make_hw(
+        os_name="Linux",
+        logical_cores=16,
+        physical_cores=8,
+        total_ram_mb=32768,
+        ort_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+        gpu_detected=True,
+        gpu_vendor="nvidia",
+        gpu_name="RTX Calibration Test",
+        vram_total_mb=12288,
+        gpu_runtime_available=True,
+        gpu_provider="CUDAExecutionProvider",
+        vram_tier="gpu_high",
+    )
+
+    assert load_cached_calibration(cfg, hw=hw) is None
+
+    cal_path = cfg.logs_dir / "hw_calibration.json"
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    cal_payload = {
+        "ok": True,
+        "best_provider": "CPUExecutionProvider",
+        "best_onnx_threads": 5,
+        "best_embed_batch_size": 72,
+        "best_embed_concurrency": 1,
+        "throughput_texts_per_sec": 111.5,
+        "fingerprint": hardware_fingerprint(hw, cfg),
+    }
+    cal_path.write_text(json.dumps(cal_payload), encoding="utf-8")
+
+    loaded = load_cached_calibration(cfg, hw=hw)
+    assert loaded is not None and loaded["best_onnx_threads"] == 5
+
+    hw_other = _make_hw(
+        os_name="Linux",
+        logical_cores=8,
+        physical_cores=4,
+        total_ram_mb=32768,
+        ort_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+        gpu_detected=True,
+        gpu_vendor="nvidia",
+        gpu_name="RTX Calibration Test",
+        vram_total_mb=12288,
+        gpu_runtime_available=True,
+        gpu_provider="CUDAExecutionProvider",
+        vram_tier="gpu_high",
+    )
+    assert load_cached_calibration(cfg, hw=hw_other) is None
+
+    # Calibration applies when user overrides are 0, and downgrades GPU -> CPU when device="auto"
+    cfg_auto = _cfg_stub(profile="auto", device="auto", onnx_threads=0, embed_batch_size=0)
+    cfg_auto.embedding_model_name = cfg.embedding_model_name
+    p_cal = build_compute_plan(
+        hw,
+        cfg_auto,
+        guard=ResourceGuard(),
+        calibration=cal_payload,
+    )
+    assert p_cal.active_device == "cpu"
+    assert p_cal.onnx_provider_name == "CPUExecutionProvider"
+    assert p_cal.onnx_threads == 5
+    assert p_cal.embed_batch_size == 72
+    assert p_cal.embed_concurrency == 1
+
+    # Explicit non-zero user overrides take precedence over calibration
+    cfg_user = _cfg_stub(profile="auto", device="auto", onnx_threads=3, embed_batch_size=24)
+    cfg_user.embedding_model_name = cfg.embedding_model_name
+    p_user = build_compute_plan(
+        hw,
+        cfg_user,
+        guard=ResourceGuard(),
+        calibration=cal_payload,
+    )
+    assert p_user.onnx_threads == 3
+    assert p_user.embed_batch_size == 24
+    assert p_user.embed_concurrency == 1
+
+    # API checks: GET includes calibration, POST returns 200 unlocked and 423 when locked
+    mock_cal = {
+        "ok": True,
+        "best_provider": "CPUExecutionProvider",
+        "best_onnx_threads": 4,
+        "best_embed_batch_size": 32,
+        "best_embed_concurrency": 1,
+        "throughput_texts_per_sec": 95.0,
+    }
+    monkeypatch.setattr(web_ui, "run_hardware_calibration", lambda _cfg, force=False: mock_cal)
+
+    client = TestClient(web_ui.app)
+    r_hw = client.get("/api/system/hardware")
+    assert r_hw.status_code == 200
+    assert "calibration" in r_hw.json()
+
+    r_cal = client.post("/api/system/hardware/calibrate")
+    assert r_cal.status_code == 200
+    cal_json = r_cal.json()
+    assert cal_json["ok"] is True
+    assert cal_json["calibration"]["best_onnx_threads"] == 4
+
+    monkeypatch.setenv("HARNESS_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("HARNESS_MASTER_KEY", "pytest-docvault-key-2026")
+    cfg.raw.setdefault("security", {})["encrypt_vault"] = True
+    cfg.save()
+    try:
+        monkeypatch.delenv("HARNESS_MASTER_KEY", raising=False)
+        r_lock = client.post("/api/vault/lock")
+        assert r_lock.status_code == 200
+        assert r_lock.json()["vault_locked"] is True
+
+        assert client.post("/api/system/hardware/calibrate").status_code == 423
+    finally:
+        close_vault_sessions(seal=False)
+
+
+def test_embedder_cross_document_microbatcher_coalesces_concurrent_calls(tmp_path, monkeypatch):
+    from src import embedder as emb_mod
+
+    guard_stub = SimpleNamespace(active_ingest_slots=4)
+    monkeypatch.setattr(emb_mod, "get_resource_guard", lambda: guard_stub)
+
+    emb = LocalEmbedder("fake-e5", tmp_path / "emb", batch_size=32, microbatch_window_ms=40.0)
+    calls: list[list[str]] = []
+    calls_lock = threading.Lock()
+
+    def _tag_vec(text: str) -> np.ndarray:
+        raw = text.encode("utf-8")
+        return np.array([float(sum((idx + 1) * b for idx, b in enumerate(raw))), float(len(raw))], dtype=np.float32)
+
+    def _fake_guarded(items: list[str]) -> list[np.ndarray]:
+        with calls_lock:
+            calls.append(list(items))
+        return [_tag_vec(s) for s in items]
+
+    monkeypatch.setattr(emb, "_run_embed_guarded", _fake_guarded)
+
+    barrier = threading.Barrier(4)
+    outputs: dict[int, list[np.ndarray]] = {}
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            outputs[idx] = emb.embed_passages([f"doc-{idx}-a", f"doc-{idx}-b"])
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert 1 <= len(calls) < 4
+    assert sum(len(c) for c in calls) == 8
+    for i in range(4):
+        expected_a = _tag_vec(f"passage: doc-{i}-a")
+        expected_b = _tag_vec(f"passage: doc-{i}-b")
+        assert np.array_equal(outputs[i][0], expected_a)
+        assert np.array_equal(outputs[i][1], expected_b)
+
+    # Single-threaded fast path skips micro-batch wait entirely
+    guard_stub.active_ingest_slots = 0
+    emb.microbatch_window_ms = 500.0
+    t0 = time.monotonic()
+    solo = emb.embed_passages(["solo-a", "solo-b"])
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.05
+    assert len(solo) == 2
+
+    # Exception propagation wakes all concurrent waiters cleanly with no deadlock
+    guard_stub.active_ingest_slots = 4
+    emb.microbatch_window_ms = 40.0
+
+    def _boom(_items: list[str]) -> list[np.ndarray]:
+        raise RuntimeError("microbatch-boom")
+
+    monkeypatch.setattr(emb, "_run_embed_guarded", _boom)
+    err_barrier = threading.Barrier(4)
+    caught: dict[int, BaseException] = {}
+
+    def _err_worker(idx: int) -> None:
+        try:
+            err_barrier.wait(timeout=2.0)
+            emb.embed_passages([f"err-{idx}-a"])
+        except BaseException as exc:
+            caught[idx] = exc
+
+    err_threads = [threading.Thread(target=_err_worker, args=(i,)) for i in range(4)]
+    for t in err_threads:
+        t.start()
+    for t in err_threads:
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+
+    assert len(caught) == 4
+    assert all(isinstance(e, RuntimeError) and "microbatch-boom" in str(e) for e in caught.values())
+
+
+def test_dual_lane_ingest_fast_files_bypass_heavy_ocr_and_parallel_upgrade(hw_env, monkeypatch):
+    from src import upgrade_engine as upg_mod
+
+    lane_dir = hw_env.tmp_path / "lanes"
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    small_docx = lane_dir / "small.docx"
+    big_txt = lane_dir / "big.txt"
+    small_pdf = lane_dir / "small.pdf"
+    img_png = lane_dir / "img.png"
+    big_pdf = lane_dir / "big.pdf"
+    small_docx.write_bytes(b"a" * 10)
+    big_txt.write_bytes(b"b" * 500)
+    small_pdf.write_bytes(b"c" * 5)
+    img_png.write_bytes(b"d" * 20)
+    big_pdf.write_bytes(b"e" * 1000)
+
+    ordered = sorted([big_pdf, img_png, small_pdf, big_txt, small_docx], key=_classify_ingest_lane)
+    assert [p.name for p in ordered] == ["small.docx", "big.txt", "small.pdf", "img.png", "big.pdf"]
+
+    cfg, db, parser, embedder = hw_env.cfg, hw_env.db, hw_env.parser, hw_env.embedder
+    doc_ids: list[str] = []
+    for i in range(4):
+        f = hw_env.tmp_path / f"upg_doc_{i}.txt"
+        f.write_text(f"Vertrag Nr. UP-{i} vom 10.05.2026 uber {100 + i} EUR.", encoding="utf-8")
+        doc_ids.append(ingest_file(f, cfg, db, parser, embedder)["doc_id"])
+
+    vlm_text = "VLM-PROTECTED-CONTENT-42"
+    with db._connect() as conn:
+        conn.execute("UPDATE documents SET parse_version = 0")
+        conn.execute(
+            "UPDATE pages SET text = ?, text_source = 'vlm_agent' WHERE doc_id = ? AND page_num = 1",
+            (vlm_text, doc_ids[0]),
+        )
+        conn.commit()
+
+    base_plan = build_compute_plan(
+        _make_hw(logical_cores=12, total_ram_mb=32768),
+        _cfg_stub(profile="auto"),
+        guard=ResourceGuard(),
+    )
+    monkeypatch.setattr(
+        upg_mod,
+        "get_compute_plan",
+        lambda _cfg=None: replace(base_plan, ingest_workers=4, ocr_pool_size=0),
+    )
+
+    res = run_archive_upgrade(cfg, db, parser, embedder, scope="missing_only", include_tags_relations=True)
+    assert res["ok"] is True
+    assert res["reparsed"] == 4
+    assert res["documents_updated"] == 4
+    assert res["preserved_vlm_pages"] >= 1
+    assert res["errors"] == []
+    assert res["plan_after"]["needs_upgrade"] is False
+
+    with db._connect() as conn:
+        row = conn.execute(
+            "SELECT text, text_source FROM pages WHERE doc_id = ? AND page_num = 1",
+            (doc_ids[0],),
+        ).fetchone()
+    assert row["text"] == vlm_text
+    assert row["text_source"] == "vlm_agent"
+
+
+def test_pdf_parallel_split_chunks_and_fast_page_rendering(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import pypdfium2 as pdfium
+    from src import parser as parser_mod
+
+    pdf_path = tmp_path / "sixteen_pages.pdf"
+    pdf_doc = pdfium.PdfDocument.new()
+    try:
+        for _ in range(16):
+            pdf_doc.new_page(200, 200)
+        pdf_doc.save(pdf_path)
+    finally:
+        pdf_doc.close()
+
+    total, chunks = _split_pdf_bytes_chunks(pdf_path, max_pages=100, num_chunks=4)
+    assert total == 16
+    assert len(chunks) == 4
+    assert [off for off, _ in chunks] == [0, 4, 8, 12]
+    assert all(isinstance(b, bytes) and b.startswith(b"%PDF") for _, b in chunks)
+
+    total_small, chunks_small = _split_pdf_bytes_chunks(pdf_path, max_pages=10, num_chunks=4)
+    assert (total_small, chunks_small) == (16, [])
+
+    images, blanks = render_pdf_pages_to_bytes(pdf_path, [1, 2, 3, 4])
+    assert sorted(images.keys()) == [1, 2, 3, 4]
+    assert all(isinstance(png, bytes) and png.startswith(b"\x89PNG") for png in images.values())
+    assert sorted(blanks.keys()) == [1, 2, 3, 4]
+    assert all(isinstance(v, bool) for v in blanks.values())
+
+    guard_state = {"pressure_level": "normal", "active_ingest_slots": 0}
+
+    class _FakeGuard:
+        @property
+        def active_ingest_slots(self) -> int:
+            return guard_state["active_ingest_slots"]
+
+        def status(self) -> dict[str, str]:
+            return {"pressure_level": guard_state["pressure_level"]}
+
+        def record_parse_timeout(self) -> None:
+            return None
+
+    monkeypatch.setattr(parser_mod, "get_resource_guard", lambda: _FakeGuard())
+
+    class _FakeLiteParse:
+        def parse(self, _chunk_bytes: bytes):
+            return SimpleNamespace(
+                pages=[
+                    SimpleNamespace(markdown=f"Chunk local page {i}", blocks=[])
+                    for i in range(1, 5)
+                ]
+            )
+
+    @contextmanager
+    def _fake_acquire():
+        yield _FakeLiteParse()
+
+    p = DocumentParser(max_pages=100, min_chars_per_page=10, pool_size=4)
+    monkeypatch.setattr(p._lazy_parser, "acquire", _fake_acquire)
+
+    parsed = p._parse_pdf_parallel_chunks(pdf_path)
+    assert parsed is not None
+    pages, truncated = parsed
+    assert truncated is False
+    assert [pg["page_num"] for pg in pages] == list(range(1, 17))
+
+    guard_state["pressure_level"] = "high"
+    assert p._parse_pdf_parallel_chunks(pdf_path) is None
+
+    guard_state["pressure_level"] = "normal"
+    guard_state["active_ingest_slots"] = 2
+    assert p._parse_pdf_parallel_chunks(pdf_path) is None

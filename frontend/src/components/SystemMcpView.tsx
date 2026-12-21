@@ -10,6 +10,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  Gauge,
   History,
   KeyRound,
   Lock,
@@ -36,6 +37,7 @@ import type {
   ComputePlanInfo,
   ConnectInfo,
   GuardStatusInfo,
+  HardwareCalibrationInfo,
   HardwareProfileInfo,
   JobStatus,
   StatusInfo,
@@ -85,6 +87,7 @@ interface HardwareResponse {
   hardware: HardwareProfileInfo;
   compute_plan: ComputePlanInfo;
   guard_status: GuardStatusInfo;
+  calibration?: HardwareCalibrationInfo | null;
   auto_watch_archive: boolean;
   fallback_scan_interval_sec: number;
 }
@@ -136,6 +139,7 @@ export function SystemMcpView({
   const [hwInfo, setHwInfo] = useState<HardwareResponse | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [calibrating, setCalibrating] = useState(false);
   const [includeQuarantine, setIncludeQuarantine] = useState(false);
   const [confirmAllOpen, setConfirmAllOpen] = useState(false);
   const prevHadUpgradeJobRef = useRef(false);
@@ -248,6 +252,33 @@ export function SystemMcpView({
       notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleCalibrateHardware() {
+    if (busy || calibrating) return;
+    setCalibrating(true);
+    try {
+      const res = await apiPost<{ ok: boolean; calibration: HardwareCalibrationInfo }>(
+        '/api/system/hardware/calibrate',
+        {},
+      );
+      await loadAll();
+      if (res.calibration?.ok) {
+        notify(
+          t('hardwareCalibratedOk', {
+            tps: Number(res.calibration.throughput_texts_per_sec ?? 0).toFixed(1),
+            threads: res.calibration.best_onnx_threads ?? hwInfo?.compute_plan.onnx_threads ?? 1,
+          }),
+          'ok',
+        );
+      } else {
+        notify(res.calibration?.reason || 'Calibration skipped', 'err');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setCalibrating(false);
     }
   }
 
@@ -1256,6 +1287,19 @@ export function SystemMcpView({
                   >
                     {hwInfo.guard_status.gpu_circuit_open ? t('hardwareGpuFallbackActive') : t('hardwareGuardsOk')}
                   </span>
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                  >
+                    {t('hardwareLivePressure', {
+                      level: hwInfo.guard_status.pressure_level || 'normal',
+                      slots:
+                        (hwInfo.guard_status.dynamic_workers_limit ?? 0) > 0
+                          ? (hwInfo.guard_status.dynamic_workers_limit as number)
+                          : hwInfo.compute_plan.ingest_workers,
+                      max: hwInfo.compute_plan.ingest_workers,
+                    })}
+                  </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <label className="flex items-center gap-1.5">
@@ -1297,6 +1341,16 @@ export function SystemMcpView({
                       <option value="gpu">{t('deviceGpu')}</option>
                     </select>
                   </label>
+                  <button
+                    type="button"
+                    disabled={busy || calibrating}
+                    onClick={() => void handleCalibrateHardware()}
+                    className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium disabled:opacity-50"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
+                  >
+                    <Gauge className="h-3.5 w-3.5" />
+                    <span>{calibrating ? t('hardwareCalibrating') : t('hardwareCalibrateBtn')}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1339,6 +1393,16 @@ export function SystemMcpView({
                   </div>
                 </div>
               </div>
+
+              {hwInfo.calibration?.ok && (
+                <div className="mt-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {t('hardwareCalibrationSummary', {
+                    provider: hwInfo.calibration.best_provider || hwInfo.compute_plan.onnx_provider_name,
+                    threads: hwInfo.calibration.best_onnx_threads ?? hwInfo.compute_plan.onnx_threads,
+                    tps: Number(hwInfo.calibration.throughput_texts_per_sec ?? 0).toFixed(1),
+                  })}
+                </div>
+              )}
 
               {hwInfo.hardware.gpu_detected_without_runtime && (
                 <div

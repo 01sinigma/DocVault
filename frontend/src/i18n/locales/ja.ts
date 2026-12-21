@@ -546,6 +546,11 @@ export const ja: TranslationDict = {
   hardwareSavedOk: '演算プロファイルを更新しました',
   hardwareGuardsOk: '保護有効',
   hardwareGpuFallbackActive: 'GPU → CPU フォールバック中',
+  hardwareCalibrateBtn: '速度をキャリブレーション',
+  hardwareCalibrating: 'キャリブレーション中...',
+  hardwareCalibratedOk: '調整完了: {tps} テキスト/秒 ({threads} スレッド)',
+  hardwareCalibrationSummary: '最速設定: {provider} · {threads} スレッド · {tps} テキスト/秒',
+  hardwareLivePressure: '負荷: {level} · {slots}/{max} スロット',
 
   updateAvailablePill: '更新 {version}',
   updateAvailableTitle: '新しい DocVault バージョンが利用可能です — クリックして確認・更新',

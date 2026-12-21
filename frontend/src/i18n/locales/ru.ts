@@ -549,6 +549,11 @@ export const ru: TranslationDict = {
   hardwareSavedOk: 'Профиль производительности обновлён',
   hardwareGuardsOk: 'Защиты активны',
   hardwareGpuFallbackActive: 'Откат GPU → CPU активен',
+  hardwareCalibrateBtn: 'Калибровать скорость',
+  hardwareCalibrating: 'Калибровка...',
+  hardwareCalibratedOk: 'Откалибровано: {tps} текст/с ({threads} потоков)',
+  hardwareCalibrationSummary: 'Откалиброванный максимум: {provider} · {threads} потоков · {tps} текст/с',
+  hardwareLivePressure: 'Нагрузка: {level} · {slots}/{max} слотов',
 
   updateAvailablePill: 'Обновление {version}',
   updateAvailableTitle: 'Доступна новая версия DocVault — нажмите, чтобы проверить и обновить',

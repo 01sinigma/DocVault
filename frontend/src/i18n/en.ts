@@ -563,6 +563,11 @@ export const en = {
   hardwareSavedOk: 'Compute profile updated',
   hardwareGuardsOk: 'Guards OK',
   hardwareGpuFallbackActive: 'GPU fallback → CPU active',
+  hardwareCalibrateBtn: 'Calibrate speed',
+  hardwareCalibrating: 'Calibrating...',
+  hardwareCalibratedOk: 'Calibrated: {tps} txt/s ({threads} threads)',
+  hardwareCalibrationSummary: 'Calibrated fastest: {provider} · {threads} threads · {tps} txt/s',
+  hardwareLivePressure: 'Load: {level} · {slots}/{max} slots',
 
   // Updates & Non-Destructive Archive Upgrade
   updateAvailablePill: 'Update {version}',

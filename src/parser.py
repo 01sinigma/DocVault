@@ -12,6 +12,7 @@ import math
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass
 from email import policy
 from email.utils import parsedate_to_datetime
@@ -406,6 +407,7 @@ def render_pdf_pages_to_bytes(
         import pypdfium2 as pdfium
 
         scale = max(0.5, float(dpi) / 72.0)
+        rendered: list[tuple[int, Any]] = []
         with _PDFIUM_LOCK:
             pdf = pdfium.PdfDocument(str(pdf_path), password=password or None)
             try:
@@ -416,15 +418,7 @@ def render_pdf_pages_to_bytes(
                         continue
                     page = pdf[idx]
                     try:
-                        pil_image = page.render(scale=scale).to_pil()
-                        gray_arr = np.asarray(pil_image.convert("L"))
-                        is_blank = (int(gray_arr.max()) - int(gray_arr.min()) < 8) or (
-                            int(np.count_nonzero(gray_arr < 245)) < 50
-                        )
-                        blank_pages_map[p_num] = bool(is_blank)
-                        buf = io.BytesIO()
-                        pil_image.save(buf, format="PNG")
-                        images_by_page[p_num] = buf.getvalue()
+                        rendered.append((p_num, page.render(scale=scale).to_pil()))
                     finally:
                         try:
                             page.close()
@@ -432,9 +426,63 @@ def render_pdf_pages_to_bytes(
                             pass
             finally:
                 pdf.close()
+
+        def _encode_one(item: tuple[int, Any]) -> tuple[int, bytes, bool]:
+            p_num, pil_image = item
+            gray_arr = np.asarray(pil_image.convert("L"))
+            is_blank = (int(gray_arr.max()) - int(gray_arr.min()) < 8) or (
+                int(np.count_nonzero(gray_arr < 245)) < 50
+            )
+            buf = io.BytesIO()
+            pil_image.save(buf, format="PNG", compress_level=3)
+            return p_num, buf.getvalue(), bool(is_blank)
+
+        if len(rendered) >= 3:
+            with ThreadPoolExecutor(max_workers=min(4, len(rendered))) as ex:
+                encoded = list(ex.map(_encode_one, rendered))
+        else:
+            encoded = [_encode_one(item) for item in rendered]
+        for p_num, png_bytes, is_blank in encoded:
+            blank_pages_map[p_num] = is_blank
+            images_by_page[p_num] = png_bytes
     except Exception:
         pass
     return images_by_page, blank_pages_map
+
+
+def _split_pdf_bytes_chunks(
+    pdf_path: Path,
+    max_pages: int,
+    num_chunks: int,
+) -> tuple[int, list[tuple[int, bytes]]]:
+    """Split up to max_pages of a PDF into balanced in-memory byte chunks with 0-based page offsets."""
+    import pypdfium2 as pdfium
+
+    with _PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        try:
+            total_pages = len(pdf)
+            eff_pages = min(total_pages, max_pages)
+            if eff_pages < 12 or num_chunks < 2:
+                return total_pages, []
+            k = min(num_chunks, eff_pages // 4)
+            q, r = divmod(eff_pages, k)
+            chunks: list[tuple[int, bytes]] = []
+            start = 0
+            for i in range(k):
+                end = start + q + (1 if i < r else 0)
+                sub = pdfium.PdfDocument.new()
+                try:
+                    sub.import_pages(pdf, list(range(start, end)))
+                    buf = io.BytesIO()
+                    sub.save(buf)
+                    chunks.append((start, buf.getvalue()))
+                finally:
+                    sub.close()
+                start = end
+            return total_pages, chunks
+        finally:
+            pdf.close()
 
 
 def _rows_to_markdown_table(rows: list[list[str]]) -> str:
@@ -1095,6 +1143,83 @@ class DocumentParser:
                 out.append({"value": str(b)})
         return out
 
+    def _parse_pdf_parallel_chunks(self, file_path: Path) -> tuple[list[dict[str, Any]], bool] | None:
+        if self.pool_size is None or self.pool_size < 2:
+            return None
+        guard = get_resource_guard()
+        if int(getattr(guard, "active_ingest_slots", 0) or 0) > 1:
+            return None
+        if guard.status().get("pressure_level", "normal") != "normal":
+            return None
+        try:
+            total_pages, chunks = _split_pdf_bytes_chunks(file_path, self.max_pages, min(self.pool_size, 4))
+        except Exception:
+            return None
+        if not chunks:
+            return None
+
+        def _run_chunk(offset: int, chunk_bytes: bytes) -> tuple[int, Any]:
+            with self._lazy_parser.acquire() as lp:
+                return offset, lp.parse(chunk_bytes)
+
+        results: list[tuple[int, Any]] = []
+        try:
+            with ThreadPoolExecutor(max_workers=len(chunks)) as ex:
+                futures = [ex.submit(_run_chunk, offset, chunk_bytes) for offset, chunk_bytes in chunks]
+                for fut in futures:
+                    results.append(fut.result())
+        except Exception as exc:
+            if (
+                isinstance(exc, TimeoutError)
+                or type(exc).__name__ == "ParseTimeoutError"
+                or "timed out" in str(exc).lower()
+                or ("exceeded" in str(exc).lower() and "worker process was killed" in str(exc).lower())
+            ):
+                guard.record_parse_timeout()
+                raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
+            return None
+
+        results.sort(key=lambda item: item[0])
+        pages: list[dict[str, Any]] = []
+        for offset, res in results:
+            raw_pages = getattr(res, "pages", None)
+            if raw_pages is not None:
+                for local_idx, p in enumerate(raw_pages, start=1):
+                    p_num = offset + local_idx
+                    p_text = _sanitize_broken_md_images(
+                        str(getattr(p, "markdown", None) or getattr(p, "text", None) or "")
+                    )
+                    p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
+                    pages.append(
+                        {
+                            "page_num": p_num,
+                            "text": p_text,
+                            "blocks": p_blocks,
+                            "needs_vlm_ocr": _needs_vlm_ocr(
+                                p_text, True, self.min_chars_per_page, blocks=p_blocks
+                            ),
+                        }
+                    )
+            else:
+                full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
+                blocks = self._serialize_blocks(getattr(res, "blocks", None))
+                split_pages = re.split(r"\n---\s*Page\s+\d+\s*---\n|\f", full_text)
+                split_pages = [s for s in split_pages if s.strip()] or [full_text]
+                for local_idx, p_text in enumerate(split_pages, start=1):
+                    cleaned = _sanitize_broken_md_images(p_text.strip())
+                    p_blocks = blocks if local_idx == 1 else []
+                    pages.append(
+                        {
+                            "page_num": offset + local_idx,
+                            "text": cleaned,
+                            "blocks": p_blocks,
+                            "needs_vlm_ocr": _needs_vlm_ocr(
+                                cleaned, True, self.min_chars_per_page, blocks=p_blocks
+                            ),
+                        }
+                    )
+        return pages, total_pages > self.max_pages
+
     def parse(self, file_path: Path, password: str | None = None) -> ParsedDocument:
         ext = file_path.suffix.lower()
         pages: list[dict[str, Any]] = []
@@ -1211,86 +1336,92 @@ class DocumentParser:
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
 
         else:
-            temp_pw_parser = None
-            try:
-                if password:
-                    if self.cache_dir is not None:
-                        self.cache_dir.mkdir(parents=True, exist_ok=True)
-                        os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
-                    from liteparse import LiteParse
-
-                    pw_kwargs: dict[str, Any] = {
-                        "ocr_backend": self.backend,
-                        "ocr_enabled": True,
-                        "max_pages": self.max_pages,
-                        "output_format": "markdown",
-                        "extract_blocks": True,
-                        "quiet": True,
-                        "password": password,
-                    }
-                    if self.num_workers is not None:
-                        pw_kwargs["num_workers"] = self.num_workers
-                    try:
-                        temp_pw_parser = LiteParse(**pw_kwargs)
-                    except TypeError:
-                        pw_kwargs.pop("num_workers", None)
-                        temp_pw_parser = LiteParse(**pw_kwargs)
-                    res = temp_pw_parser.parse(file_path)
-                else:
-                    with self._lazy_parser.acquire() as parser:
-                        res = parser.parse(file_path)
-            except Exception as exc:
-                if type(exc).__name__ == "ParseTimeoutError" or "timed out" in str(exc).lower() or "exceeded" in str(exc).lower() and "worker process was killed" in str(exc).lower():
-                    get_resource_guard().record_parse_timeout()
-                    raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
-                raise
-            finally:
-                if temp_pw_parser is not None:
-                    if hasattr(temp_pw_parser, "close"):
-                        try:
-                            temp_pw_parser.close()
-                        except Exception:
-                            pass
-                    del temp_pw_parser
-            raw_pages = getattr(res, "pages", None)
-            total_pages = int(getattr(res, "total_pages", 0) or 0)
-            if total_pages > self.max_pages:
-                truncated = True
-            if raw_pages is not None:
-                if len(raw_pages) > self.max_pages:
-                    raw_pages = raw_pages[: self.max_pages]
-                    truncated = True
-                for idx, p in enumerate(raw_pages, start=1):
-                    p_num = int(getattr(p, "page_num", None) or getattr(p, "page", None) or idx)
-                    p_text = _sanitize_broken_md_images(str(getattr(p, "markdown", None) or getattr(p, "text", None) or ""))
-                    p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
-                    pages.append(
-                        {
-                            "page_num": p_num,
-                            "text": p_text,
-                            "blocks": p_blocks,
-                            "needs_vlm_ocr": _needs_vlm_ocr(p_text, is_visual, self.min_chars_per_page, blocks=p_blocks),
-                        }
-                    )
+            parallel_out: tuple[list[dict[str, Any]], bool] | None = None
+            if not password and ext == ".pdf":
+                parallel_out = self._parse_pdf_parallel_chunks(file_path)
+            if parallel_out is not None:
+                pages, truncated = parallel_out
             else:
-                full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
-                blocks = self._serialize_blocks(getattr(res, "blocks", None))
-                split_pages = re.split(r"\n---\s*Page\s+\d+\s*---\n|\f", full_text)
-                split_pages = [s for s in split_pages if s.strip()] or [full_text]
-                if len(split_pages) > self.max_pages:
-                    split_pages = split_pages[: self.max_pages]
-                    truncated = True
-                for idx, p_text in enumerate(split_pages, start=1):
-                    cleaned = _sanitize_broken_md_images(p_text.strip())
-                    p_blocks = blocks if idx == 1 else []
-                    pages.append(
-                        {
-                            "page_num": idx,
-                            "text": cleaned,
-                            "blocks": p_blocks,
-                            "needs_vlm_ocr": _needs_vlm_ocr(cleaned, is_visual, self.min_chars_per_page, blocks=p_blocks),
+                temp_pw_parser = None
+                try:
+                    if password:
+                        if self.cache_dir is not None:
+                            self.cache_dir.mkdir(parents=True, exist_ok=True)
+                            os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
+                        from liteparse import LiteParse
+
+                        pw_kwargs: dict[str, Any] = {
+                            "ocr_backend": self.backend,
+                            "ocr_enabled": True,
+                            "max_pages": self.max_pages,
+                            "output_format": "markdown",
+                            "extract_blocks": True,
+                            "quiet": True,
+                            "password": password,
                         }
-                    )
+                        if self.num_workers is not None:
+                            pw_kwargs["num_workers"] = self.num_workers
+                        try:
+                            temp_pw_parser = LiteParse(**pw_kwargs)
+                        except TypeError:
+                            pw_kwargs.pop("num_workers", None)
+                            temp_pw_parser = LiteParse(**pw_kwargs)
+                        res = temp_pw_parser.parse(file_path)
+                    else:
+                        with self._lazy_parser.acquire() as parser:
+                            res = parser.parse(file_path)
+                except Exception as exc:
+                    if type(exc).__name__ == "ParseTimeoutError" or "timed out" in str(exc).lower() or "exceeded" in str(exc).lower() and "worker process was killed" in str(exc).lower():
+                        get_resource_guard().record_parse_timeout()
+                        raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
+                    raise
+                finally:
+                    if temp_pw_parser is not None:
+                        if hasattr(temp_pw_parser, "close"):
+                            try:
+                                temp_pw_parser.close()
+                            except Exception:
+                                pass
+                        del temp_pw_parser
+                raw_pages = getattr(res, "pages", None)
+                total_pages = int(getattr(res, "total_pages", 0) or 0)
+                if total_pages > self.max_pages:
+                    truncated = True
+                if raw_pages is not None:
+                    if len(raw_pages) > self.max_pages:
+                        raw_pages = raw_pages[: self.max_pages]
+                        truncated = True
+                    for idx, p in enumerate(raw_pages, start=1):
+                        p_num = int(getattr(p, "page_num", None) or getattr(p, "page", None) or idx)
+                        p_text = _sanitize_broken_md_images(str(getattr(p, "markdown", None) or getattr(p, "text", None) or ""))
+                        p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
+                        pages.append(
+                            {
+                                "page_num": p_num,
+                                "text": p_text,
+                                "blocks": p_blocks,
+                                "needs_vlm_ocr": _needs_vlm_ocr(p_text, is_visual, self.min_chars_per_page, blocks=p_blocks),
+                            }
+                        )
+                else:
+                    full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
+                    blocks = self._serialize_blocks(getattr(res, "blocks", None))
+                    split_pages = re.split(r"\n---\s*Page\s+\d+\s*---\n|\f", full_text)
+                    split_pages = [s for s in split_pages if s.strip()] or [full_text]
+                    if len(split_pages) > self.max_pages:
+                        split_pages = split_pages[: self.max_pages]
+                        truncated = True
+                    for idx, p_text in enumerate(split_pages, start=1):
+                        cleaned = _sanitize_broken_md_images(p_text.strip())
+                        p_blocks = blocks if idx == 1 else []
+                        pages.append(
+                            {
+                                "page_num": idx,
+                                "text": cleaned,
+                                "blocks": p_blocks,
+                                "needs_vlm_ocr": _needs_vlm_ocr(cleaned, is_visual, self.min_chars_per_page, blocks=p_blocks),
+                            }
+                        )
 
         all_tables: list[dict[str, Any]] = []
         all_entities: list[dict[str, Any]] = []

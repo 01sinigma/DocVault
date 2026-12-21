@@ -546,6 +546,11 @@ export const ko: TranslationDict = {
   hardwareSavedOk: '연산 프로필이 업데이트되었습니다',
   hardwareGuardsOk: '보호 활성',
   hardwareGpuFallbackActive: 'GPU → CPU 폴백 활성',
+  hardwareCalibrateBtn: '속도 보정',
+  hardwareCalibrating: '보정 중...',
+  hardwareCalibratedOk: '보정 완료: {tps} txt/s ({threads} 스레드)',
+  hardwareCalibrationSummary: '최적 보정값: {provider} · {threads} 스레드 · {tps} txt/s',
+  hardwareLivePressure: '부하: {level} · {slots}/{max} 슬롯',
 
   updateAvailablePill: '업데이트 {version}',
   updateAvailableTitle: '새 DocVault 버전 사용 가능 — 클릭하여 확인 및 업데이트',

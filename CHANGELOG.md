@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Live Telemetry & Dynamic AIMD Throttling (`src/hardware.py`, `src/ingest.py`):** real-time RAM, CPU load, battery/Low Power Mode, and free VRAM sampling driving an adaptive `AdaptiveConcurrencyController` (`dynamic_slot`) that scales worker concurrency smoothly in real time without swap or GPU OOM.
+- **On-Device Hardware Auto-Calibration (`src/hardware.py`, `src/setup_cli.py`, `src/web_ui.py`):** fast cached micro-benchmark (`setup.py --calibrate`, `POST /api/system/hardware/calibrate`, background one-shot calibration) selecting the fastest ONNX provider/thread/batch configuration for this exact machine fingerprint, with live load badge and Calibrate button in Diagnostics UI across all 10 locales.
+- **Cross-Document Micro-Batching (`src/embedder.py`):** zero-daemon leader-follower coalescing window (`20 ms` when concurrent slots > 1, `0 ms` when single-threaded) combining passage embeddings across parallel workers while keeping query embedding latency at `0 ms`.
+- **Dual-Lane Ingest, Parallel Upgrade & Multi-Chunk PDF OCR (`src/ingest.py`, `src/upgrade_engine.py`, `src/parser.py`):** fast-lane non-OCR files bypass heavy visual scans; `run_archive_upgrade()` runs across the adaptive worker pool with serialized SQLite commits; single large PDFs (`>= 12` pages) split across idle OCR pool workers with parallel PNG screenshot encoding.
+
 ## [1.3.0] — 2026-12-20
 
 ### Added

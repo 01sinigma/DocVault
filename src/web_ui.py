@@ -53,7 +53,13 @@ from .crypto_vault import (
 )
 from .db import HarnessDB
 from .embedder import LocalEmbedder
-from .hardware import detect_hardware, get_compute_plan, get_resource_guard
+from .hardware import (
+    detect_hardware,
+    get_compute_plan,
+    get_resource_guard,
+    load_cached_calibration,
+    run_hardware_calibration,
+)
 from .ingest import (
     build_canonical_filename,
     count_pending_inbox_files,
@@ -845,11 +851,37 @@ def _maybe_start_bg_lightweight_upgrade(cfg: HarnessConfig) -> None:
     threading.Thread(target=_worker, name="dv-bg-lightweight-upgrade", daemon=True).start()
 
 
+_BG_CALIBRATE_LOCK = threading.Lock()
+_BG_CALIBRATE_STARTED = False
+
+
+def _maybe_start_bg_calibration(cfg: HarnessConfig) -> None:
+    global _BG_CALIBRATE_STARTED
+    if _is_pytest_process() or load_cached_calibration(cfg) is not None:
+        return
+    with _BG_CALIBRATE_LOCK:
+        if _BG_CALIBRATE_STARTED:
+            return
+        _BG_CALIBRATE_STARTED = True
+
+    def _worker() -> None:
+        try:
+            res = run_hardware_calibration(cfg, force=False)
+            if res.get("ok"):
+                get_model_manager().clear_models()
+                event_bus.publish_sync("state_changed", {"kind": "hardware_calibrated"})
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="dv-bg-hw-calibrate", daemon=True).start()
+
+
 @app.get("/api/status")
 def api_status(request: Request, lang: str | None = Query(default=None)) -> dict[str, Any]:
     cfg, db, _ = _runtime()
     _maybe_start_bg_update_check(cfg)
     _maybe_start_bg_lightweight_upgrade(cfg)
+    _maybe_start_bg_calibration(cfg)
     from .updater import _read_app_version, get_cached_update_status, get_pending_restart
     from .upgrade_engine import compute_upgrade_plan
 
@@ -3000,8 +3032,25 @@ def api_system_hardware(refresh: int = Query(default=0)) -> dict[str, Any]:
         "hardware": hw.to_dict(),
         "compute_plan": get_compute_plan(cfg).to_dict(),
         "guard_status": get_resource_guard().status(),
+        "calibration": load_cached_calibration(cfg),
         "auto_watch_archive": bool(cfg.auto_watch_archive),
         "fallback_scan_interval_sec": int(cfg.fallback_scan_interval_sec),
+    }
+
+
+@app.post("/api/system/hardware/calibrate")
+async def api_system_hardware_calibrate() -> dict[str, Any]:
+    cfg = _load_cfg()
+    _require_unlocked(cfg)
+    cal = await anyio.to_thread.run_sync(lambda: run_hardware_calibration(cfg, force=True))
+    if cal.get("ok"):
+        get_model_manager().clear_models()
+        event_bus.publish_sync("state_changed", {"kind": "hardware_calibrated"})
+    return {
+        "ok": bool(cal.get("ok")),
+        "calibration": cal,
+        "compute_plan": get_compute_plan(cfg).to_dict(),
+        "guard_status": get_resource_guard().status(),
     }
 
 

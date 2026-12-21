@@ -544,6 +544,11 @@ export const zh: TranslationDict = {
   hardwareSavedOk: '计算配置已更新',
   hardwareGuardsOk: '保护已启用',
   hardwareGpuFallbackActive: '已回退 GPU → CPU',
+  hardwareCalibrateBtn: '校准速度',
+  hardwareCalibrating: '校准中...',
+  hardwareCalibratedOk: '已校准：{tps} 文本/秒（{threads} 线程）',
+  hardwareCalibrationSummary: '最快校准结果：{provider} · {threads} 线程 · {tps} 文本/秒',
+  hardwareLivePressure: '负载：{level} · {slots}/{max} 槽位',
 
   updateAvailablePill: '更新 {version}',
   updateAvailableTitle: '发现新的 DocVault 版本 — 点击查看并更新',

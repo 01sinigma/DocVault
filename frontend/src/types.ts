@@ -89,6 +89,36 @@ export interface GuardStatusInfo {
   gpu_oom_count: number;
   ram_throttle_count: number;
   parse_timeout_count: number;
+  cpu_load_ratio?: number;
+  on_battery?: boolean;
+  low_power_mode?: boolean;
+  vram_free_mb?: number;
+  pressure_level?: 'normal' | 'elevated' | 'high' | 'critical' | string;
+  dynamic_workers_limit?: number;
+  active_ingest_slots?: number;
+  aimd_adjustments?: number;
+}
+
+export interface HardwareCalibrationCandidate {
+  provider: string;
+  onnx_threads: number;
+  batch_size: number;
+  elapsed_sec?: number;
+  throughput_texts_per_sec?: number;
+  error?: string;
+}
+
+export interface HardwareCalibrationInfo {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  best_provider?: string;
+  best_onnx_threads?: number;
+  best_embed_batch_size?: number;
+  best_embed_concurrency?: number;
+  throughput_texts_per_sec?: number;
+  calibrated_at?: string;
+  candidates?: HardwareCalibrationCandidate[];
 }
 
 export interface FolderNode {

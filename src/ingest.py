@@ -48,6 +48,7 @@ from .parser import (
     CHUNK_PIPELINE_VERSION,
     SUPPORTED_EXTENSIONS,
     TAG_RULES_VERSION,
+    VISUAL_OCR_EXTENSIONS,
     DocumentParser,
     build_chunk_header,
     build_parent_child_chunks,
@@ -1550,6 +1551,16 @@ def build_pipeline(cfg: HarnessConfig | None = None) -> tuple[HarnessConfig, Har
     return get_shared_pipeline(cfg)
 
 
+def _classify_ingest_lane(path: Path) -> tuple[bool, int]:
+    """Sort key placing fast non-OCR files ahead of heavy visual/OCR files, smallest first."""
+    is_ocr = path.suffix.lower() in VISUAL_OCR_EXTENSIONS
+    try:
+        size = int(path.stat().st_size)
+    except OSError:
+        size = 0
+    return (is_ocr, size)
+
+
 def _run_parallel_ingest(
     tasks: list[tuple[Path, Callable[[Path], dict[str, Any] | None]]],
     cfg: HarnessConfig,
@@ -1559,10 +1570,17 @@ def _run_parallel_ingest(
     """Execute ingestion tasks sequentially or in a bounded thread pool sized by ComputePlan."""
     if not tasks:
         return []
+    ordered_tasks = sorted(tasks, key=lambda item: _classify_ingest_lane(item[0]))
     plan = get_compute_plan(cfg)
+    guard = get_resource_guard()
     workers = max(1, int(plan.ingest_workers))
     results: list[dict[str, Any]] = []
     processed_since_seal = 0
+
+    def _exec_one(p: Path, fn: Callable[[Path], dict[str, Any] | None]) -> dict[str, Any] | None:
+        is_heavy = p.suffix.lower() in VISUAL_OCR_EXTENSIONS
+        with guard.dynamic_slot(plan, is_heavy=is_heavy):
+            return fn(p)
 
     def _maybe_seal() -> None:
         nonlocal processed_since_seal
@@ -1573,9 +1591,9 @@ def _run_parallel_ingest(
             except Exception:
                 pass
 
-    if workers <= 1 or len(tasks) <= 1:
-        for path, fn in tasks:
-            res = fn(path)
+    if workers <= 1 or len(ordered_tasks) <= 1:
+        for path, fn in ordered_tasks:
+            res = _exec_one(path, fn)
             if res is not None:
                 results.append(res)
                 processed_since_seal += 1
@@ -1583,15 +1601,15 @@ def _run_parallel_ingest(
         return results
 
     max_in_flight = workers * 2
-    it = iter(tasks)
+    it = iter(ordered_tasks)
     in_flight: dict[Any, Path] = {}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdh-ingest-worker") as pool:
-        for _ in range(min(max_in_flight, len(tasks))):
+        for _ in range(min(max_in_flight, len(ordered_tasks))):
             try:
                 p, fn = next(it)
             except StopIteration:
                 break
-            in_flight[pool.submit(fn, p)] = p
+            in_flight[pool.submit(_exec_one, p, fn)] = p
         while in_flight:
             done, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
             for fut in done:
@@ -1603,7 +1621,7 @@ def _run_parallel_ingest(
                     _maybe_seal()
                 try:
                     p_next, fn_next = next(it)
-                    in_flight[pool.submit(fn_next, p_next)] = p_next
+                    in_flight[pool.submit(_exec_one, p_next, fn_next)] = p_next
                 except StopIteration:
                     pass
     return results
@@ -2216,7 +2234,12 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
         kind: str = "inbox",
     ) -> None:
         try:
-            _process_path(p, w_rule, w_root, kind=kind)
+            with state_lock:
+                cur_c = c
+            cur_plan = get_compute_plan(cur_c)
+            is_heavy = p.suffix.lower() in VISUAL_OCR_EXTENSIONS
+            with get_resource_guard().dynamic_slot(cur_plan, is_heavy=is_heavy):
+                _process_path(p, w_rule, w_root, kind=kind)
         except Exception as exc:
             with state_lock:
                 cur_logs = c.logs_dir

@@ -910,6 +910,7 @@ def main() -> None:
     ap.add_argument("--no-shortcut", action="store_true", help="Skip creating Desktop shortcut during install")
     ap.add_argument("--install-gpu", action="store_true", help="Install matching GPU ONNX runtime (Windows/Linux) with CPU rollback")
     ap.add_argument("--no-gpu", action="store_true", help="Skip GPU ONNX runtime auto-install")
+    ap.add_argument("--calibrate", action="store_true", help="Benchmark available ONNX providers/threads on this device and cache the fastest compute plan")
     ap.add_argument("--lang", choices=sorted([*SUPPORTED_LOCALES, "auto"]), default="", help="UI/CLI language")
     args = ap.parse_args()
 
@@ -993,6 +994,15 @@ def main() -> None:
     if args.install_gpu:
         res = install_gpu_runtime(cfg, offline=bool(args.offline))
         _print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if args.calibrate:
+        from .hardware import run_hardware_calibration
+
+        res = run_hardware_calibration(cfg, force=True)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
         return
 
     if args.sync:
