@@ -29,7 +29,7 @@ DocVault splits storage cleanly so your personal files remain normal OS document
 
 ---
 
-## Key Capabilities (`v1.3.0`)
+## Key Capabilities (`v1.3.1`)
 
 - **Full 10-Language UI, CLI & Document Parsing (`LTR`):** English, Russian, German, Spanish, French, Chinese, Japanese, Portuguese, Korean, and Italian (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`). Runtime header language selector persists to `config.toml` (`[ui] language`), built-in folders translate cleanly while preserving existing internal archive paths, and deterministic date/sorting extractors support all 10 languages.
 - **Interactive Upload Manifest & Format Guard:** Drag-and-drop multiple files or entire nested folders anywhere onto the window (`readEntries()`), paste screenshots with `Ctrl+V`, preview SHA-256 duplicate checks and format validation (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.bmp`, `.webp`, `.docx`, `.doc`, `.odt`, `.xlsx`, `.xls`, `.csv`, `.txt`, `.md`, `.rtf`, `.eml`, `.zip`), and pick destination subfolders before ingesting.

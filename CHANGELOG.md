@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.3.1] — 2026-12-21
 
 ### Added
 - **Live Telemetry & Dynamic AIMD Throttling (`src/hardware.py`, `src/ingest.py`):** real-time RAM, CPU load, battery/Low Power Mode, and free VRAM sampling driving an adaptive `AdaptiveConcurrencyController` (`dynamic_slot`) that scales worker concurrency smoothly in real time without swap or GPU OOM.
