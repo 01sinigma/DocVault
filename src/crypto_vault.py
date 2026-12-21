@@ -146,7 +146,21 @@ def vault_file_lock(lock_path: Path, timeout: float = 60.0) -> Iterator[None]:
                     except OSError:
                         pass
             else:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                if timeout > 0:
+                    deadline = time.monotonic() + float(timeout)
+                    delay = 0.005
+                    while True:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError(f"Timed out waiting for file lock: {lock_path}") from None
+                            time.sleep(min(delay, remaining))
+                            delay = min(delay * 2, 0.05)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 try:
                     yield
                 finally:
@@ -780,7 +794,7 @@ class VaultSession:
                     tx_entered = True
                     assert self._conn is not None
                     yield _VaultConnProxy(self._conn, suppress_commit=self._batch_depth > 0)
-                except Exception:
+                except BaseException:
                     failed = True
                     if outer and tx_entered and self._conn is not None:
                         try:

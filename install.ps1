@@ -21,6 +21,8 @@ foreach ($a in $SetupArgs) {
     }
 }
 $InstallSpec = if ($InstallDev) { ".[dev]" } else { "." }
+$NoGpu = $ForwardArgs -contains "--no-gpu"
+$OfflineMode = $ForwardArgs -contains "--offline"
 
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RootDir
@@ -62,7 +64,19 @@ function Resolve-SystemPython {
 }
 
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-if ($uvCmd) {
+if ($OfflineMode) {
+    if (-not (Test-Path $PyBin)) {
+        Write-Error "Offline mode requires an existing virtual environment at $VenvDir."
+        exit 1
+    }
+    Invoke-Checked -Description "Python 3.11+ / sqlite3 check" -Command {
+        & $PyBin -c "import sqlite3, sys; c = sqlite3.connect(':memory:'); ok = sys.version_info >= (3, 11) and hasattr(c, 'enable_load_extension'); c.close(); raise SystemExit(0 if ok else 1)"
+    }
+    Invoke-Checked -Description "Offline import check (src)" -Command {
+        & $PyBin -c "import src"
+    }
+    Write-Host "[offline] Using existing environment at $VenvDir; skipping package installs."
+} elseif ($uvCmd) {
     if (-not (Test-Path $PyBin)) {
         try {
             Invoke-Checked -Description "uv venv (Python 3.11)" -Command { & uv venv $VenvDir --python 3.11 }
@@ -97,7 +111,7 @@ if ($uvCmd) {
 $DistIndex = Join-Path $RootDir "frontend\dist\index.html"
 $PkgJson   = Join-Path $RootDir "frontend\package.json"
 $npmCmd    = Get-Command npm -ErrorAction SilentlyContinue
-if ((-not (Test-Path $DistIndex)) -and (Test-Path $PkgJson) -and $npmCmd) {
+if ((-not $OfflineMode) -and (-not (Test-Path $DistIndex)) -and (Test-Path $PkgJson) -and $npmCmd) {
     Write-Host "[UI] Building React frontend..."
     Push-Location (Join-Path $RootDir "frontend")
     try {
@@ -108,8 +122,6 @@ if ((-not (Test-Path $DistIndex)) -and (Test-Path $PkgJson) -and $npmCmd) {
     }
 }
 
-$NoGpu = $ForwardArgs -contains "--no-gpu"
-$OfflineMode = $ForwardArgs -contains "--offline"
 if (-not $NoGpu -and -not $OfflineMode) {
     try {
         & $PyBin (Join-Path $RootDir "setup.py") --install-gpu

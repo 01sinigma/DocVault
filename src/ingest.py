@@ -38,6 +38,7 @@ from .crypto_vault import (
     refresh_active_vault_session,
     resolve_runtime_db_path,
     seal_active_vault_session,
+    vault_file_lock,
     write_protected_bytes,
     write_protected_text,
 )
@@ -1186,279 +1187,283 @@ def ingest_file(
                 ner_tags_all.extend(ntags)
 
         # Stage 2: short serialized commit to filesystem + encrypted SQLite vault
+        # Lock order strictly: _INGEST_THREAD_LOCK -> .ingest_commit.lock -> harness.db.enc.lock
         with _INGEST_THREAD_LOCK:
-            if db.document_exists(doc_id) and not force:
-                if move_from_inbox and (
-                    _is_inside_any_inbox(file_path, cfg)
-                    or file_path.resolve().is_relative_to(cfg.archive_dir.resolve())
-                    or file_path.resolve().is_relative_to(cfg.quarantine_dir.resolve())
-                ):
-                    dup_dir = cfg.archive_dir / "_duplicates"
-                    dup_dir.mkdir(parents=True, exist_ok=True)
-                    dup_dest = _unique_duplicate_dest(dup_dir, doc_id, file_path.name)
-                    with mark_archive_write(dup_dest):
-                        shutil.move(str(file_path), str(dup_dest))
-                    _cleanup_source_after_move(file_path, cfg, db=db)
-                return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
+            with vault_file_lock(cfg.db_path.parent / ".ingest_commit.lock", timeout=60.0):
+                if cfg.encrypt_vault:
+                    refresh_active_vault_session(cfg)
+                if db.document_exists(doc_id) and not force:
+                    if move_from_inbox and (
+                        _is_inside_any_inbox(file_path, cfg)
+                        or file_path.resolve().is_relative_to(cfg.archive_dir.resolve())
+                        or file_path.resolve().is_relative_to(cfg.quarantine_dir.resolve())
+                    ):
+                        dup_dir = cfg.archive_dir / "_duplicates"
+                        dup_dir.mkdir(parents=True, exist_ok=True)
+                        dup_dest = _unique_duplicate_dest(dup_dir, doc_id, file_path.name)
+                        with mark_archive_write(dup_dest):
+                            shutil.move(str(file_path), str(dup_dest))
+                        _cleanup_source_after_move(file_path, cfg, db=db)
+                    return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
 
-            resolved_topic = cfg.ensure_topic_registered(resolved_topic, sync_root_only=True)
+                resolved_topic = cfg.ensure_topic_registered(resolved_topic, sync_root_only=True)
 
-            # Stage originals/ and archive/ copies atomically via .part + os.replace; remove source only AFTER commit + parsed write
-            orig_inbox_path = file_path
-            created_orig: Path | None = None
-            rel_original = ""
-            if cfg.keep_original_copy:
-                year = doc_date[:4] if len(doc_date) >= 4 and doc_date[:4].isdigit() else datetime.now(timezone.utc).strftime("%Y")
-                orig_dest_dir = cfg.originals_dir / year
-                orig_safe_name = sanitize_windows_filename(orig_name, max_len=110)
-                orig_copy = orig_dest_dir / f"{doc_id[:8]}_{orig_safe_name}"
-                if not orig_copy.exists():
-                    _atomic_copy_to(file_path, orig_copy)
-                    created_orig = orig_copy
-                rel_original = to_portable_relpath(orig_copy, cfg.root_dir)
+                # Stage originals/ and archive/ copies atomically via .part + os.replace; remove source only AFTER commit + parsed write
+                orig_inbox_path = file_path
+                created_orig: Path | None = None
+                rel_original = ""
+                if cfg.keep_original_copy:
+                    year = doc_date[:4] if len(doc_date) >= 4 and doc_date[:4].isdigit() else datetime.now(timezone.utc).strftime("%Y")
+                    orig_dest_dir = cfg.originals_dir / year
+                    orig_safe_name = sanitize_windows_filename(orig_name, max_len=110)
+                    orig_copy = orig_dest_dir / f"{doc_id[:8]}_{orig_safe_name}"
+                    if not orig_copy.exists():
+                        _atomic_copy_to(file_path, orig_copy)
+                        created_orig = orig_copy
+                    rel_original = to_portable_relpath(orig_copy, cfg.root_dir)
 
-            target_filename = (
-                build_canonical_filename(
-                    orig_name,
-                    resolved_topic,
-                    doc_date,
-                    topic_mode=cfg.filename_topic_mode,
-                    max_rel_path_len=cfg.max_archive_rel_path_len,
+                target_filename = (
+                    build_canonical_filename(
+                        orig_name,
+                        resolved_topic,
+                        doc_date,
+                        topic_mode=cfg.filename_topic_mode,
+                        max_rel_path_len=cfg.max_archive_rel_path_len,
+                    )
+                    if cfg.canonical_rename
+                    else sanitize_windows_filename(orig_name, max_len=130)
                 )
-                if cfg.canonical_rename
-                else sanitize_windows_filename(orig_name, max_len=130)
-            )
 
-            dest_dir = _safe_topic_folder(cfg.archive_dir, resolved_topic, max_depth=cfg.max_folder_depth)
-            archived_path = dest_dir / target_filename
-            if archived_path.exists() and archived_path.resolve() != file_path.resolve():
-                tp = Path(target_filename)
-                archived_path = dest_dir / f"{tp.stem[:96]}_{doc_id[:8]}{tp.suffix}"
-            created_archive: Path | None = None
-            if archived_path.resolve() != file_path.resolve():
-                with mark_archive_write(archived_path):
-                    _atomic_copy_to(file_path, archived_path)
-                created_archive = archived_path
-            final_filename = archived_path.name
+                dest_dir = _safe_topic_folder(cfg.archive_dir, resolved_topic, max_depth=cfg.max_folder_depth)
+                archived_path = dest_dir / target_filename
+                if archived_path.exists() and archived_path.resolve() != file_path.resolve():
+                    tp = Path(target_filename)
+                    archived_path = dest_dir / f"{tp.stem[:96]}_{doc_id[:8]}{tp.suffix}"
+                created_archive: Path | None = None
+                if archived_path.resolve() != file_path.resolve():
+                    with mark_archive_write(archived_path):
+                        _atomic_copy_to(file_path, archived_path)
+                    created_archive = archived_path
+                final_filename = archived_path.name
 
-            cfg.parsed_dir.mkdir(parents=True, exist_ok=True)
-            md_path = cfg.parsed_dir / f"{doc_id}.md"
-            json_path = cfg.parsed_dir / f"{doc_id}.json"
+                cfg.parsed_dir.mkdir(parents=True, exist_ok=True)
+                md_path = cfg.parsed_dir / f"{doc_id}.md"
+                json_path = cfg.parsed_dir / f"{doc_id}.json"
 
-            rel_archive = to_portable_relpath(archived_path, cfg.root_dir)
-            rel_md = to_portable_relpath(md_path, cfg.root_dir)
-            rel_json = to_portable_relpath(json_path, cfg.root_dir)
+                rel_archive = to_portable_relpath(archived_path, cfg.root_dir)
+                rel_md = to_portable_relpath(md_path, cfg.root_dir)
+                rel_json = to_portable_relpath(json_path, cfg.root_dir)
 
-            email_msg_id = str((parsed.yaml_meta or {}).get("message_id") or "")
-            email_in_reply_to = str((parsed.yaml_meta or {}).get("in_reply_to") or "")
-            email_refs = list((parsed.yaml_meta or {}).get("references") or [])
-            vlm_pages = sum(1 for p in parsed.pages if p.get("needs_vlm_ocr"))
-            written_parsed: list[Path] = []
+                email_msg_id = str((parsed.yaml_meta or {}).get("message_id") or "")
+                email_in_reply_to = str((parsed.yaml_meta or {}).get("in_reply_to") or "")
+                email_refs = list((parsed.yaml_meta or {}).get("references") or [])
+                vlm_pages = sum(1 for p in parsed.pages if p.get("needs_vlm_ocr"))
+                written_parsed: list[Path] = []
 
-            # Commit SQLite mutations and parsed cache writes together inside db.batch_write()
-            try:
-                with db.batch_write():
-                    db.ensure_folder(resolved_topic, created_by="system")
-                    db.upsert_document(
-                        doc_id=doc_id,
-                        filename=final_filename,
-                        source_path=to_portable_relpath(orig_inbox_path, cfg.root_dir),
-                        archive_path=rel_archive,
-                        md_path=rel_md,
-                        json_path=rel_json,
-                        topic=resolved_topic,
-                        summary=auto_summary,
-                        outline=parsed.outline,
-                        page_count=parsed.page_count,
-                        parser_backend=cfg.ocr_backend,
-                        llm_profile="external_agent",
-                        quality_tier=quality_tier,
-                        quality_warning=quality_warning,
-                        status="truncated" if parsed.truncated else "indexed",
-                        parent_doc_id=parent_doc_id,
-                        privacy_level="standard",
-                        original_filename=orig_name,
-                        original_path=rel_original,
-                        doc_date=doc_date,
-                        visual_hash=visual_hash,
-                        doc_type=parsed.doc_type,
-                        sender=parsed.sender,
-                        recipient=parsed.recipient,
-                        subject=parsed.subject,
-                        analysis_status="raw",
-                        doc_date_source=doc_date_source,
-                        email_message_id=email_msg_id,
-                        email_in_reply_to=email_in_reply_to,
-                        centroid=centroid_vec,
-                        parse_version=get_parse_version_for_ext(ext),
-                        chunk_version=CHUNK_PIPELINE_VERSION if (child_chunks and chunk_embeddings) or not any(t.strip() for t in page_texts) else 0,
-                        tag_version=TAG_RULES_VERSION,
-                        embed_signature=cfg.embed_signature,
-                    )
-                    add_pages_kwargs: dict[str, Any] = {
-                        "doc_id": doc_id,
-                        "filename": final_filename,
-                        "topic": resolved_topic,
-                        "pages": parsed.pages,
-                        "embeddings": embeddings,
-                        "tables": parsed.tables,
-                    }
-                    if centroid_vec is not None and _supports_kwarg(db.add_pages_and_tables, "update_centroid"):
-                        add_pages_kwargs["update_centroid"] = False
-                    db.add_pages_and_tables(**add_pages_kwargs)
-                    if child_chunks and chunk_embeddings:
-                        db.add_chunks(doc_id=doc_id, chunks=child_chunks, embeddings=chunk_embeddings)
-                    new_relations = db.add_entities_and_build_relations(doc_id, parsed.entities)
-
-                    tag_defs = db.list_tag_definitions()
-                    tables_by_page: dict[int, list[dict[str, Any]]] = {}
-                    for tbl in parsed.tables:
-                        tables_by_page.setdefault(int(tbl["page_num"]), []).append(tbl)
-                    ents_by_page: dict[int, list[dict[str, Any]]] = {}
-                    for ent in parsed.entities:
-                        ents_by_page.setdefault(int(ent["page_num"]), []).append(ent)
-                    dynamic_tags: list[dict[str, Any]] = []
-                    for p in parsed.pages:
-                        p_num = int(p["page_num"])
-                        dynamic_tags.extend(
-                            extract_dynamic_tags_from_page_and_tables(
-                                p_num,
-                                p["text"],
-                                tables_by_page.get(p_num, []),
-                                tag_defs,
-                                base_entities=ents_by_page.get(p_num, []),
-                            )
+                # Commit SQLite mutations and parsed cache writes together inside db.batch_write()
+                try:
+                    with db.batch_write():
+                        db.ensure_folder(resolved_topic, created_by="system")
+                        db.upsert_document(
+                            doc_id=doc_id,
+                            filename=final_filename,
+                            source_path=to_portable_relpath(orig_inbox_path, cfg.root_dir),
+                            archive_path=rel_archive,
+                            md_path=rel_md,
+                            json_path=rel_json,
+                            topic=resolved_topic,
+                            summary=auto_summary,
+                            outline=parsed.outline,
+                            page_count=parsed.page_count,
+                            parser_backend=cfg.ocr_backend,
+                            llm_profile="external_agent",
+                            quality_tier=quality_tier,
+                            quality_warning=quality_warning,
+                            status="truncated" if parsed.truncated else "indexed",
+                            parent_doc_id=parent_doc_id,
+                            privacy_level="standard",
+                            original_filename=orig_name,
+                            original_path=rel_original,
+                            doc_date=doc_date,
+                            visual_hash=visual_hash,
+                            doc_type=parsed.doc_type,
+                            sender=parsed.sender,
+                            recipient=parsed.recipient,
+                            subject=parsed.subject,
+                            analysis_status="raw",
+                            doc_date_source=doc_date_source,
+                            email_message_id=email_msg_id,
+                            email_in_reply_to=email_in_reply_to,
+                            centroid=centroid_vec,
+                            parse_version=get_parse_version_for_ext(ext),
+                            chunk_version=CHUNK_PIPELINE_VERSION if (child_chunks and chunk_embeddings) or not any(t.strip() for t in page_texts) else 0,
+                            tag_version=TAG_RULES_VERSION,
+                            embed_signature=cfg.embed_signature,
                         )
-                    tag_sync = db.sync_extracted_tags(doc_id, dynamic_tags)
-                    new_relations += tag_sync["new_relations"]
-
-                    if ner_tags_all:
-                        ner_res = db.upsert_manual_tags(doc_id, ner_tags_all, actor="ner:gliner")
-                        new_relations += int(ner_res.get("new_relations", 0))
-
-                    # Only link real event dates (NEVER mtime_fallback!)
-                    event_dates_for_link: list[str] = []
-                    if doc_date and doc_date_source != "mtime_fallback":
-                        event_dates_for_link.append(doc_date)
-                    for ev in parsed.parsed_events:
-                        try:
-                            db.add_event(
-                                title=ev["title"],
-                                event_date=ev["event_date"],
-                                event_time=ev.get("event_time", ""),
-                                category=ev.get("category", "calendar"),
-                                location=ev.get("location", ""),
-                                person_or_org=ev.get("person_or_org", ""),
-                                notes=ev.get("notes", ""),
-                                doc_id=doc_id,
-                                created_by="parser:ics",
-                            )
-                            event_dates_for_link.append(ev["event_date"])
-                        except Exception:
-                            pass
-
-                    new_relations += db.link_wikilinks(doc_id, parsed.wikilinks)
-                    new_relations += db.link_email_threads(
-                        doc_id,
-                        message_id=email_msg_id,
-                        in_reply_to=email_in_reply_to,
-                        references=email_refs,
-                    )
-                    if event_dates_for_link:
-                        new_relations += db.link_shared_event_dates(doc_id, event_dates_for_link)
-                    new_relations += db.build_semantic_relations(
-                        doc_id,
-                        threshold=cfg.semantic_link_threshold,
-                        top_k=cfg.semantic_link_top_k,
-                    )
-                    near_dups = db.link_near_duplicate_scans(doc_id, visual_hash)
-                    new_relations += len(near_dups) * 2
-
-                    if parent_doc_id and db.document_exists(parent_doc_id):
-                        new_relations += db.add_relation(
-                            source_doc_id=doc_id,
-                            target_doc_id=parent_doc_id,
-                            relation_type="attachment_of",
-                            shared_value=parent_doc_id[:12],
-                            status="auto",
-                            source="parser",
-                        )
-                        new_relations += db.add_relation(
-                            source_doc_id=parent_doc_id,
-                            target_doc_id=doc_id,
-                            relation_type="has_attachment",
-                            shared_value=parsed.filename,
-                            status="auto",
-                            source="parser",
-                        )
-
-                    duration_ms = round((time.monotonic() - t_start) * 1000, 1)
-                    db.log_history(
-                        event_type="document_ingested",
-                        doc_id=doc_id,
-                        actor="ingest:external_agent",
-                        details={
+                        add_pages_kwargs: dict[str, Any] = {
+                            "doc_id": doc_id,
                             "filename": final_filename,
                             "topic": resolved_topic,
-                            "topic_source": topic_source,
-                            "pages": parsed.page_count,
-                            "tables": len(parsed.tables),
-                            "entities": len(parsed.entities),
-                            "tags_added": tag_sync["added"],
-                            "new_relations": new_relations,
-                            "needs_vlm_pages": vlm_pages,
-                            "quality_tier": quality_tier,
-                            "duration_ms": duration_ms,
-                        },
-                    )
+                            "pages": parsed.pages,
+                            "embeddings": embeddings,
+                            "tables": parsed.tables,
+                        }
+                        if centroid_vec is not None and _supports_kwarg(db.add_pages_and_tables, "update_centroid"):
+                            add_pages_kwargs["update_centroid"] = False
+                        db.add_pages_and_tables(**add_pages_kwargs)
+                        if child_chunks and chunk_embeddings:
+                            db.add_chunks(doc_id=doc_id, chunks=child_chunks, embeddings=chunk_embeddings)
+                        new_relations = db.add_entities_and_build_relations(doc_id, parsed.entities)
 
-                    md_expected = md_path.with_name(f"{md_path.name}.enc") if cfg.encrypt_vault else md_path
-                    md_existed = md_expected.exists()
-                    md_written = write_protected_text(
-                        md_path,
-                        parsed.full_markdown,
-                        encrypt=cfg.encrypt_vault,
-                        passphrase=vault_pass,
-                        kind="parsed_text",
-                    )
-                    if not md_existed:
-                        written_parsed.append(md_written)
-                    json_expected = json_path.with_name(f"{json_path.name}.enc") if cfg.encrypt_vault else json_path
-                    json_existed = json_expected.exists()
-                    json_written = write_protected_text(
-                        json_path,
-                        json.dumps(
-                            {
-                                "doc_id": doc_id,
-                                "filename": parsed.filename,
-                                "page_count": parsed.page_count,
-                                "truncated": parsed.truncated,
-                                "outline": parsed.outline,
-                                "tables": parsed.tables,
-                                "entities": parsed.entities,
-                                "pages": parsed.pages,
+                        tag_defs = db.list_tag_definitions()
+                        tables_by_page: dict[int, list[dict[str, Any]]] = {}
+                        for tbl in parsed.tables:
+                            tables_by_page.setdefault(int(tbl["page_num"]), []).append(tbl)
+                        ents_by_page: dict[int, list[dict[str, Any]]] = {}
+                        for ent in parsed.entities:
+                            ents_by_page.setdefault(int(ent["page_num"]), []).append(ent)
+                        dynamic_tags: list[dict[str, Any]] = []
+                        for p in parsed.pages:
+                            p_num = int(p["page_num"])
+                            dynamic_tags.extend(
+                                extract_dynamic_tags_from_page_and_tables(
+                                    p_num,
+                                    p["text"],
+                                    tables_by_page.get(p_num, []),
+                                    tag_defs,
+                                    base_entities=ents_by_page.get(p_num, []),
+                                )
+                            )
+                        tag_sync = db.sync_extracted_tags(doc_id, dynamic_tags)
+                        new_relations += tag_sync["new_relations"]
+
+                        if ner_tags_all:
+                            ner_res = db.upsert_manual_tags(doc_id, ner_tags_all, actor="ner:gliner")
+                            new_relations += int(ner_res.get("new_relations", 0))
+
+                        # Only link real event dates (NEVER mtime_fallback!)
+                        event_dates_for_link: list[str] = []
+                        if doc_date and doc_date_source != "mtime_fallback":
+                            event_dates_for_link.append(doc_date)
+                        for ev in parsed.parsed_events:
+                            try:
+                                db.add_event(
+                                    title=ev["title"],
+                                    event_date=ev["event_date"],
+                                    event_time=ev.get("event_time", ""),
+                                    category=ev.get("category", "calendar"),
+                                    location=ev.get("location", ""),
+                                    person_or_org=ev.get("person_or_org", ""),
+                                    notes=ev.get("notes", ""),
+                                    doc_id=doc_id,
+                                    created_by="parser:ics",
+                                )
+                                event_dates_for_link.append(ev["event_date"])
+                            except Exception:
+                                pass
+
+                        new_relations += db.link_wikilinks(doc_id, parsed.wikilinks)
+                        new_relations += db.link_email_threads(
+                            doc_id,
+                            message_id=email_msg_id,
+                            in_reply_to=email_in_reply_to,
+                            references=email_refs,
+                        )
+                        if event_dates_for_link:
+                            new_relations += db.link_shared_event_dates(doc_id, event_dates_for_link)
+                        new_relations += db.build_semantic_relations(
+                            doc_id,
+                            threshold=cfg.semantic_link_threshold,
+                            top_k=cfg.semantic_link_top_k,
+                        )
+                        near_dups = db.link_near_duplicate_scans(doc_id, visual_hash)
+                        new_relations += len(near_dups) * 2
+
+                        if parent_doc_id and db.document_exists(parent_doc_id):
+                            new_relations += db.add_relation(
+                                source_doc_id=doc_id,
+                                target_doc_id=parent_doc_id,
+                                relation_type="attachment_of",
+                                shared_value=parent_doc_id[:12],
+                                status="auto",
+                                source="parser",
+                            )
+                            new_relations += db.add_relation(
+                                source_doc_id=parent_doc_id,
+                                target_doc_id=doc_id,
+                                relation_type="has_attachment",
+                                shared_value=parsed.filename,
+                                status="auto",
+                                source="parser",
+                            )
+
+                        duration_ms = round((time.monotonic() - t_start) * 1000, 1)
+                        db.log_history(
+                            event_type="document_ingested",
+                            doc_id=doc_id,
+                            actor="ingest:external_agent",
+                            details={
+                                "filename": final_filename,
+                                "topic": resolved_topic,
+                                "topic_source": topic_source,
+                                "pages": parsed.page_count,
+                                "tables": len(parsed.tables),
+                                "entities": len(parsed.entities),
+                                "tags_added": tag_sync["added"],
+                                "new_relations": new_relations,
+                                "needs_vlm_pages": vlm_pages,
+                                "quality_tier": quality_tier,
+                                "duration_ms": duration_ms,
                             },
-                            ensure_ascii=False,
-                            indent=2,
-                        ),
-                        encrypt=cfg.encrypt_vault,
-                        passphrase=vault_pass,
-                        kind="parsed_json",
-                    )
-                    if not json_existed:
-                        written_parsed.append(json_written)
-            except Exception:
-                for p_tmp in (created_archive, created_orig, *written_parsed):
-                    if p_tmp is not None:
-                        try:
-                            p_tmp.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                raise
+                        )
 
-            if move_from_inbox and orig_inbox_path.resolve() != archived_path.resolve():
-                orig_inbox_path.unlink(missing_ok=True)
-                _cleanup_source_after_move(orig_inbox_path, cfg, db=db)
+                        md_expected = md_path.with_name(f"{md_path.name}.enc") if cfg.encrypt_vault else md_path
+                        md_existed = md_expected.exists()
+                        md_written = write_protected_text(
+                            md_path,
+                            parsed.full_markdown,
+                            encrypt=cfg.encrypt_vault,
+                            passphrase=vault_pass,
+                            kind="parsed_text",
+                        )
+                        if not md_existed:
+                            written_parsed.append(md_written)
+                        json_expected = json_path.with_name(f"{json_path.name}.enc") if cfg.encrypt_vault else json_path
+                        json_existed = json_expected.exists()
+                        json_written = write_protected_text(
+                            json_path,
+                            json.dumps(
+                                {
+                                    "doc_id": doc_id,
+                                    "filename": parsed.filename,
+                                    "page_count": parsed.page_count,
+                                    "truncated": parsed.truncated,
+                                    "outline": parsed.outline,
+                                    "tables": parsed.tables,
+                                    "entities": parsed.entities,
+                                    "pages": parsed.pages,
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                            encrypt=cfg.encrypt_vault,
+                            passphrase=vault_pass,
+                            kind="parsed_json",
+                        )
+                        if not json_existed:
+                            written_parsed.append(json_written)
+                except Exception:
+                    for p_tmp in (created_archive, created_orig, *written_parsed):
+                        if p_tmp is not None:
+                            try:
+                                p_tmp.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                    raise
+
+                if move_from_inbox and orig_inbox_path.resolve() != archived_path.resolve():
+                    orig_inbox_path.unlink(missing_ok=True)
+                    _cleanup_source_after_move(orig_inbox_path, cfg, db=db)
 
             log_event(
                 cfg.logs_dir,

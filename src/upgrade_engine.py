@@ -762,6 +762,7 @@ def _run_archive_upgrade_locked(
             )
 
             try:
+                reparse_failed = False
                 if do_reparse and src_path is not None:
                     try:
                         fsize = int(src_path.stat().st_size)
@@ -773,7 +774,10 @@ def _run_archive_upgrade_locked(
                         with guard.large_file_gate(fsize, hw_plan.large_file_mb, hw_plan.large_file_concurrency):
                             parsed = parser.parse(src_path)
                     except Exception as exc:
-                        early_error = {"doc_id": doc_id, "filename": filename, "step": "reparse", "error": str(exc)}
+                        pending_errors.append(
+                            {"doc_id": doc_id, "filename": filename, "step": "reparse", "error": str(exc)}
+                        )
+                        reparse_failed = True
                     else:
                         merged_pages, merged_tables, kept_vlm = _merge_protected_pages(
                             parsed.pages, parsed.tables, protected
@@ -914,7 +918,14 @@ def _run_archive_upgrade_locked(
                                 "embedded_all_now": embedded_all_now,
                                 "any_pages_embedded": bool(pages_to_embed_idx),
                             }
-                else:
+                if (
+                    commit_mode != "reparse"
+                    and early_error is None
+                    and (
+                        not reparse_failed
+                        or (bool(existing_page_rows) and (do_embeddings or do_chunks or do_parsed_cache))
+                    )
+                ):
                     if do_reparse and src_path is None:
                         pending_errors.append(
                             {
@@ -1337,6 +1348,9 @@ def _run_archive_upgrade_locked(
                             if str(r["doc_id"]) in filter_set
                         ]
                     for did in existing_tag_ids:
+                        if cancel_check is not None and cancel_check():
+                            cancelled = True
+                            break
                         res = db.recheck_tags(doc_id=did, mark_stale_needs_review=False, actor=actor)
                         db.stamp_document_pipeline_versions(did, tag_version=TAG_RULES_VERSION)
                         checked_total += int(res.get("documents_checked", 0))
@@ -1359,16 +1373,19 @@ def _run_archive_upgrade_locked(
                 errors.append({"doc_id": "", "filename": "", "step": "recheck_tags", "error": str(exc)})
                 tags_res = {"ok": False, "error": str(exc)}
 
-            try:
-                rel_res = db.rebuild_all_semantic_relations(
-                    threshold=cfg.semantic_link_threshold,
-                    top_k=cfg.semantic_link_top_k,
-                )
-            except Exception as exc:
-                errors.append({"doc_id": "", "filename": "", "step": "rebuild_relations", "error": str(exc)})
-                rel_res = {"ok": False, "error": str(exc)}
+            if not cancelled and cancel_check is not None and cancel_check():
+                cancelled = True
+            if not cancelled:
+                try:
+                    rel_res = db.rebuild_all_semantic_relations(
+                        threshold=cfg.semantic_link_threshold,
+                        top_k=cfg.semantic_link_top_k,
+                    )
+                except Exception as exc:
+                    errors.append({"doc_id": "", "filename": "", "step": "rebuild_relations", "error": str(exc)})
+                    rel_res = {"ok": False, "error": str(exc)}
 
-        if include_quarantine and plan["quarantine_retryable_files"]:
+        if not cancelled and include_quarantine and plan["quarantine_retryable_files"]:
             for fn in plan["quarantine_retryable_files"]:
                 if cancel_check is not None and cancel_check():
                     cancelled = True

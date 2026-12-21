@@ -1650,7 +1650,7 @@ class HarnessDB:
                 """
                 SELECT page_num, text, text_source, needs_vlm_ocr, screenshot_path, blocks_json
                 FROM pages
-                WHERE doc_id = ? AND text_source IN ('vlm_agent', 'user_edit')
+                WHERE doc_id = ? AND COALESCE(text_source, 'parser') != 'parser'
                 ORDER BY page_num ASC
                 """,
                 (doc_id,),

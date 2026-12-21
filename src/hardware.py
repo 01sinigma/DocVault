@@ -77,6 +77,7 @@ class HardwareProfile:
     gpu_provider: str
     gpu_detected_without_runtime: bool
     vram_tier: str
+    gpu_device_id: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -127,32 +128,57 @@ class ComputePlan:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    def cache_key(self) -> tuple[Any, ...]:
-        return (
-            self.profile,
-            self.active_device,
-            self.onnx_provider_name,
-            self.onnx_threads,
-            self.ingest_workers,
-            self.ocr_pool_size,
-            self.ocr_workers,
-            self.embed_batch_size,
-            self.rerank_batch_size,
-            self.embed_concurrency,
-            self.reranker_on_gpu,
-            self.ner_on_gpu,
-            self.vram_limit_mb,
-            self.parse_timeout_sec,
-        )
+
+def provider_head(providers: list[Any]) -> str:
+    if not providers:
+        return "CPUExecutionProvider"
+    first = providers[0]
+    return str(first[0] if isinstance(first, (tuple, list)) else first)
+
+
+def effective_onnx_providers(
+    providers: list[Any],
+    *,
+    gpu_oom_fallback: bool = True,
+    guard: ResourceGuard | None = None,
+) -> list[Any]:
+    if provider_head(providers) == "CPUExecutionProvider":
+        return ["CPUExecutionProvider"]
+    rg = guard if guard is not None else get_resource_guard()
+    if gpu_oom_fallback and not rg.is_gpu_allowed():
+        return ["CPUExecutionProvider"]
+    return list(providers)
 
 
 def _run_cmd_text(cmd: list[str], *, timeout: float = 3.0) -> str:
+    if not cmd:
+        return ""
     try:
+        run_cmd = list(cmd)
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
+            exe = str(run_cmd[0])
+            if exe and "\\" not in exe and "/" not in exe:
+                ps_resolved = ""
+                if exe.lower() in {"powershell", "powershell.exe"}:
+                    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+                    ps_path = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+                    if ps_path.is_file():
+                        ps_resolved = str(ps_path)
+                if ps_resolved:
+                    run_cmd[0] = ps_resolved
+                else:
+                    resolved_raw = shutil.which(exe)
+                    if not resolved_raw:
+                        return ""
+                    resolved = Path(resolved_raw).resolve()
+                    cwd_resolved = Path.cwd().resolve()
+                    if resolved.parent == cwd_resolved or resolved.is_relative_to(cwd_resolved):
+                        return ""
+                    run_cmd[0] = str(resolved)
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
-            cmd,
+            run_cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -402,33 +428,35 @@ def _probe_nvidia_smi() -> dict[str, Any] | None:
     if not shutil.which("nvidia-smi"):
         return None
     out = _run_cmd_text(
-        ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+        ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.free", "--format=csv,noheader,nounits"],
         timeout=3.0,
     )
     if not out:
         return None
-    gpus: list[tuple[str, int, int]] = []
+    gpus: list[tuple[int, str, int, int]] = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 3:
+        if len(parts) < 4:
             continue
-        name = parts[0]
         try:
-            total = int(float(parts[1]))
-            free = int(float(parts[2]))
+            dev_id = int(parts[0])
+            name = parts[1]
+            total = int(float(parts[2]))
+            free = int(float(parts[3]))
         except ValueError:
             continue
         if total > 0:
-            gpus.append((name, total, max(0, free)))
+            gpus.append((max(0, dev_id), name, total, max(0, free)))
     if not gpus:
         return None
-    best = max(gpus, key=lambda item: item[1])
+    best = max(gpus, key=lambda item: item[2])
     return {
         "vendor": "nvidia",
-        "name": best[0],
+        "device_id": best[0],
+        "name": best[1],
         "count": len(gpus),
-        "vram_total_mb": best[1],
-        "vram_free_mb": best[2],
+        "vram_total_mb": best[2],
+        "vram_free_mb": best[3],
     }
 
 
@@ -443,7 +471,7 @@ def _probe_torch_cuda() -> dict[str, Any] | None:
         count = int(torch.cuda.device_count())
         if count <= 0:
             return None
-        best: tuple[str, int, int] | None = None
+        best: tuple[int, str, int, int] | None = None
         for idx in range(count):
             props = torch.cuda.get_device_properties(idx)
             total_mb = int(props.total_memory // (1024 * 1024))
@@ -453,17 +481,18 @@ def _probe_torch_cuda() -> dict[str, Any] | None:
                 free_mb = int(free_b // (1024 * 1024))
             except Exception:
                 pass
-            cand = (str(props.name), total_mb, max(0, free_mb))
-            if best is None or cand[1] > best[1]:
+            cand = (idx, str(props.name), total_mb, max(0, free_mb))
+            if best is None or cand[2] > best[2]:
                 best = cand
         if best is None:
             return None
         return {
-            "vendor": _infer_vendor(best[0]) or "nvidia",
-            "name": best[0],
+            "vendor": _infer_vendor(best[1]) or "nvidia",
+            "device_id": best[0],
+            "name": best[1],
             "count": count,
-            "vram_total_mb": best[1],
-            "vram_free_mb": best[2],
+            "vram_total_mb": best[2],
+            "vram_free_mb": best[3],
         }
     except Exception:
         return None
@@ -473,6 +502,7 @@ def _probe_linux_amd() -> dict[str, Any] | None:
     if shutil.which("rocm-smi"):
         out = _run_cmd_text(["rocm-smi", "--showmeminfo", "vram", "--csv"], timeout=3.0)
         if out:
+            device_ids: list[int] = []
             totals: list[int] = []
             used_vals: list[int] = []
             for line in out.splitlines()[1:]:
@@ -481,12 +511,15 @@ def _probe_linux_amd() -> dict[str, Any] | None:
                     t_b = int(nums[-2])
                     u_b = int(nums[-1])
                     if t_b > 128 * 1024 * 1024:
+                        dev_id = int(nums[0]) if len(nums) >= 3 else len(totals)
+                        device_ids.append(max(0, dev_id))
                         totals.append(t_b // (1024 * 1024))
                         used_vals.append(u_b // (1024 * 1024))
             if totals:
                 best_idx = max(range(len(totals)), key=lambda i: totals[i])
                 return {
                     "vendor": "amd",
+                    "device_id": device_ids[best_idx],
                     "name": "AMD ROCm GPU",
                     "count": len(totals),
                     "vram_total_mb": totals[best_idx],
@@ -494,6 +527,7 @@ def _probe_linux_amd() -> dict[str, Any] | None:
                 }
     drm_root = Path("/sys/class/drm")
     if drm_root.is_dir():
+        best_dev_id = 0
         best_total = 0
         best_free = 0
         count = 0
@@ -506,12 +540,14 @@ def _probe_linux_amd() -> dict[str, Any] | None:
                 t_b = int(total_file.read_text(encoding="utf-8").strip())
                 if t_b < 256 * 1024 * 1024:
                     continue
+                dev_idx = count
                 count += 1
                 used_file = total_file.with_name("mem_info_vram_used")
                 u_b = int(used_file.read_text(encoding="utf-8").strip()) if used_file.is_file() else 0
                 t_mb = t_b // (1024 * 1024)
                 f_mb = max(0, (t_b - u_b) // (1024 * 1024))
                 if t_mb > best_total:
+                    best_dev_id = dev_idx
                     best_total = t_mb
                     best_free = f_mb
             except Exception:
@@ -519,6 +555,7 @@ def _probe_linux_amd() -> dict[str, Any] | None:
         if count > 0 and best_total > 0:
             return {
                 "vendor": "amd",
+                "device_id": best_dev_id,
                 "name": "AMD GPU",
                 "count": count,
                 "vram_total_mb": best_total,
@@ -533,16 +570,25 @@ def _probe_windows_gpus() -> dict[str, Any] | None:
         "$reg = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*'; "
         "Get-ItemProperty -Path $reg -ErrorAction SilentlyContinue | ForEach-Object { "
         "$n = $_.'DriverDesc'; $m = $_.'HardwareInformation.qwMemorySize'; "
-        "if ($n -and $m) { $items += \"$n|$([int64]($m / 1MB))\" } }; "
+        "if ($n -and $null -ne $m) { "
+        "$bytes = [uint64]0; "
+        "if ($m -is [byte[]]) { "
+        "if ($m.Length -ge 8) { $bytes = [BitConverter]::ToUInt64($m, 0) } "
+        "elseif ($m.Length -ge 4) { $bytes = [uint64][BitConverter]::ToUInt32($m, 0) } "
+        "} else { try { $bytes = [uint64]$m } catch { $bytes = [uint64]0 } }; "
+        "if ($bytes -gt 0) { $items += \"$n|$([uint64][Math]::Floor($bytes / 1MB))\" } } }; "
         "if ($items.Count -eq 0) { "
         "Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { "
-        "if ($_.Name -and $_.AdapterRAM) { $items += \"$($_.Name)|$([int64]($_.AdapterRAM / 1MB))\" } } }; "
+        "if ($_.Name -and $null -ne $_.AdapterRAM) { "
+        "try { $raw = [int64]$_.AdapterRAM; "
+        "$bytes = if ($raw -lt 0) { [uint64]($raw + 4294967296) } else { [uint64]$raw }; "
+        "if ($bytes -gt 0) { $items += \"$($_.Name)|$([uint64][Math]::Floor($bytes / 1MB))\" } } catch {} } } }; "
         "$items -join \"`n\""
     )
     out = _run_cmd_text(["powershell", "-NoProfile", "-Command", ps_script], timeout=4.0)
     if not out:
         return None
-    best: tuple[str, int, str] | None = None
+    best: tuple[int, str, int, str] | None = None
     count = 0
     for line in out.splitlines():
         if "|" not in line:
@@ -559,17 +605,19 @@ def _probe_windows_gpus() -> dict[str, Any] | None:
         if mb < 256:
             continue
         vendor = _infer_vendor(name)
+        dev_idx = count
         count += 1
-        if best is None or mb > best[1]:
-            best = (name, mb, vendor)
+        if best is None or mb > best[2]:
+            best = (dev_idx, name, mb, vendor)
     if best is None:
         return None
     return {
-        "vendor": best[2],
-        "name": best[0],
+        "vendor": best[3],
+        "device_id": best[0],
+        "name": best[1],
         "count": count,
-        "vram_total_mb": best[1],
-        "vram_free_mb": best[1],
+        "vram_total_mb": best[2],
+        "vram_free_mb": best[2],
     }
 
 
@@ -596,6 +644,7 @@ def _detect_discrete_gpu(is_mac: bool, ort_providers: tuple[str, ...]) -> dict[s
             "gpu_vendor": "apple" if is_arm else "none",
             "gpu_name": "Apple Silicon GPU" if is_arm else "",
             "gpu_count": 1 if is_arm else 0,
+            "gpu_device_id": 0,
             "vram_total_mb": 0,
             "vram_free_mb": 0,
             "gpu_runtime_available": False,
@@ -616,6 +665,7 @@ def _detect_discrete_gpu(is_mac: bool, ort_providers: tuple[str, ...]) -> dict[s
             "gpu_vendor": "none",
             "gpu_name": "",
             "gpu_count": 0,
+            "gpu_device_id": 0,
             "vram_total_mb": 0,
             "vram_free_mb": 0,
             "gpu_runtime_available": False,
@@ -651,6 +701,7 @@ def _detect_discrete_gpu(is_mac: bool, ort_providers: tuple[str, ...]) -> dict[s
         "gpu_vendor": vendor,
         "gpu_name": str(info["name"]),
         "gpu_count": int(info["count"]),
+        "gpu_device_id": max(0, int(info.get("device_id", 0) or 0)),
         "vram_total_mb": vram_total_mb,
         "vram_free_mb": int(info["vram_free_mb"]),
         "gpu_runtime_available": runtime_ok,
@@ -1011,6 +1062,7 @@ def detect_hardware(force_refresh: bool = False) -> HardwareProfile:
             gpu_provider=str(gpu["gpu_provider"]),
             gpu_detected_without_runtime=bool(gpu["gpu_detected_without_runtime"]),
             vram_tier=vram_tier,
+            gpu_device_id=max(0, int(gpu.get("gpu_device_id", 0) or 0)),
         )
         _HW_CACHE = prof
         return prof
@@ -1248,24 +1300,12 @@ class ResourceGuard:
             with self._lock:
                 self._ram_cache_ts = 0.0
 
-    def sample_telemetry(
-        self,
-        hw: HardwareProfile | None = None,
-        *,
-        min_free_ram_mb: int = 1536,
-        force: bool = False,
-    ) -> LiveTelemetry:
-        return sample_live_telemetry(hw, min_free_ram_mb=min_free_ram_mb, force=force)
-
     @contextmanager
     def dynamic_slot(self, plan: ComputePlan, *, is_heavy: bool = False) -> Iterator[int]:
         with self._lock:
             self._active_min_free_ram_mb = max(0, int(plan.min_free_ram_mb))
         with self._controller.dynamic_slot(plan, is_heavy=is_heavy) as limit:
             yield limit
-
-    def effective_embed_batch_size(self, plan: ComputePlan) -> int:
-        return self._controller.effective_embed_batch_size(plan)
 
     def _get_semaphore(self, bucket: str, limit: int) -> threading.BoundedSemaphore:
         size = max(1, int(limit))
@@ -1345,10 +1385,11 @@ def _cfg_perf(cfg: Any | None, key: str, default: Any) -> Any:
     return getattr(cfg, key, default)
 
 
-def _gpu_provider_entry(provider_name: str, vram_limit_mb: int) -> list[Any]:
+def _gpu_provider_entry(provider_name: str, vram_limit_mb: int, device_id: int = 0) -> list[Any]:
+    dev_id = max(0, int(device_id or 0))
     if provider_name == "CUDAExecutionProvider":
         opts: dict[str, Any] = {
-            "device_id": 0,
+            "device_id": dev_id,
             "arena_extend_strategy": "kSameAsRequested",
             "cudnn_conv_algo_search": "HEURISTIC",
         }
@@ -1356,12 +1397,12 @@ def _gpu_provider_entry(provider_name: str, vram_limit_mb: int) -> list[Any]:
             opts["gpu_mem_limit"] = str(int(vram_limit_mb) * 1024 * 1024)
         return [(provider_name, opts), "CPUExecutionProvider"]
     if provider_name == "ROCMExecutionProvider":
-        opts = {"device_id": 0}
+        opts = {"device_id": dev_id}
         if vram_limit_mb > 0:
             opts["gpu_mem_limit"] = str(int(vram_limit_mb) * 1024 * 1024)
         return [(provider_name, opts), "CPUExecutionProvider"]
     if provider_name == "DmlExecutionProvider":
-        return [(provider_name, {"device_id": 0}), "CPUExecutionProvider"]
+        return [(provider_name, {"device_id": dev_id}), "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 
 
@@ -1572,7 +1613,7 @@ def _run_hardware_calibration_locked(cfg: Any, *, force: bool = False) -> dict[s
             candidates.append(
                 (
                     hw.gpu_provider,
-                    _gpu_provider_entry(hw.gpu_provider, plan.vram_limit_mb),
+                    _gpu_provider_entry(hw.gpu_provider, plan.vram_limit_mb, device_id=hw.gpu_device_id),
                     max(1, min(4, budget)),
                     plan.embed_batch_size,
                 )
@@ -1823,7 +1864,7 @@ def build_compute_plan(
         ratio = max(0.30, min(0.90, user_vram_ratio if user_vram_ratio > 0 else default_ratio))
         vram_limit_mb = max(512, int(hw.vram_total_mb * ratio))
         onnx_provider_name = hw.gpu_provider
-        onnx_providers = _gpu_provider_entry(onnx_provider_name, vram_limit_mb)
+        onnx_providers = _gpu_provider_entry(onnx_provider_name, vram_limit_mb, device_id=hw.gpu_device_id)
     else:
         ratio = 0.0
         vram_limit_mb = 0

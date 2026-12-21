@@ -25,6 +25,7 @@ class JobManager:
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dv-job")
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._cancel_callbacks: dict[str, Callable[[], None]] = {}
         self._max_finished = max(1, int(max_finished))
         self._rejecting_new = False
 
@@ -35,6 +36,7 @@ class JobManager:
             for jid in finished_ids[:excess]:
                 self._jobs.pop(jid, None)
                 self._cancel_flags.pop(jid, None)
+                self._cancel_callbacks.pop(jid, None)
 
     def submit(
         self,
@@ -43,6 +45,7 @@ class JobManager:
         *,
         total: int = 0,
         label: str = "",
+        on_cancel: Callable[[], None] | None = None,
     ) -> str:
         job_id = uuid.uuid4().hex[:12]
         now = _utc_now()
@@ -65,21 +68,35 @@ class JobManager:
                 raise RuntimeError("Server is restarting")
             self._jobs[job_id] = snapshot
             self._cancel_flags[job_id] = threading.Event()
+            if on_cancel is not None:
+                self._cancel_callbacks[job_id] = on_cancel
             self._prune_locked()
             initial_copy = dict(snapshot)
 
         event_bus.publish_sync("job_progress", initial_copy)
 
         def _run() -> None:
+            cancel_cb: Callable[[], None] | None = None
             with self._lock:
                 job = self._jobs.get(job_id)
                 flag = self._cancel_flags.get(job_id)
                 if job is None or (flag is not None and flag.is_set()) or job.get("status") == "cancelled":
-                    return
-                job["status"] = "running"
-                job["phase"] = "running"
-                job["updated_at"] = _utc_now()
-                running_copy = dict(job)
+                    cancel_cb = self._cancel_callbacks.pop(job_id, None)
+                    cancelled_early = True
+                else:
+                    self._cancel_callbacks.pop(job_id, None)
+                    job["status"] = "running"
+                    job["phase"] = "running"
+                    job["updated_at"] = _utc_now()
+                    running_copy = dict(job)
+                    cancelled_early = False
+            if cancelled_early:
+                if cancel_cb is not None:
+                    try:
+                        cancel_cb()
+                    except Exception:
+                        pass
+                return
             event_bus.publish_sync("job_progress", running_copy)
 
             final_copy: dict[str, Any] | None = None
@@ -148,6 +165,7 @@ class JobManager:
         emit_state = False
         kind = ""
         snap: dict[str, Any] | None = None
+        cancel_cb: Callable[[], None] | None = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None or job.get("status") in _FINISHED_STATUSES:
@@ -160,9 +178,15 @@ class JobManager:
                 job["phase"] = "cancelled"
                 emit_state = True
                 kind = str(job.get("kind") or "")
+                cancel_cb = self._cancel_callbacks.pop(job_id, None)
                 self._prune_locked()
             job["updated_at"] = _utc_now()
             snap = dict(job)
+        if cancel_cb is not None:
+            try:
+                cancel_cb()
+            except Exception:
+                pass
         if snap is not None:
             event_bus.publish_sync("job_progress", snap)
             if emit_state:

@@ -44,7 +44,13 @@ from .desktop_integration import (
 )
 from .embedder import LocalEmbedder
 from .evidence import attach_evidence_to_items, build_compact_evidence, build_evidence
-from .hardware import detect_hardware, get_compute_plan, get_resource_guard
+from .hardware import (
+    detect_hardware,
+    get_compute_plan,
+    get_resource_guard,
+    is_calibration_running,
+    load_cached_calibration,
+)
 from .i18n import resolve_locale, t as i18n_t, tag_display_name, topic_display_name
 from .ingest import (
     _detect_inbox_hints,
@@ -545,6 +551,35 @@ def _build_passport(
     return _project_fields(compact_out, fields)
 
 
+def _safe_contained_path(
+    raw_path: Any,
+    cfg: HarnessConfig,
+    allowed_dir: Path,
+    *,
+    fallback_name: str = "",
+    check_enc_symlink: bool = False,
+) -> Path | None:
+    raw = str(raw_path or "").strip()
+    if raw:
+        cand = resolve_path(raw, cfg.root_dir)
+    elif fallback_name:
+        cand = allowed_dir / fallback_name
+    else:
+        return None
+    if cand.is_symlink():
+        return None
+    if check_enc_symlink and cand.with_name(cand.name + ".enc").is_symlink():
+        return None
+    try:
+        resolved = cand.resolve()
+        base_resolved = allowed_dir.resolve()
+    except OSError:
+        return None
+    if resolved == base_resolved or not resolved.is_relative_to(base_resolved):
+        return None
+    return resolved
+
+
 def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]:
     from .updater import _read_app_version, get_cached_update_status, get_pending_restart
     from .upgrade_engine import compute_upgrade_plan
@@ -591,6 +626,9 @@ def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]
         "fallback_scan_interval_sec": int(cfg.fallback_scan_interval_sec),
         "hardware": detect_hardware().to_dict(),
         "compute_plan": get_compute_plan(cfg).to_dict(),
+        "guard_status": get_resource_guard().status(),
+        "calibration": load_cached_calibration(cfg),
+        "calibration_running": is_calibration_running(),
         "quarantine_count": len(list_quarantine_files(cfg)),
         "obsidian_export_dir": str(cfg.obsidian_export_dir),
         "topic_categories": cfg.topic_categories,
@@ -892,7 +930,7 @@ def get_document_markdown(
     compact_mode = str(detail or "compact").lower() != "full"
 
     md_rel = str(passport.get("md_path") or "")
-    abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
+    abs_md = _safe_contained_path(md_rel, cfg, cfg.parsed_dir, fallback_name=f"{doc_id}.md", check_enc_symlink=True)
     pages = db.read_pages(doc_id, start_page=lo, end_page=hi)
 
     bounded_pages: list[dict[str, Any]] = []
@@ -947,7 +985,7 @@ def get_document_markdown(
     else:
         assembled_md = ""
         raw_total = 0
-        if lo == 1:
+        if lo == 1 and abs_md is not None:
             passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
             try:
                 disk_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
@@ -978,17 +1016,21 @@ def get_document_markdown(
 
     if return_full_markdown:
         passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
-        try:
-            full_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
-        except FileNotFoundError:
+        full_md: str | None = None
+        if abs_md is not None:
+            try:
+                full_md = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
+            except FileNotFoundError:
+                full_md = None
+        if full_md is None:
             all_pages = pages if (lo == 1 and hi >= page_count) else db.read_pages(doc_id, start_page=1, end_page=page_count)
             full_md = "\n\n".join(f"<!-- Page {p['page_num']} -->\n{p['text']}" for p in all_pages)
         out["full_markdown"] = full_md
         out["total_chars"] = len(full_md)
 
     if not compact_mode:
-        out["md_path"] = md_rel
-        out["abs_md_path"] = str(abs_md)
+        out["md_path"] = md_rel if abs_md is not None else ""
+        out["abs_md_path"] = str(abs_md) if abs_md is not None else ""
     return out
 
 
@@ -1049,9 +1091,9 @@ def get_page_image(
     passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
     existing_rel = db.get_page_screenshot(doc_id, page_num)
     if existing_rel:
-        existing_abs = resolve_path(existing_rel, cfg.root_dir)
-        enc_abs = existing_abs.with_name(existing_abs.name + ".enc")
-        if existing_abs.is_file() or (enc_abs.is_file() and cfg.encrypt_vault):
+        existing_abs = _safe_contained_path(existing_rel, cfg, cfg.parsed_dir, check_enc_symlink=True)
+        enc_abs = existing_abs.with_name(existing_abs.name + ".enc") if existing_abs is not None else None
+        if existing_abs is not None and enc_abs is not None and (existing_abs.is_file() or (enc_abs.is_file() and cfg.encrypt_vault)):
             if inline_image:
                 raw_png = read_protected_bytes(
                     existing_abs,
@@ -1080,10 +1122,13 @@ def get_page_image(
             return {"ok": True, "doc_id": doc_id, "page_num": page_num, "image_path": str(tmp_png), "evidence": ev}
 
     src_abs: Path | None = None
-    for rel in (str(passport.get("archive_path") or ""), str(passport.get("original_path") or "")):
+    for rel, allowed_base in (
+        (str(passport.get("archive_path") or ""), cfg.archive_dir),
+        (str(passport.get("original_path") or ""), cfg.originals_dir),
+    ):
         if rel:
-            p = resolve_path(rel, cfg.root_dir)
-            if p.is_file():
+            p = _safe_contained_path(rel, cfg, allowed_base)
+            if p is not None and p.is_file():
                 src_abs = p
                 break
     if src_abs is None:
@@ -1097,7 +1142,9 @@ def get_page_image(
     if ext != ".pdf":
         return {"ok": False, "error": f"Page rendering is supported for PDF/images, got {ext}"}
 
-    plain_shot = cfg.parsed_dir / f"{doc_id}_p{int(page_num)}.png"
+    plain_shot = _safe_contained_path("", cfg, cfg.parsed_dir, fallback_name=f"{doc_id}_p{int(page_num)}.png", check_enc_symlink=True)
+    if plain_shot is None:
+        return {"ok": False, "error": "Invalid document ID"}
     with tempfile.NamedTemporaryFile(prefix=f"dv_vlm_{doc_id[:8]}_p{int(page_num)}_", suffix=".png", delete=False) as tf:
         render_dst = Path(tf.name)
     if not render_pdf_page_png(src_abs, int(page_num), render_dst):
@@ -1464,8 +1511,8 @@ def _apply_single_document_update(
         or (effective_date and effective_date != passport.get("doc_date"))
     )
     if should_relocate:
-        cur_arch = resolve_path(passport["archive_path"], cfg.root_dir)
-        if cur_arch.exists():
+        cur_arch = _safe_contained_path(passport.get("archive_path"), cfg, cfg.archive_dir)
+        if cur_arch is not None and cur_arch.exists():
             base_name = passport.get("original_filename") or passport["filename"]
             target_name = (
                 build_canonical_filename(
@@ -1923,9 +1970,10 @@ def update_page_markdown(
     )
     if res.get("ok"):
         md_rel = str(passport.get("md_path") or "")
-        abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
-        passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
-        write_protected_text(abs_md, res["full_markdown"], encrypt=cfg.encrypt_vault, passphrase=passphrase)
+        abs_md = _safe_contained_path(md_rel, cfg, cfg.parsed_dir, fallback_name=f"{doc_id}.md", check_enc_symlink=True)
+        if abs_md is not None:
+            passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+            write_protected_text(abs_md, res["full_markdown"], encrypt=cfg.encrypt_vault, passphrase=passphrase)
         _cleanup_old_temp_vlm_images(doc_id=doc_id, page_num=page_num)
         _seal_vault_if_needed(cfg, tool_name="update_page_markdown")
     log_event(cfg.logs_dir, "mcp", "update_page_markdown", {"doc_id": doc_id[:12], "page_num": page_num, "ok": res.get("ok")})

@@ -7,7 +7,7 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from . import obsidian_export
 from .crypto_vault import is_manually_locked
@@ -15,14 +15,17 @@ from .runtime import get_model_manager
 from .vault_ipc import register_ipc_event_listener
 
 
-def _enqueue_drop_oldest(queue: asyncio.Queue[str], frame: str) -> None:
+_EventItem = tuple[str, dict[str, Any], str]
+
+
+def _enqueue_drop_oldest(queue: asyncio.Queue[_EventItem], item: _EventItem) -> None:
     if queue.full():
         try:
             queue.get_nowait()
         except asyncio.QueueEmpty:
             pass
     try:
-        queue.put_nowait(frame)
+        queue.put_nowait(item)
     except asyncio.QueueFull:
         pass
 
@@ -32,7 +35,7 @@ class EventBus:
 
     def __init__(self, *, max_queue_size: int = 128, keepalive_sec: float = 20.0) -> None:
         self._lock = threading.Lock()
-        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]] = []
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[_EventItem]]] = []
         self._max_queue_size = max(1, int(max_queue_size))
         self._keepalive_sec = float(keepalive_sec)
 
@@ -47,16 +50,21 @@ class EventBus:
     def has_clients(self) -> bool:
         return self.subscriber_count() > 0
 
-    async def subscribe(self) -> AsyncIterator[str]:
+    async def subscribe(
+        self,
+        event_filter: Callable[[str, dict[str, Any]], bool] | None = None,
+    ) -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self._max_queue_size)
+        queue: asyncio.Queue[_EventItem] = asyncio.Queue(maxsize=self._max_queue_size)
         sub = (loop, queue)
         with self._lock:
             self._subscribers.append(sub)
         try:
             while True:
                 try:
-                    frame = await asyncio.wait_for(queue.get(), timeout=self._keepalive_sec)
+                    event_type, data, frame = await asyncio.wait_for(queue.get(), timeout=self._keepalive_sec)
+                    if event_filter is not None and not event_filter(event_type, data):
+                        continue
                     yield frame
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
@@ -74,20 +82,23 @@ class EventBus:
             separators=(",", ":"),
             default=str,
         )
+        parsed = json.loads(payload_json)
+        data_copy: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
         frame = f"event: {event_type}\ndata: {payload_json}\n\n"
+        item: _EventItem = (event_type, data_copy, frame)
         with self._lock:
             self._prune_closed_locked()
             subs = list(self._subscribers)
 
         delivered = 0
-        stale: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]] = []
+        stale: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[_EventItem]]] = []
         for sub in subs:
             loop, queue = sub
             if loop.is_closed():
                 stale.append(sub)
                 continue
             try:
-                loop.call_soon_threadsafe(_enqueue_drop_oldest, queue, frame)
+                loop.call_soon_threadsafe(_enqueue_drop_oldest, queue, item)
                 delivered += 1
             except RuntimeError:
                 stale.append(sub)

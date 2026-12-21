@@ -113,9 +113,53 @@ const CLIENT_LABELS: Record<string, string> = {
   cursor: 'Cursor',
   windsurf: 'Windsurf',
   codex: 'Codex CLI',
+  vscode: 'VS Code',
   'claude-desktop': 'Claude Desktop',
   'claude-code': 'Claude Code',
 };
+
+const ONNX_PROVIDER_LABELS: Record<string, string> = {
+  CPUExecutionProvider: 'CPU',
+  CUDAExecutionProvider: 'CUDA',
+  DmlExecutionProvider: 'DirectML',
+  ROCMExecutionProvider: 'ROCm',
+  OpenVINOExecutionProvider: 'OpenVINO',
+};
+
+function formatProviderLabel(raw?: string): string {
+  if (!raw) return '';
+  return ONNX_PROVIDER_LABELS[raw] || raw;
+}
+
+function formatPressureLevel(level: string | undefined, t: ReturnType<typeof useI18n>['t']): string {
+  switch ((level || 'normal').toLowerCase()) {
+    case 'normal':
+      return t('pressureNormal');
+    case 'elevated':
+      return t('pressureElevated');
+    case 'high':
+      return t('pressureHigh');
+    case 'critical':
+      return t('pressureCritical');
+    default:
+      return level || t('pressureNormal');
+  }
+}
+
+function formatCalibrationSkipReason(reason: string | undefined, t: ReturnType<typeof useI18n>['t']): string {
+  switch (reason) {
+    case 'embedder_not_cached':
+      return t('hardwareCalReasonNotCached');
+    case 'no_candidates':
+      return t('hardwareCalReasonNoCandidates');
+    case 'silent_cpu_fallback':
+      return t('hardwareCalReasonSilentCpu');
+    case 'fastembed_missing':
+      return t('hardwareCalSkippedFallback');
+    default:
+      return reason || t('hardwareCalSkippedFallback');
+  }
+}
 
 export function SystemMcpView({
   status,
@@ -334,7 +378,7 @@ export function SystemMcpView({
           'ok',
         );
       } else {
-        notify(res.calibration?.reason || 'Calibration skipped', 'err');
+        notify(formatCalibrationSkipReason(res.calibration?.reason, t), 'err');
       }
       await onRefresh();
     } catch (err) {
@@ -560,6 +604,7 @@ export function SystemMcpView({
     <div className="space-y-4">
       {doctor?.cloud_sync_warning && (
         <div
+          role="alert"
           className="rounded-xl border p-3.5 text-xs font-medium"
           style={{ background: 'var(--danger-bg)', borderColor: 'var(--border)', color: 'var(--danger)' }}
         >
@@ -569,6 +614,7 @@ export function SystemMcpView({
 
       {updateInfo?.restart_required && (
         <div
+          role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3.5 text-xs font-medium"
           style={{ background: 'var(--warn-bg)', borderColor: 'var(--border)', color: 'var(--warn)' }}
         >
@@ -1078,12 +1124,13 @@ export function SystemMcpView({
                   <div className="flex shrink-0 items-center gap-2">
                     <input
                       type="checkbox"
+                      aria-label={wf.path}
                       checked={wf.enabled}
                       disabled={busy}
                       onChange={() =>
                         void handleAction(
                           () => apiPatch(`/api/watched-folders/${encodeURIComponent(wf.id)}`, { enabled: !wf.enabled }),
-                          t('metadataSavedOk'),
+                          t('watchedUpdatedOk'),
                         )
                       }
                     />
@@ -1339,7 +1386,7 @@ export function SystemMcpView({
           {hwInfo && (
             <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-sm font-semibold">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
                   <Cpu className="h-4 w-4" style={{ color: 'var(--accent)' }} />
                   <span>{t('hardwareSectionTitle')}</span>
                   <span
@@ -1352,6 +1399,7 @@ export function SystemMcpView({
                     {hwInfo.guard_status.gpu_circuit_open ? t('hardwareGpuFallbackActive') : t('hardwareGuardsOk')}
                   </span>
                   <span
+                    aria-live="polite"
                     className="rounded px-1.5 py-0.5 text-[10px] font-medium"
                     style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
                   >
@@ -1361,7 +1409,7 @@ export function SystemMcpView({
                       const effectiveCap = Math.min(dynLim > 0 ? dynLim : rawMax, rawMax);
                       const activeSlots = Math.max(0, Number(hwInfo.guard_status.active_ingest_slots ?? 0));
                       return t('hardwareLivePressure', {
-                        level: hwInfo.guard_status.pressure_level || 'normal',
+                        level: formatPressureLevel(hwInfo.guard_status.pressure_level, t),
                         slots: activeSlots,
                         max: effectiveCap,
                       });
@@ -1410,6 +1458,7 @@ export function SystemMcpView({
                   </label>
                   <button
                     type="button"
+                    aria-busy={calibrating || Boolean(hwInfo?.calibration_running)}
                     disabled={
                       busy ||
                       calibrating ||
@@ -1422,7 +1471,7 @@ export function SystemMcpView({
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
                   >
                     <Gauge className="h-3.5 w-3.5" />
-                    <span>{calibrating ? t('hardwareCalibrating') : t('hardwareCalibrateBtn')}</span>
+                    <span>{calibrating || hwInfo?.calibration_running ? t('hardwareCalibrating') : t('hardwareCalibrateBtn')}</span>
                   </button>
                 </div>
               </div>
@@ -1442,8 +1491,15 @@ export function SystemMcpView({
                   <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                     GPU / Provider
                   </div>
-                  <div className="mt-0.5 truncate font-medium" title={hwInfo.hardware.gpu_name || hwInfo.compute_plan.onnx_provider_name}>
-                    {hwInfo.compute_plan.active_device.toUpperCase()} · {hwInfo.compute_plan.onnx_provider_name}
+                  <div
+                    className="mt-0.5 truncate font-medium"
+                    title={
+                      hwInfo.hardware.gpu_name
+                        ? `${hwInfo.hardware.gpu_name} (${hwInfo.compute_plan.onnx_provider_name})`
+                        : hwInfo.compute_plan.onnx_provider_name
+                    }
+                  >
+                    {hwInfo.compute_plan.active_device.toUpperCase()} · {formatProviderLabel(hwInfo.compute_plan.onnx_provider_name)}
                     {hwInfo.hardware.vram_total_mb > 0 ? ` (${hwInfo.hardware.vram_total_mb} MB)` : ''}
                   </div>
                 </div>
@@ -1467,18 +1523,27 @@ export function SystemMcpView({
                 </div>
               </div>
 
-              {hwInfo.calibration?.ok && (
-                <div className="mt-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {t('hardwareCalibrationSummary', {
-                    provider: hwInfo.calibration.best_provider || hwInfo.compute_plan.onnx_provider_name,
-                    threads: hwInfo.calibration.best_onnx_threads ?? hwInfo.compute_plan.onnx_threads,
-                    tps: Number(hwInfo.calibration.throughput_texts_per_sec ?? 0).toFixed(1),
-                  })}
-                </div>
-              )}
+              {hwInfo.calibration?.ok && (() => {
+                const rawProvider = hwInfo.calibration.best_provider || hwInfo.compute_plan.onnx_provider_name;
+                return (
+                  <div
+                    aria-live="polite"
+                    className="mt-2 text-[11px]"
+                    style={{ color: 'var(--text-muted)' }}
+                    title={rawProvider}
+                  >
+                    {t('hardwareCalibrationSummary', {
+                      provider: formatProviderLabel(rawProvider),
+                      threads: hwInfo.calibration.best_onnx_threads ?? hwInfo.compute_plan.onnx_threads,
+                      tps: Number(hwInfo.calibration.throughput_texts_per_sec ?? 0).toFixed(1),
+                    })}
+                  </div>
+                );
+              })()}
 
               {hwInfo.hardware.gpu_detected_without_runtime && (
                 <div
+                  role="alert"
                   className="mt-2.5 rounded-md p-2 text-[11px]"
                   style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
                 >
@@ -1552,7 +1617,7 @@ export function SystemMcpView({
                     OS: {doctor.platform} ({doctor.machine}) · Python: <code>{doctor.python_bin}</code>
                   </div>
                   {doctor.missing.length > 0 && (
-                    <div className="rounded-md p-2" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
+                    <div role="alert" className="rounded-md p-2" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
                       {doctor.missing.join(' | ')}
                     </div>
                   )}
@@ -1818,7 +1883,14 @@ export function SystemMcpView({
                     {t('upgradeCancelJobBtn')}
                   </button>
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: 'var(--surface-alt)' }}>
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(1, activeUpgradeJob.total)}
+                  aria-valuenow={activeUpgradeJob.current}
+                  className="h-1.5 w-full overflow-hidden rounded-full"
+                  style={{ background: 'var(--surface-alt)' }}
+                >
                   <div
                     className="h-full transition-all"
                     style={{ width: `${upgradeProgressPct}%`, background: 'var(--accent)' }}
@@ -1877,6 +1949,8 @@ export function SystemMcpView({
               <button
                 type="button"
                 disabled={busy}
+                aria-label={t('logsHeader')}
+                title={t('logsHeader')}
                 onClick={() => void loadAll()}
                 className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium"
                 style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
@@ -1973,7 +2047,7 @@ export function SystemMcpView({
             <span>{t('vaultRememberKeyring')}</span>
           </label>
           {rekeyErr && (
-            <div className="rounded-lg px-3 py-2 font-medium" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
+            <div role="alert" className="rounded-lg px-3 py-2 font-medium" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
               {rekeyErr}
             </div>
           )}

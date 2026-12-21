@@ -638,6 +638,10 @@ export function App() {
                 )}
                 {activeJobs.length > 0 && (
                   <span
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={Math.max(1, activeJobs[0].total)}
+                    aria-valuenow={activeJobs[0].current}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
                     style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                     title={activeJobs[0].label || activeJobs[0].kind}
@@ -730,6 +734,7 @@ export function App() {
               onClick={() => openUploadWithItems([])}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
               style={{ background: 'var(--accent-solid)' }}
+              aria-label={t('uploadBtn')}
               title={t('uploadBtnTitle')}
             >
               <Upload className="h-3.5 w-3.5" />
@@ -742,6 +747,7 @@ export function App() {
               onClick={() => void handleScanInbox()}
               className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+              aria-label={`${t('inboxBtnTitle')}${status?.pending_inbox_files ? ` (${status.pending_inbox_files})` : ''}`}
               title={t('inboxBtnTitle')}
             >
               <FolderSync className="h-3.5 w-3.5" />
@@ -804,7 +810,7 @@ export function App() {
 
       {restartRequired && !restarting && (
         <div
-          role="status"
+          role="alert"
           className="border-b px-4 py-2 text-xs"
           style={{ background: 'var(--warn-bg)', borderColor: 'var(--border)', color: 'var(--warn)' }}
         >
@@ -1102,7 +1108,7 @@ export function App() {
       {/* Toast Notification */}
       {toast && (
         <div
-          role="status"
+          role={toast.kind === 'err' ? 'alert' : 'status'}
           className="fixed right-4 bottom-4 z-50 max-w-sm rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg"
           style={{
             background:

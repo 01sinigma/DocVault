@@ -646,14 +646,35 @@ def _req_locale(request: Request | None = None, cfg: HarnessConfig | None = None
     return resolve_locale(preferred=q_lang, accept_language=acc, cfg=cfg)
 
 
+def _safe_parsed_path(cfg: HarnessConfig, raw_path: Any, fallback_name: str = "") -> Path | None:
+    raw = str(raw_path or "").strip()
+    if raw:
+        cand = resolve_path(raw, cfg.root_dir)
+    elif fallback_name:
+        cand = cfg.parsed_dir / fallback_name
+    else:
+        return None
+    if cand.is_symlink() or cand.with_name(cand.name + ".enc").is_symlink():
+        return None
+    try:
+        parsed_root = cfg.parsed_dir.resolve()
+        resolved = cand.resolve()
+    except OSError:
+        return None
+    if resolved == parsed_root or not resolved.is_relative_to(parsed_root):
+        return None
+    return resolved
+
+
 def _read_doc_markdown_text(cfg: HarnessConfig, db: HarnessDB, passport: dict[str, Any]) -> str:
     md_rel = str(passport.get("md_path") or "")
-    abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{passport['doc_id']}.md")
-    passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
-    try:
-        return read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
-    except FileNotFoundError:
-        pass
+    abs_md = _safe_parsed_path(cfg, md_rel, f"{passport['doc_id']}.md")
+    if abs_md is not None:
+        passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+        try:
+            return read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
+        except FileNotFoundError:
+            pass
     pages = db.read_pages(passport["doc_id"], start_page=1, end_page=max(1, int(passport.get("page_count") or 100)))
     return "\n\n".join(f"<!-- Page {p['page_num']} -->\n{p['text']}" for p in pages)
 
@@ -668,10 +689,32 @@ def api_health() -> dict[str, Any]:
     return {"ok": True, "pid": os.getpid()}
 
 
+def _is_vault_locked_fail_closed() -> bool:
+    try:
+        cfg = _load_cfg()
+        if getattr(cfg, "encrypt_vault", False):
+            return bool(is_manually_locked(cfg) or not cfg.resolve_master_key())
+        return False
+    except Exception:
+        return True
+
+
+def _sse_event_allowed(event_type: str, data: dict[str, Any]) -> bool:
+    if not _is_vault_locked_fail_closed():
+        return True
+    if event_type == "vault_locked":
+        return True
+    if event_type == "state_changed" and isinstance(data, dict) and (
+        data.get("reason") == "vault_unlocked" or data.get("kind") == "system_restarting"
+    ):
+        return True
+    return False
+
+
 @app.get("/api/events/stream")
 async def api_events_stream() -> StreamingResponse:
     return StreamingResponse(
-        event_bus.subscribe(),
+        event_bus.subscribe(event_filter=_sse_event_allowed),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1193,7 +1236,17 @@ async def api_upload(
             shutil.rmtree(clean_staging, ignore_errors=True)
 
     if async_mode:
-        job_id = job_manager.submit("upload", _run_ingest, total=1, label=safe_name)
+        try:
+            job_id = job_manager.submit(
+                "upload",
+                _run_ingest,
+                total=1,
+                label=safe_name,
+                on_cancel=lambda: shutil.rmtree(clean_staging, ignore_errors=True),
+            )
+        except Exception:
+            shutil.rmtree(clean_staging, ignore_errors=True)
+            raise
         return JSONResponse({"ok": True, "queued": True, "job_id": job_id, "filename": safe_name}, status_code=202)
 
     res = await anyio.to_thread.run_sync(_run_ingest, None)
@@ -1767,7 +1820,10 @@ def api_documents_download_zip(req: DownloadZipRequest) -> StreamingResponse:
         missing_md_ids: list[str] = []
         for d in docs:
             md_rel = str(d.get("md_path") or "")
-            abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{d['doc_id']}.md")
+            abs_md = _safe_parsed_path(cfg, md_rel, f"{d['doc_id']}.md")
+            if abs_md is None:
+                missing_md_ids.append(d["doc_id"])
+                continue
             try:
                 md_texts[d["doc_id"]] = read_protected_text(abs_md, encrypt=cfg.encrypt_vault, passphrase=passphrase)
             except FileNotFoundError:
@@ -1837,8 +1893,15 @@ def _apply_ui_metadata_update(
         target_topic = cfg.ensure_topic_registered(req.topic)
         db.ensure_folder(target_topic, created_by="web_ui_user")
         if target_topic != passport["topic"]:
-            cur_arch = resolve_path(passport["archive_path"], cfg.root_dir)
-            if cur_arch.exists():
+            raw_arch = str(passport.get("archive_path") or "").strip()
+            cur_arch = resolve_path(raw_arch, cfg.root_dir) if raw_arch else None
+            archive_root = cfg.archive_dir.resolve()
+            if (
+                cur_arch is not None
+                and not cur_arch.is_symlink()
+                and cur_arch.resolve().is_relative_to(archive_root)
+                and cur_arch.exists()
+            ):
                 base_name = passport.get("original_filename") or passport["filename"]
                 t_name = build_canonical_filename(
                     base_name,
@@ -1982,7 +2045,7 @@ def api_document_markdown(doc_id: str) -> dict[str, Any]:
     if not passport:
         raise HTTPException(status_code=404, detail="Document not found")
     md_rel = str(passport.get("md_path") or "")
-    abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
+    abs_md = _safe_parsed_path(cfg, md_rel, f"{doc_id}.md")
     full_md = _read_doc_markdown_text(cfg, db, passport)
     pages = db.read_pages(doc_id, 1, max(1, int(passport.get("page_count") or 100)))
     for p in pages:
@@ -1991,8 +2054,8 @@ def api_document_markdown(doc_id: str) -> dict[str, Any]:
     return {
         "doc_id": doc_id,
         "filename": passport["filename"],
-        "md_path": md_rel,
-        "abs_md_path": str(abs_md),
+        "md_path": md_rel if abs_md is not None else "",
+        "abs_md_path": str(abs_md) if abs_md is not None else "",
         "full_markdown": full_md,
         "pages": pages,
     }
@@ -2030,21 +2093,26 @@ def api_update_page_markdown(doc_id: str, page_num: int, req: PageMarkdownUpdate
     )
     if res.get("ok"):
         md_rel = str(passport.get("md_path") or "")
-        abs_md = resolve_path(md_rel, cfg.root_dir) if md_rel else (cfg.parsed_dir / f"{doc_id}.md")
-        passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
-        write_protected_text(abs_md, res["full_markdown"], encrypt=cfg.encrypt_vault, passphrase=passphrase)
+        abs_md = _safe_parsed_path(cfg, md_rel, f"{doc_id}.md")
+        if abs_md is not None:
+            passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+            write_protected_text(abs_md, res["full_markdown"], encrypt=cfg.encrypt_vault, passphrase=passphrase)
         event_bus.publish_sync("state_changed", {"kind": "page_markdown", "doc_id": doc_id, "page_num": page_num})
     return res
 
 
 def _serve_protected_png(request: Request, cfg: HarnessConfig, abs_path: Path) -> Response:
-    root_resolved = cfg.root_dir.resolve()
+    parsed_root = cfg.parsed_dir.resolve()
     enc_path = abs_path.with_name(abs_path.name + ".enc")
-    if abs_path.is_relative_to(root_resolved) and abs_path.is_file():
-        return _etag_response_for_file(request, abs_path, "image/png")
-    if enc_path.is_relative_to(root_resolved) and enc_path.is_file():
+    if abs_path.is_symlink() or enc_path.is_symlink():
+        raise HTTPException(status_code=404, detail="Screenshot file missing")
+    resolved = abs_path.resolve()
+    enc_resolved = enc_path.resolve()
+    if resolved != parsed_root and resolved.is_relative_to(parsed_root) and resolved.is_file():
+        return _etag_response_for_file(request, resolved, "image/png")
+    if enc_resolved != parsed_root and enc_resolved.is_relative_to(parsed_root) and enc_resolved.is_file():
         passphrase = cfg.resolve_master_key()
-        data = read_protected_bytes(abs_path, encrypt=True, passphrase=passphrase, kind="parsed_png")
+        data = read_protected_bytes(resolved, encrypt=True, passphrase=passphrase, kind="parsed_png")
         return _etag_response_for_bytes(request, data, "image/png")
     raise HTTPException(status_code=404, detail="Screenshot file missing")
 
@@ -2057,7 +2125,9 @@ def api_page_screenshot(doc_id: str, page_num: int, request: Request) -> Respons
     rel = db.get_page_screenshot(doc_id, page_num)
     if not rel:
         raise HTTPException(status_code=404, detail="Screenshot not found")
-    abs_path = resolve_path(rel, cfg.root_dir).resolve()
+    abs_path = _safe_parsed_path(cfg, rel)
+    if abs_path is None:
+        raise HTTPException(status_code=404, detail="Screenshot not found")
     return _serve_protected_png(request, cfg, abs_path)
 
 
@@ -2071,13 +2141,16 @@ def api_page_render(doc_id: str, page_num: int, request: Request) -> Response:
         raise HTTPException(status_code=404, detail="Document not found")
     rel = db.get_page_screenshot(doc_id, page_num)
     if rel:
-        existing_abs = resolve_path(rel, cfg.root_dir).resolve()
-        try:
-            return _serve_protected_png(request, cfg, existing_abs)
-        except HTTPException:
-            pass
+        existing_abs = _safe_parsed_path(cfg, rel)
+        if existing_abs is not None:
+            try:
+                return _serve_protected_png(request, cfg, existing_abs)
+            except HTTPException:
+                pass
 
-    shot_path = (cfg.parsed_dir / f"{doc_id}_p{int(page_num)}.png").resolve()
+    shot_path = _safe_parsed_path(cfg, "", f"{doc_id}_p{int(page_num)}.png")
+    if shot_path is None:
+        raise HTTPException(status_code=400, detail="Invalid document ID")
     try:
         return _serve_protected_png(request, cfg, shot_path)
     except HTTPException:
@@ -3025,7 +3098,7 @@ def api_system_diagnostics_bundle() -> dict[str, Any]:
         ),
         "recent_logs": read_recent_logs(cfg.logs_dir, limit=40, log_name="harness.log"),
     }
-    return sanitize_diagnostics_payload(bundle, max_list_items=100)
+    return sanitize_diagnostics_payload(bundle, max_list_items=100, redact_filenames=True)
 
 
 @app.post("/api/system/restart")

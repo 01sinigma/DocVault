@@ -53,7 +53,21 @@ check_py() {
   "$py_cmd" -c "import sqlite3, sys; c = sqlite3.connect(':memory:'); ok = sys.version_info >= (3, 11) and hasattr(c, 'enable_load_extension'); c.close(); raise SystemExit(0 if ok else 1)" 2>/dev/null
 }
 
-if command -v uv >/dev/null 2>&1; then
+if [ "$OFFLINE_MODE" -eq 1 ]; then
+  if [ ! -x "$VENV_DIR/bin/python" ]; then
+    echo "Offline mode requires an existing virtual environment at $VENV_DIR." >&2
+    exit 1
+  fi
+  if ! check_py "$VENV_DIR/bin/python"; then
+    echo "Python 3.11+ with sqlite3.Connection.enable_load_extension support is required in $VENV_DIR." >&2
+    exit 1
+  fi
+  if ! "$VENV_DIR/bin/python" -c "import src" >/dev/null 2>&1; then
+    echo "Offline mode: package 'src' cannot be imported in $VENV_DIR. Run ./install.sh online first." >&2
+    exit 1
+  fi
+  echo "[offline] Using existing environment at $VENV_DIR; skipping package installs."
+elif command -v uv >/dev/null 2>&1; then
   if [ ! -x "$VENV_DIR/bin/python" ]; then
     uv venv "$VENV_DIR" --python 3.11 || uv venv "$VENV_DIR" --python 3.12 || uv venv "$VENV_DIR" --python ">=3.11" || uv venv "$VENV_DIR"
   fi
@@ -85,7 +99,7 @@ else
   "$VENV_DIR/bin/python" -m pip install -e "$INSTALL_SPEC"
 fi
 
-if [ ! -f "$ROOT_DIR/frontend/dist/index.html" ] && [ -f "$ROOT_DIR/frontend/package.json" ] && command -v npm >/dev/null 2>&1; then
+if [ "$OFFLINE_MODE" -eq 0 ] && [ ! -f "$ROOT_DIR/frontend/dist/index.html" ] && [ -f "$ROOT_DIR/frontend/package.json" ] && command -v npm >/dev/null 2>&1; then
   echo "[UI] Building React frontend..."
   (cd "$ROOT_DIR/frontend" && npm install && npm run build)
 fi

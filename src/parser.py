@@ -12,12 +12,17 @@ import math
 import os
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, is_dataclass
 from email import policy
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import re._parser as _re_parser
+except ImportError:  # pragma: no cover - Python <3.11 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 
 import yaml
 
@@ -131,6 +136,10 @@ def get_parse_version_for_ext(ext_or_name: str) -> int:
 VISUAL_OCR_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp"}
 _MAX_SHEET_ROWS = 5000
 _MAX_SHEET_COLS = 100
+_MAX_EMAIL_ATTACHMENTS = 50
+_MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_MAX_EMAIL_TOTAL_ATTACHMENT_BYTES = 100 * 1024 * 1024
+_PAGE_SPLIT_RE = re.compile(r"\n---\s*Page\s+\d+\s*---\n|\f")
 
 # Deterministic regex patterns for exact extraction (zero LLM hallucination)
 PHONE_RE = re.compile(
@@ -853,10 +862,385 @@ DEFAULT_TAG_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+_CAT_MAP: dict[Any, str] = {
+    _re_parser.CATEGORY_DIGIT: "d",
+    _re_parser.CATEGORY_NOT_DIGIT: "D",
+    _re_parser.CATEGORY_WORD: "w",
+    _re_parser.CATEGORY_NOT_WORD: "W",
+    _re_parser.CATEGORY_SPACE: "s",
+    _re_parser.CATEGORY_NOT_SPACE: "S",
+}
+_CAT_RE: dict[str, re.Pattern[str]] = {k: re.compile(rf"\{k}") for k in "dwsDWS"}
+_CAT_DISJOINT_PAIRS = frozenset(
+    {
+        ("d", "D"), ("D", "d"),
+        ("w", "W"), ("W", "w"),
+        ("s", "S"), ("S", "s"),
+        ("d", "s"), ("s", "d"),
+        ("w", "s"), ("s", "w"),
+        ("d", "W"), ("W", "d"),
+    }
+)
+_CAT_COVERS = frozenset(
+    {
+        ("d", "d"), ("d", "w"), ("d", "S"),
+        ("w", "w"), ("w", "S"),
+        ("s", "s"), ("s", "D"), ("s", "W"),
+        ("D", "D"), ("W", "W"), ("S", "S"),
+    }
+)
+
+
+@dataclass(frozen=True)
+class _CharSet:
+    is_any: bool = False
+    negated: bool = False
+    intervals: tuple[tuple[int, int], ...] = ()
+    cats: frozenset[str] = frozenset()
+
+
+def _merge_intervals(ranges: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    if not ranges:
+        return ()
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _fold_range(lo: int, hi: int) -> list[tuple[int, int]]:
+    if hi - lo > 256:
+        return [(lo, hi)]
+    out: list[tuple[int, int]] = [(lo, hi)]
+    for cp in range(lo, hi + 1):
+        ch = chr(cp)
+        lc = ch.lower()
+        if len(lc) == 1 and ord(lc) != cp:
+            out.append((ord(lc), ord(lc)))
+        uc = ch.upper()
+        if len(uc) == 1 and ord(uc) != cp:
+            out.append((ord(uc), ord(uc)))
+    return out
+
+
+def _intervals_intersect(a: tuple[tuple[int, int], ...], b: tuple[tuple[int, int], ...]) -> bool:
+    i = j = 0
+    while i < len(a) and j < len(b):
+        if a[i][1] < b[j][0]:
+            i += 1
+        elif b[j][1] < a[i][0]:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def _intervals_subtract(
+    src: tuple[tuple[int, int], ...],
+    excl: tuple[tuple[int, int], ...],
+) -> list[tuple[int, int]]:
+    if not src or not excl:
+        return list(src)
+    out: list[tuple[int, int]] = []
+    j = 0
+    for lo, hi in src:
+        cur = lo
+        while j < len(excl) and excl[j][1] < cur:
+            j += 1
+        k = j
+        while k < len(excl) and excl[k][0] <= hi:
+            ex_lo, ex_hi = excl[k]
+            if ex_lo > cur:
+                out.append((cur, ex_lo - 1))
+            if ex_hi >= hi:
+                cur = hi + 1
+                break
+            cur = ex_hi + 1
+            k += 1
+        if cur <= hi:
+            out.append((cur, hi))
+    return out
+
+
+def _interval_matches_cat(intervals: tuple[tuple[int, int], ...], cat: str) -> bool:
+    cre = _CAT_RE[cat]
+    for lo, hi in intervals:
+        if hi - lo > 512:
+            return True
+        for cp in range(lo, hi + 1):
+            if cre.match(chr(cp)):
+                return True
+    return False
+
+
+def _charset_overlaps(a: _CharSet, b: _CharSet) -> bool:
+    if a.is_any or b.is_any:
+        return True
+    if a.negated and b.negated:
+        return True
+    if a.negated or b.negated:
+        neg, pos = (a, b) if a.negated else (b, a)
+        for pc in pos.cats:
+            if not any((pc, nc) in _CAT_COVERS for nc in neg.cats):
+                return True
+        rem = _intervals_subtract(pos.intervals, neg.intervals)
+        if not rem:
+            return False
+        if not neg.cats:
+            return True
+        for lo, hi in rem:
+            if hi - lo > 512:
+                return True
+            for cp in range(lo, hi + 1):
+                ch = chr(cp)
+                if not any(_CAT_RE[nc].match(ch) for nc in neg.cats):
+                    return True
+        return False
+    if _intervals_intersect(a.intervals, b.intervals):
+        return True
+    for ca in a.cats:
+        for cb in b.cats:
+            if (ca, cb) not in _CAT_DISJOINT_PAIRS:
+                return True
+    if any(_interval_matches_cat(a.intervals, cb) for cb in b.cats):
+        return True
+    if any(_interval_matches_cat(b.intervals, ca) for ca in a.cats):
+        return True
+    return False
+
+
+def _strip_group_prefix(body: str) -> str:
+    if body.startswith(("?:", "?>", "?=", "?!", "?<=", "?<!")):
+        if body.startswith(("?<=", "?<!")):
+            return body[3:]
+        return body[2:]
+    if body.startswith("?P<"):
+        end_gt = body.find(">")
+        if end_gt != -1:
+            return body[end_gt + 1 :]
+    m_flag = re.match(r"^\?[aiLmsux]+(?:-[imsx]+)?:", body)
+    if m_flag:
+        return body[len(m_flag.group(0)) :]
+    return body
+
+
+def _split_top_level_alternations(body: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_class = False
+    class_start = -1
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]" and i > class_start and not (i == class_start + 1 and body[class_start] == "^"):
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            class_start = i + 1
+            i += 1
+            continue
+        if ch == "(":
+            if body.startswith("(?#", i):
+                end_c = body.find(")", i + 3)
+                if end_c != -1:
+                    i = end_c + 1
+                    continue
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == "|" and depth == 0:
+            parts.append(body[start:i])
+            start = i + 1
+        i += 1
+    parts.append(body[start:])
+    return parts
+
+
+def _node_to_charset(op: Any, av: Any) -> _CharSet | None:
+    if op == _re_parser.ANY:
+        return _CharSet(is_any=True)
+    if op == _re_parser.LITERAL:
+        return _CharSet(intervals=_merge_intervals(_fold_range(av, av)))
+    if op == _re_parser.NOT_LITERAL:
+        return _CharSet(negated=True, intervals=_merge_intervals(_fold_range(av, av)))
+    if op == _re_parser.IN:
+        negated = False
+        ranges: list[tuple[int, int]] = []
+        cats: set[str] = set()
+        for sub_op, sub_av in av:
+            if sub_op == _re_parser.NEGATE:
+                negated = True
+            elif sub_op == _re_parser.LITERAL:
+                ranges.extend(_fold_range(sub_av, sub_av))
+            elif sub_op == _re_parser.RANGE:
+                ranges.extend(_fold_range(sub_av[0], sub_av[1]))
+            elif sub_op == _re_parser.CATEGORY:
+                mapped = _CAT_MAP.get(sub_av)
+                if mapped is None:
+                    return _CharSet(is_any=True)
+                cats.add(mapped)
+        return _CharSet(negated=negated, intervals=_merge_intervals(ranges), cats=frozenset(cats))
+    return None
+
+
+def _ast_prefixes(subpattern: Any, max_len: int = 8, max_paths: int = 16) -> list[tuple[_CharSet, ...]] | None:
+    paths: list[tuple[_CharSet, ...]] = [()]
+    for op, av in subpattern:
+        if op in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
+            continue
+        if op == _re_parser.SUBPATTERN:
+            inner = _ast_prefixes(av[3], max_len=max_len, max_paths=max_paths)
+            if inner is None:
+                return None
+            next_paths = [(p + s)[:max_len] for p in paths for s in inner]
+        elif op == _re_parser.BRANCH:
+            next_paths = []
+            for alt in av[1]:
+                inner = _ast_prefixes(alt, max_len=max_len, max_paths=max_paths)
+                if inner is None:
+                    return None
+                next_paths.extend((p + s)[:max_len] for p in paths for s in inner)
+        elif op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            lo, hi, inner_pat = av
+            inner = _ast_prefixes(inner_pat, max_len=max_len, max_paths=max_paths)
+            if inner is None:
+                return None
+            next_paths = list(paths) if lo == 0 else []
+            cur_reps = list(paths) if lo > 0 else list(paths)
+            if lo > 0:
+                for _ in range(min(lo, max_len)):
+                    cur_reps = [(p + s)[:max_len] for p in cur_reps for s in inner]
+                    if len(cur_reps) > max_paths:
+                        return None
+                next_paths = cur_reps
+            else:
+                one_reps = [(p + s)[:max_len] for p in paths for s in inner]
+                next_paths.extend(one_reps)
+            if hi != lo and len(next_paths) > max_paths:
+                return None
+        elif op == _re_parser.GROUPREF:
+            return None
+        else:
+            cs = _node_to_charset(op, av)
+            if cs is None:
+                return None
+            next_paths = [(p + (cs,))[:max_len] for p in paths]
+        if len(next_paths) > max_paths:
+            return None
+        paths = next_paths
+        if all(len(p) >= max_len for p in paths):
+            break
+    return paths
+
+
+def _prefixes_overlap(a: tuple[_CharSet, ...], b: tuple[_CharSet, ...]) -> bool:
+    for idx in range(min(len(a), len(b))):
+        if not _charset_overlaps(a[idx], b[idx]):
+            return False
+    return True
+
+
+def _has_overlapping_quantified_alternation(group_body: str) -> bool:
+    body = _strip_group_prefix(group_body)
+    branches = _split_top_level_alternations(body)
+    unwrap_depth = 0
+    while len(branches) == 1 and unwrap_depth < 8:
+        cand = branches[0].strip()
+        if not (cand.startswith("(") and cand.endswith(")")):
+            return False
+        inner_depth = 0
+        in_class = False
+        class_start = -1
+        wraps_whole = True
+        idx = 0
+        while idx < len(cand):
+            ch = cand[idx]
+            if ch == "\\":
+                idx += 2
+                continue
+            if in_class:
+                if ch == "]" and idx > class_start and not (idx == class_start + 1 and cand[class_start] == "^"):
+                    in_class = False
+                idx += 1
+                continue
+            if ch == "[":
+                in_class = True
+                class_start = idx + 1
+                idx += 1
+                continue
+            if ch == "(":
+                if cand.startswith("(?#", idx):
+                    end_c = cand.find(")", idx + 3)
+                    if end_c != -1:
+                        idx = end_c + 1
+                        continue
+                inner_depth += 1
+            elif ch == ")":
+                inner_depth -= 1
+                if inner_depth == 0 and idx != len(cand) - 1:
+                    wraps_whole = False
+                    break
+            idx += 1
+        if not wraps_whole:
+            return False
+        body = _strip_group_prefix(cand[1:-1])
+        branches = _split_top_level_alternations(body)
+        unwrap_depth += 1
+    if len(branches) < 2:
+        return False
+
+    branch_prefix_sets: list[list[tuple[_CharSet, ...]]] = []
+    for br in branches:
+        try:
+            ast = _re_parser.parse(br, re.IGNORECASE)
+        except re.error:
+            return True
+        prefixes = _ast_prefixes(ast)
+        if prefixes is None or any(len(p) == 0 for p in prefixes):
+            return True
+        branch_prefix_sets.append(prefixes)
+
+    comparisons = 0
+    for i in range(len(branch_prefix_sets)):
+        for j in range(i + 1, len(branch_prefix_sets)):
+            for pa in branch_prefix_sets[i]:
+                for pb in branch_prefix_sets[j]:
+                    comparisons += 1
+                    if comparisons > 2048:
+                        return True
+                    if _prefixes_overlap(pa, pb):
+                        return True
+    return False
+
+
 def _has_nested_redos_quantifier(pattern: str) -> bool:
-    """Detect nested/multiple unfixed quantifiers inside quantified groups (catastrophic backtracking)."""
+    """Detect nested quantifiers and overlapping quantified alternations (catastrophic backtracking)."""
+    try:
+        _re_parser.parse(pattern, re.IGNORECASE)
+    except re.error:
+        return False
+
     stack: list[dict[str, Any]] = []
     in_class = False
+    class_start = -1
     i = 0
     n = len(pattern)
     while i < n:
@@ -865,12 +1249,13 @@ def _has_nested_redos_quantifier(pattern: str) -> bool:
             i += 2
             continue
         if in_class:
-            if ch == "]":
+            if ch == "]" and i > class_start and not (i == class_start + 1 and pattern[class_start] == "^"):
                 in_class = False
             i += 1
             continue
         if ch == "[":
             in_class = True
+            class_start = i + 1
             i += 1
             continue
         if ch == "(":
@@ -880,11 +1265,11 @@ def _has_nested_redos_quantifier(pattern: str) -> bool:
                 if end_c != -1:
                     i = end_c + 1
                     continue
-            stack.append({"has_unfixed": False, "unfixed_count": 0})
+            stack.append({"has_unfixed": False, "unfixed_count": 0, "body_start": i + 1})
             i += 1
             continue
         if ch == ")":
-            frame = stack.pop() if stack else {"has_unfixed": False, "unfixed_count": 0}
+            frame = stack.pop() if stack else {"has_unfixed": False, "unfixed_count": 0, "body_start": None}
             j = i + 1
             has_outer_quant = False
             outer_unbounded = False
@@ -904,6 +1289,10 @@ def _has_nested_redos_quantifier(pattern: str) -> bool:
                     j += 1
             if has_outer_quant and (frame["has_unfixed"] or (outer_unbounded and frame["unfixed_count"] >= 1)):
                 return True
+            if outer_unbounded and frame["body_start"] is not None:
+                group_body = pattern[frame["body_start"] : i]
+                if "|" in group_body and _has_overlapping_quantified_alternation(group_body):
+                    return True
             if stack:
                 if frame["has_unfixed"] or outer_unbounded:
                     stack[-1]["has_unfixed"] = True
@@ -1180,6 +1569,58 @@ def _extract_outline(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return outline
 
 
+def _is_parse_timeout_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        isinstance(exc, TimeoutError)
+        or type(exc).__name__ == "ParseTimeoutError"
+        or "timed out" in msg
+        or ("exceeded" in msg and "worker process was killed" in msg)
+    )
+
+
+def _format_attachment_cap_warning(
+    skipped_count: int,
+    skipped_oversized: int,
+    skipped_total: int,
+) -> str:
+    parts: list[str] = []
+    if skipped_oversized:
+        parts.append(
+            f"{skipped_oversized} oversized (>{_MAX_EMAIL_ATTACHMENT_BYTES // (1024 * 1024)} MB)"
+        )
+    if skipped_total:
+        parts.append(
+            f"{skipped_total} over total limit ({_MAX_EMAIL_TOTAL_ATTACHMENT_BYTES // (1024 * 1024)} MB)"
+        )
+    if skipped_count:
+        parts.append(f"{skipped_count} over count limit ({_MAX_EMAIL_ATTACHMENTS})")
+    if not parts:
+        return ""
+    return "Skipped email attachments: " + ", ".join(parts) + "."
+
+
+def _append_capped_email_attachment(
+    attachments: list[tuple[str, bytes]],
+    name: str,
+    payload: bytes,
+    total_bytes: int,
+    skipped: list[int],
+) -> int:
+    if len(attachments) >= _MAX_EMAIL_ATTACHMENTS:
+        skipped[0] += 1
+        return total_bytes
+    size = len(payload)
+    if size > _MAX_EMAIL_ATTACHMENT_BYTES:
+        skipped[1] += 1
+        return total_bytes
+    if total_bytes + size > _MAX_EMAIL_TOTAL_ATTACHMENT_BYTES:
+        skipped[2] += 1
+        return total_bytes
+    attachments.append((name, payload))
+    return total_bytes + size
+
+
 class DocumentParser:
     """Local CPU document parser using LiteParse (OCRia-nano) plus native Office/EML parsers."""
 
@@ -1200,6 +1641,7 @@ class DocumentParser:
         self.min_chars_per_page = min_chars_per_page
         self.num_workers = int(num_workers) if (num_workers is not None and int(num_workers) > 0) else None
         self.pool_size = int(pool_size) if (pool_size is not None and int(pool_size) > 0) else None
+        self._pool_supported: bool = self.pool_size is not None and self.pool_size >= 2
         self.parse_timeout = float(parse_timeout) if (parse_timeout is not None and float(parse_timeout) > 0) else None
         self._lazy_parser = TTLLazyModel(
             name=f"ocr:{backend}",
@@ -1231,6 +1673,8 @@ class DocumentParser:
         try:
             return LiteParse(**kwargs)
         except TypeError:
+            if "pool_size" in kwargs:
+                self._pool_supported = False
             kwargs.pop("parse_timeout", None)
             kwargs.pop("pool_size", None)
             try:
@@ -1241,9 +1685,6 @@ class DocumentParser:
                     return LiteParse(**kwargs)
                 except TypeError:
                     return LiteParse(ocr_backend=self.backend)
-
-    def _get_liteparse(self) -> Any:
-        return self._lazy_parser.get()
 
     def unload(self) -> bool:
         return self._lazy_parser.unload_if_idle(force=True)
@@ -1265,8 +1706,73 @@ class DocumentParser:
                 out.append({"value": str(b)})
         return out
 
+    def _extract_liteparse_pages(
+        self,
+        res: Any,
+        *,
+        offset: int = 0,
+        is_visual: bool = True,
+        expected_pages: int | None = None,
+    ) -> list[dict[str, Any]] | None:
+        pages: list[dict[str, Any]] = []
+        raw_pages = getattr(res, "pages", None)
+        if raw_pages is not None:
+            if expected_pages is not None and len(raw_pages) != expected_pages:
+                return None
+            if expected_pages is None and len(raw_pages) > self.max_pages:
+                raw_pages = raw_pages[: self.max_pages]
+            for local_idx, p in enumerate(raw_pages, start=1):
+                p_num = (
+                    offset + local_idx
+                    if (offset or expected_pages is not None)
+                    else int(getattr(p, "page_num", None) or getattr(p, "page", None) or local_idx)
+                )
+                p_text = _sanitize_broken_md_images(
+                    str(getattr(p, "markdown", None) or getattr(p, "text", None) or "")
+                )
+                p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
+                pages.append(
+                    {
+                        "page_num": p_num,
+                        "text": p_text,
+                        "blocks": p_blocks,
+                        "needs_vlm_ocr": _needs_vlm_ocr(
+                            p_text, is_visual, self.min_chars_per_page, blocks=p_blocks
+                        ),
+                    }
+                )
+            return pages
+
+        full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
+        blocks = self._serialize_blocks(getattr(res, "blocks", None))
+        split_pages = _PAGE_SPLIT_RE.split(full_text)
+        if expected_pages is not None:
+            if len(split_pages) == expected_pages + 1 and not split_pages[-1].strip():
+                split_pages = split_pages[:-1]
+            if len(split_pages) != expected_pages:
+                return None
+        elif len(split_pages) > self.max_pages:
+            if len(split_pages) == self.max_pages + 1 and not split_pages[-1].strip():
+                split_pages = split_pages[:-1]
+            else:
+                split_pages = split_pages[: self.max_pages]
+        for local_idx, p_text in enumerate(split_pages, start=1):
+            cleaned = _sanitize_broken_md_images(p_text.strip())
+            p_blocks = blocks if local_idx == 1 else []
+            pages.append(
+                {
+                    "page_num": offset + local_idx,
+                    "text": cleaned,
+                    "blocks": p_blocks,
+                    "needs_vlm_ocr": _needs_vlm_ocr(
+                        cleaned, is_visual, self.min_chars_per_page, blocks=p_blocks
+                    ),
+                }
+            )
+        return pages
+
     def _parse_pdf_parallel_chunks(self, file_path: Path) -> tuple[list[dict[str, Any]], bool] | None:
-        if self.pool_size is None or self.pool_size < 2:
+        if not self._pool_supported:
             return None
         guard = get_resource_guard()
         if int(getattr(guard, "active_ingest_slots", 0) or 0) > 1:
@@ -1274,72 +1780,62 @@ class DocumentParser:
         if guard.status().get("pressure_level", "normal") != "normal":
             return None
         try:
-            total_pages, chunks = _split_pdf_bytes_chunks(file_path, self.max_pages, min(self.pool_size, 4))
+            total_pages, chunks = _split_pdf_bytes_chunks(file_path, self.max_pages, min(self.pool_size or 0, 4))
         except Exception:
             return None
         if not chunks:
             return None
 
+        eff_pages = min(total_pages, self.max_pages)
+        ordered_chunks = sorted(chunks, key=lambda item: item[0])
+        chunk_specs: list[tuple[int, bytes, int]] = []
+        for idx, (offset, chunk_bytes) in enumerate(ordered_chunks):
+            next_offset = ordered_chunks[idx + 1][0] if idx + 1 < len(ordered_chunks) else eff_pages
+            expected_len = next_offset - offset
+            if expected_len <= 0:
+                return None
+            chunk_specs.append((offset, chunk_bytes, expected_len))
+
         def _run_chunk(offset: int, chunk_bytes: bytes) -> tuple[int, Any]:
             with self._lazy_parser.acquire() as lp:
                 return offset, lp.parse(chunk_bytes)
 
-        results: list[tuple[int, Any]] = []
+        results: list[tuple[int, Any, int]] = []
+        ex = ThreadPoolExecutor(max_workers=len(chunk_specs))
         try:
-            with ThreadPoolExecutor(max_workers=len(chunks)) as ex:
-                futures = [ex.submit(_run_chunk, offset, chunk_bytes) for offset, chunk_bytes in chunks]
-                for fut in futures:
-                    results.append(fut.result())
-        except Exception as exc:
-            if (
-                isinstance(exc, TimeoutError)
-                or type(exc).__name__ == "ParseTimeoutError"
-                or "timed out" in str(exc).lower()
-                or ("exceeded" in str(exc).lower() and "worker process was killed" in str(exc).lower())
-            ):
-                guard.record_parse_timeout()
-                raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
-            return None
+            future_map = {
+                ex.submit(_run_chunk, offset, chunk_bytes): expected_len
+                for offset, chunk_bytes, expected_len in chunk_specs
+            }
+            for fut in as_completed(future_map):
+                expected_len = future_map[fut]
+                try:
+                    offset, res = fut.result()
+                except Exception as exc:
+                    for f in future_map:
+                        f.cancel()
+                    if _is_parse_timeout_error(exc):
+                        guard.record_parse_timeout()
+                        raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
+                    return None
+                results.append((offset, res, expected_len))
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
         results.sort(key=lambda item: item[0])
         pages: list[dict[str, Any]] = []
-        for offset, res in results:
-            raw_pages = getattr(res, "pages", None)
-            if raw_pages is not None:
-                for local_idx, p in enumerate(raw_pages, start=1):
-                    p_num = offset + local_idx
-                    p_text = _sanitize_broken_md_images(
-                        str(getattr(p, "markdown", None) or getattr(p, "text", None) or "")
-                    )
-                    p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
-                    pages.append(
-                        {
-                            "page_num": p_num,
-                            "text": p_text,
-                            "blocks": p_blocks,
-                            "needs_vlm_ocr": _needs_vlm_ocr(
-                                p_text, True, self.min_chars_per_page, blocks=p_blocks
-                            ),
-                        }
-                    )
-            else:
-                full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
-                blocks = self._serialize_blocks(getattr(res, "blocks", None))
-                split_pages = re.split(r"\n---\s*Page\s+\d+\s*---\n|\f", full_text)
-                split_pages = [s for s in split_pages if s.strip()] or [full_text]
-                for local_idx, p_text in enumerate(split_pages, start=1):
-                    cleaned = _sanitize_broken_md_images(p_text.strip())
-                    p_blocks = blocks if local_idx == 1 else []
-                    pages.append(
-                        {
-                            "page_num": offset + local_idx,
-                            "text": cleaned,
-                            "blocks": p_blocks,
-                            "needs_vlm_ocr": _needs_vlm_ocr(
-                                cleaned, True, self.min_chars_per_page, blocks=p_blocks
-                            ),
-                        }
-                    )
+        for offset, res, expected_len in results:
+            chunk_pages = self._extract_liteparse_pages(
+                res,
+                offset=offset,
+                is_visual=True,
+                expected_pages=expected_len,
+            )
+            if chunk_pages is None or len(chunk_pages) != expected_len:
+                return None
+            pages.extend(chunk_pages)
+        if [p["page_num"] for p in pages] != list(range(1, eff_pages + 1)):
+            return None
         return pages, total_pages > self.max_pages
 
     def parse(self, file_path: Path, password: str | None = None) -> ParsedDocument:
@@ -1431,6 +1927,7 @@ class DocumentParser:
         elif ext == ".eml":
             doc_type = "email"
             eml_md, attachments, meta = self._parse_eml(file_path)
+            quality_warning = str(meta.pop("quality_warning", "") or "")
             sender = meta.get("sender", "")
             recipient = meta.get("recipient", "")
             subject = meta.get("subject", "")
@@ -1493,7 +1990,7 @@ class DocumentParser:
                         with self._lazy_parser.acquire() as parser:
                             res = parser.parse(file_path)
                 except Exception as exc:
-                    if type(exc).__name__ == "ParseTimeoutError" or "timed out" in str(exc).lower() or "exceeded" in str(exc).lower() and "worker process was killed" in str(exc).lower():
+                    if _is_parse_timeout_error(exc):
                         get_resource_guard().record_parse_timeout()
                         raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
                     raise
@@ -1509,41 +2006,16 @@ class DocumentParser:
                 total_pages = int(getattr(res, "total_pages", 0) or 0)
                 if total_pages > self.max_pages:
                     truncated = True
-                if raw_pages is not None:
-                    if len(raw_pages) > self.max_pages:
-                        raw_pages = raw_pages[: self.max_pages]
-                        truncated = True
-                    for idx, p in enumerate(raw_pages, start=1):
-                        p_num = int(getattr(p, "page_num", None) or getattr(p, "page", None) or idx)
-                        p_text = _sanitize_broken_md_images(str(getattr(p, "markdown", None) or getattr(p, "text", None) or ""))
-                        p_blocks = self._serialize_blocks(getattr(p, "blocks", None))
-                        pages.append(
-                            {
-                                "page_num": p_num,
-                                "text": p_text,
-                                "blocks": p_blocks,
-                                "needs_vlm_ocr": _needs_vlm_ocr(p_text, is_visual, self.min_chars_per_page, blocks=p_blocks),
-                            }
-                        )
-                else:
+                elif raw_pages is not None and len(raw_pages) > self.max_pages:
+                    truncated = True
+                elif raw_pages is None:
                     full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
-                    blocks = self._serialize_blocks(getattr(res, "blocks", None))
-                    split_pages = re.split(r"\n---\s*Page\s+\d+\s*---\n|\f", full_text)
-                    split_pages = [s for s in split_pages if s.strip()] or [full_text]
+                    split_pages = _PAGE_SPLIT_RE.split(full_text)
+                    if len(split_pages) == self.max_pages + 1 and not split_pages[-1].strip():
+                        split_pages = split_pages[:-1]
                     if len(split_pages) > self.max_pages:
-                        split_pages = split_pages[: self.max_pages]
                         truncated = True
-                    for idx, p_text in enumerate(split_pages, start=1):
-                        cleaned = _sanitize_broken_md_images(p_text.strip())
-                        p_blocks = blocks if idx == 1 else []
-                        pages.append(
-                            {
-                                "page_num": idx,
-                                "text": cleaned,
-                                "blocks": p_blocks,
-                                "needs_vlm_ocr": _needs_vlm_ocr(cleaned, is_visual, self.min_chars_per_page, blocks=p_blocks),
-                            }
-                        )
+                pages = self._extract_liteparse_pages(res, offset=0, is_visual=is_visual) or []
 
         all_tables: list[dict[str, Any]] = []
         all_entities: list[dict[str, Any]] = []
@@ -1759,12 +2231,13 @@ class DocumentParser:
             return cls._parse_docx(file_path), ""
 
         is_ole2 = head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        resolved_path = str(file_path.resolve())
 
         # 1. macOS built-in textutil
         textutil_bin = shutil.which("textutil")
         if textutil_bin and is_ole2:
             proc = subprocess.run(
-                [textutil_bin, "-convert", "txt", "-stdout", str(file_path)],
+                [textutil_bin, "-convert", "txt", "-stdout", resolved_path],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -1779,7 +2252,7 @@ class DocumentParser:
             tbin = shutil.which(tool)
             if tbin and is_ole2:
                 proc = subprocess.run(
-                    [tbin, str(file_path)],
+                    [tbin, resolved_path],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -1802,7 +2275,7 @@ class DocumentParser:
         if lo_bin and is_ole2:
             with tempfile.TemporaryDirectory(prefix="docvault_doc_") as td:
                 proc = subprocess.run(
-                    [lo_bin, "--headless", "--convert-to", "txt:Text", "--outdir", td, str(file_path)],
+                    [lo_bin, "--headless", "--convert-to", "txt:Text", "--outdir", td, resolved_path],
                     capture_output=True,
                     text=True,
                     timeout=45,
@@ -1994,6 +2467,8 @@ class DocumentParser:
         rfc822_parts: list[str] = []
         rfc822_part_ids: set[int] = set()
         attachments: list[tuple[str, bytes]] = []
+        total_att_bytes = 0
+        skipped_att = [0, 0, 0]
         _img_exts = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico"}
 
         def _safe_part_text(part_obj: Any) -> str:
@@ -2040,7 +2515,9 @@ class DocumentParser:
                             if sub_subj or sub_from:
                                 meta_hdr = " | ".join(x for x in (sub_subj, sub_from) if x)
                                 rfc822_parts.append(f"--- Вложенное письмо ({sub_name}): {meta_hdr} ---")
-                            attachments.append((sub_name, sub.as_bytes()))
+                            total_att_bytes = _append_capped_email_attachment(
+                                attachments, sub_name, sub.as_bytes(), total_att_bytes, skipped_att
+                            )
                     continue
                 if disp == "attachment" or fname:
                     payload = part.get_payload(decode=True)
@@ -2049,7 +2526,9 @@ class DocumentParser:
                         is_inline = (disp == "inline") or bool(cid)
                         if is_img and is_inline and len(payload) < 15360:
                             continue
-                        attachments.append((Path(fname).name, payload))
+                        total_att_bytes = _append_capped_email_attachment(
+                            attachments, Path(fname).name, payload, total_att_bytes, skipped_att
+                        )
                 elif ctype == "text/plain":
                     plain_parts.append(_safe_part_text(part))
                 elif ctype == "text/html":
@@ -2074,20 +2553,20 @@ class DocumentParser:
             headers.append(f"- **Вложения:** {att_list}")
 
         full_md = "\n".join(headers) + "\n\n" + (body or "_Пустое письмо_")
-        return (
-            full_md,
-            attachments,
-            {
-                "sender": sender,
-                "recipient": recipient,
-                "cc": cc,
-                "subject": subject,
-                "email_date": iso_date,
-                "message_id": message_id,
-                "in_reply_to": in_reply_to,
-                "references": refs,
-            },
-        )
+        meta_out: dict[str, Any] = {
+            "sender": sender,
+            "recipient": recipient,
+            "cc": cc,
+            "subject": subject,
+            "email_date": iso_date,
+            "message_id": message_id,
+            "in_reply_to": in_reply_to,
+            "references": refs,
+        }
+        att_warning = _format_attachment_cap_warning(*skipped_att)
+        if att_warning:
+            meta_out["quality_warning"] = att_warning
+        return full_md, attachments, meta_out
 
     @classmethod
     def _parse_msg(cls, file_path: Path) -> tuple[str, list[tuple[str, bytes]], dict[str, Any]]:
@@ -2145,14 +2624,27 @@ class DocumentParser:
                 if isinstance(html_body, str) and html_body.strip():
                     body = cls._html_to_text(html_body)
             atts: list[tuple[str, bytes]] = []
+            total_att_bytes = 0
+            skipped_att = [0, 0, 0]
             for att in getattr(m, "attachments", []) or []:
                 aname = getattr(att, "longFilename", None) or getattr(att, "shortFilename", None)
                 adata = getattr(att, "data", None)
                 if aname and isinstance(adata, (bytes, bytearray)):
-                    atts.append((Path(aname).name, bytes(adata)))
+                    total_att_bytes = _append_capped_email_attachment(
+                        atts, Path(aname).name, bytes(adata), total_att_bytes, skipped_att
+                    )
             iso_date = normalize_multilingual_date(raw_date)
             md = f"# {subject or '(без темы)'}\n- **От:** {sender}\n- **Кому:** {recipient}\n- **Дата:** {raw_date}\n\n{body or '_Пустое письмо_'}"
-            return md, atts, {"sender": sender, "recipient": recipient, "subject": subject, "email_date": iso_date}
+            meta_out: dict[str, Any] = {
+                "sender": sender,
+                "recipient": recipient,
+                "subject": subject,
+                "email_date": iso_date,
+            }
+            att_warning = _format_attachment_cap_warning(*skipped_att)
+            if att_warning:
+                meta_out["quality_warning"] = att_warning
+            return md, atts, meta_out
         finally:
             try:
                 m.close()

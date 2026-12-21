@@ -11,25 +11,13 @@ import threading
 import time
 import numpy as np
 
-from .hardware import get_resource_guard
+from .hardware import (
+    effective_onnx_providers,
+    get_resource_guard,
+    provider_head,
+    verify_fastembed_provider,
+)
 from .model_lifecycle import TTLLazyModel
-
-
-def _session_has_provider(model: Any, expected_provider: str) -> bool:
-    if not expected_provider or expected_provider == "CPUExecutionProvider":
-        return True
-    inner = getattr(model, "model", None)
-    sess = inner if callable(getattr(inner, "get_providers", None)) else getattr(inner, "model", None)
-    get_providers = getattr(sess, "get_providers", None)
-    if not callable(get_providers):
-        return True
-    try:
-        active = get_providers()
-    except Exception:
-        return True
-    if not active:
-        return True
-    return expected_provider in [str(p) for p in active]
 
 
 def ensure_model_registered(model_name: str) -> None:
@@ -96,28 +84,15 @@ class LocalEmbedder:
         self.gpu_oom_fallback = bool(gpu_oom_fallback)
         self.microbatch_window_ms = max(0.0, float(microbatch_window_ms))
         self._mb_lock = threading.Lock()
+        self._mb_cond = threading.Condition(self._mb_lock)
         self._mb_pending: list[_BatchRequest] = []
-        self._mb_running = False
-        self._active_provider = self._provider_head(self.providers)
+        self._mb_active_leaders: int = 0
+        self._active_provider = provider_head(self.providers)
         self._lazy = TTLLazyModel(
             name=f"embedder:{model_name}",
             loader=self._load_model,
             ttl_seconds=ttl_seconds,
         )
-
-    @staticmethod
-    def _provider_head(providers: list[Any]) -> str:
-        if not providers:
-            return "CPUExecutionProvider"
-        first = providers[0]
-        return str(first[0] if isinstance(first, (tuple, list)) else first)
-
-    def _effective_providers(self) -> list[Any]:
-        if self._provider_head(self.providers) == "CPUExecutionProvider":
-            return ["CPUExecutionProvider"]
-        if not get_resource_guard().is_gpu_allowed():
-            return ["CPUExecutionProvider"]
-        return list(self.providers)
 
     @staticmethod
     def _init_fastembed(model_name: str, cache_dir: Path, providers: list[Any], threads: int | None):
@@ -140,8 +115,12 @@ class LocalEmbedder:
                 return TextEmbedding(**kwargs)
 
     def _load_model(self):
-        eff = self._effective_providers()
-        head = self._provider_head(eff)
+        eff = effective_onnx_providers(
+            self.providers,
+            gpu_oom_fallback=self.gpu_oom_fallback,
+            guard=get_resource_guard(),
+        )
+        head = provider_head(eff)
         try:
             model = self._init_fastembed(self.model_name, self.cache_dir, eff, self.threads)
         except Exception as exc:
@@ -150,7 +129,7 @@ class LocalEmbedder:
                 self._active_provider = "CPUExecutionProvider"
                 return self._init_fastembed(self.model_name, self.cache_dir, ["CPUExecutionProvider"], self.threads)
             raise
-        if head != "CPUExecutionProvider" and not _session_has_provider(model, head):
+        if head != "CPUExecutionProvider" and not verify_fastembed_provider(model, head):
             if hasattr(model, "close") and callable(model.close):
                 try:
                     model.close()
@@ -163,9 +142,6 @@ class LocalEmbedder:
             return self._init_fastembed(self.model_name, self.cache_dir, ["CPUExecutionProvider"], self.threads)
         self._active_provider = head
         return model
-
-    def _get_model(self):
-        return self._lazy.get()
 
     def unload(self) -> bool:
         return self._lazy.unload_if_idle(force=True)
@@ -212,75 +188,81 @@ class LocalEmbedder:
         if self.microbatch_window_ms <= 0 or len(items) >= self.batch_size:
             return self._run_embed_guarded(items)
         my_req = _BatchRequest(items=items, event=threading.Event())
-        with self._mb_lock:
+        max_leaders = max(1, int(self.concurrency))
+        max_items = max(self.batch_size * 2, 64)
+        is_leader = False
+        with self._mb_cond:
             self._mb_pending.append(my_req)
-            if not self._mb_running:
-                self._mb_running = True
-                is_leader = True
-            else:
-                is_leader = False
+            while not my_req.event.is_set():
+                if my_req in self._mb_pending and self._mb_active_leaders < max_leaders:
+                    self._mb_active_leaders += 1
+                    is_leader = True
+                    break
+                self._mb_cond.wait(timeout=max(0.01, self.microbatch_window_ms / 1000.0))
+
         if is_leader:
             batch: list[_BatchRequest] = []
-            fatal_exc: BaseException | None = None
-            clean_exit = False
-            max_items = max(self.batch_size * 2, 64)
             try:
-                while True:
-                    with self._mb_lock:
-                        if not self._mb_pending:
-                            self._mb_running = False
-                            clean_exit = True
-                            break
-                        queued_items = sum(len(r.items) for r in self._mb_pending)
-                    active_slots = int(getattr(get_resource_guard(), "active_ingest_slots", 0) or 0)
-                    if active_slots > 1 and queued_items < self.batch_size:
-                        time.sleep(self.microbatch_window_ms / 1000.0)
-                    with self._mb_lock:
-                        if not self._mb_pending:
-                            self._mb_running = False
-                            clean_exit = True
-                            break
-                        batch = []
-                        total = 0
-                        while self._mb_pending and (not batch or total + len(self._mb_pending[0].items) <= max_items):
+                with self._mb_cond:
+                    queued_items = sum(len(r.items) for r in self._mb_pending)
+                active_slots = int(getattr(get_resource_guard(), "active_ingest_slots", 0) or 0)
+                if active_slots > 1 and queued_items < self.batch_size:
+                    time.sleep(self.microbatch_window_ms / 1000.0)
+                with self._mb_cond:
+                    if my_req in self._mb_pending:
+                        self._mb_pending.remove(my_req)
+                        batch.append(my_req)
+                        total = len(my_req.items)
+                        while self._mb_pending and total + len(self._mb_pending[0].items) <= max_items:
                             req = self._mb_pending.pop(0)
                             batch.append(req)
                             total += len(req.items)
+                        if self._mb_pending and self._mb_active_leaders < max_leaders:
+                            self._mb_cond.notify_all()
+                if batch:
                     combined = [t for r in batch for t in r.items]
                     try:
                         vecs = self._run_embed_guarded(combined)
                         if len(vecs) != len(combined):
                             raise RuntimeError(f"embed_count_mismatch:{len(vecs)}!={len(combined)}")
                         offset = 0
-                        for r in batch:
-                            end = offset + len(r.items)
-                            r.result = vecs[offset:end]
-                            offset = end
-                            r.event.set()
-                    except BaseException as exc:
-                        for r in batch:
-                            if not r.event.is_set():
-                                r.error = exc
+                        with self._mb_cond:
+                            for r in batch:
+                                end = offset + len(r.items)
+                                r.result = vecs[offset:end]
+                                offset = end
                                 r.event.set()
-                    batch = []
+                            self._mb_cond.notify_all()
+                    except Exception as exc:
+                        with self._mb_cond:
+                            for r in batch:
+                                if not r.event.is_set():
+                                    r.error = exc
+                                    r.event.set()
+                            self._mb_cond.notify_all()
             except BaseException as exc:
-                fatal_exc = exc
-                for r in batch:
-                    if not r.event.is_set():
-                        r.error = exc
-                        r.event.set()
-            finally:
-                if not clean_exit:
-                    with self._mb_lock:
-                        self._mb_running = False
-                        leftover = self._mb_pending
-                        self._mb_pending = []
-                    err = fatal_exc or RuntimeError("microbatch_leader_terminated")
+                with self._mb_cond:
+                    for r in batch:
+                        if not r.event.is_set():
+                            r.error = exc
+                            r.event.set()
+                    leftover = self._mb_pending
+                    self._mb_pending = []
                     for r in leftover:
                         if not r.event.is_set():
-                            r.error = err
+                            r.error = exc
                             r.event.set()
-        my_req.event.wait()
+                    self._mb_cond.notify_all()
+                raise
+            finally:
+                with self._mb_cond:
+                    self._mb_active_leaders = max(0, self._mb_active_leaders - 1)
+                    self._mb_cond.notify_all()
+
+        if not my_req.event.is_set():
+            with self._mb_cond:
+                while not my_req.event.is_set():
+                    self._mb_cond.wait(timeout=0.05)
         if my_req.error is not None:
             raise my_req.error
         return my_req.result or []

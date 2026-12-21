@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from datetime import datetime
@@ -311,6 +312,55 @@ def _parse_json_config_strict(target_path: Path, raw_text: str) -> dict[str, Any
     return parsed
 
 
+def _atomic_write_preserving_mode(
+    path: Path,
+    content: str,
+    *,
+    default_private: bool = False,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode: int | None = None
+    if os.name != "nt":
+        if path.exists():
+            try:
+                mode = stat.S_IMODE(path.stat().st_mode)
+            except OSError:
+                mode = None
+        else:
+            is_private = default_private
+            if not is_private:
+                try:
+                    resolved = path.resolve()
+                    home_dir = Path.home().resolve()
+                    root_resolved = ROOT_DIR.resolve()
+                    if resolved.is_relative_to(home_dir) and not resolved.is_relative_to(root_resolved):
+                        is_private = True
+                except OSError:
+                    pass
+            if is_private:
+                mode = 0o600
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.part")
+    try:
+        if os.name != "nt" and mode is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        else:
+            tmp.write_text(content, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def _write_text_if_changed(path: Path, content: str) -> bool:
     if path.is_file():
         try:
@@ -318,10 +368,7 @@ def _write_text_if_changed(path: Path, content: str) -> bool:
                 return False
         except OSError:
             pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.part")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_preserving_mode(path, content)
     return True
 
 
@@ -365,9 +412,7 @@ def register_mcp_in_file(
         if "mcp_servers" not in doc or not isinstance(doc["mcp_servers"], dict):
             doc["mcp_servers"] = tomlkit.table()
         doc["mcp_servers"][server_key] = _toml_server_table(server_entry)
-        tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
-        tmp.write_text(tomlkit.dumps(doc), encoding="utf-8")
-        tmp.replace(target_path)
+        _atomic_write_preserving_mode(target_path, tomlkit.dumps(doc), default_private=True)
         return target_path
 
     data: dict[str, Any] = {}
@@ -388,9 +433,11 @@ def register_mcp_in_file(
         servers = {}
         data[root_key] = servers
     servers[server_key] = entry_to_write
-    tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(target_path)
+    _atomic_write_preserving_mode(
+        target_path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        default_private=True,
+    )
     return target_path
 
 
@@ -407,9 +454,7 @@ def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-ha
             return False
         _backup_mcp_file(target_path)
         del servers[server_key]
-        tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
-        tmp.write_text(tomlkit.dumps(doc), encoding="utf-8")
-        tmp.replace(target_path)
+        _atomic_write_preserving_mode(target_path, tomlkit.dumps(doc))
         return True
 
     stripped = raw_text.strip()
@@ -426,9 +471,7 @@ def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-ha
             removed_any = True
     if not removed_any:
         return False
-    tmp = target_path.with_suffix(target_path.suffix + f".{os.getpid()}.part")
-    tmp.write_text(json.dumps(parsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(target_path)
+    _atomic_write_preserving_mode(target_path, json.dumps(parsed, ensure_ascii=False, indent=2) + "\n")
     return True
 
 
@@ -1034,6 +1077,8 @@ def main() -> None:
     if args.install_gpu:
         res = install_gpu_runtime(cfg, offline=bool(args.offline))
         _print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok") and not res.get("skipped"):
+            sys.exit(1)
         return
 
     if args.calibrate and not args.non_interactive:

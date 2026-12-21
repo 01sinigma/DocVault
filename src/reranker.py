@@ -11,28 +11,16 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .hardware import get_resource_guard
+from .hardware import (
+    effective_onnx_providers,
+    get_resource_guard,
+    provider_head,
+    verify_fastembed_provider,
+)
 from .model_lifecycle import TTLLazyModel
 
 _LOGGER = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-
-
-def _session_has_provider(model: Any, expected_provider: str) -> bool:
-    if not expected_provider or expected_provider == "CPUExecutionProvider":
-        return True
-    inner = getattr(model, "model", None)
-    sess = inner if callable(getattr(inner, "get_providers", None)) else getattr(inner, "model", None)
-    get_providers = getattr(sess, "get_providers", None)
-    if not callable(get_providers):
-        return True
-    try:
-        active = get_providers()
-    except Exception:
-        return True
-    if not active:
-        return True
-    return expected_provider in [str(p) for p in active]
 
 
 class LocalReranker:
@@ -69,7 +57,7 @@ class LocalReranker:
         self.batch_size = max(2, int(batch_size or 16))
         self.concurrency = max(1, int(concurrency or 1))
         self.gpu_oom_fallback = bool(gpu_oom_fallback)
-        self._active_provider = self._provider_head(self.providers)
+        self._active_provider = provider_head(self.providers)
         self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
         self._http_in_use: int = 0
@@ -79,20 +67,6 @@ class LocalReranker:
             loader=self._load_fastembed,
             ttl_seconds=ttl_seconds,
         )
-
-    @staticmethod
-    def _provider_head(providers: list[Any]) -> str:
-        if not providers:
-            return "CPUExecutionProvider"
-        first = providers[0]
-        return str(first[0] if isinstance(first, (tuple, list)) else first)
-
-    def _effective_providers(self) -> list[Any]:
-        if self._provider_head(self.providers) == "CPUExecutionProvider":
-            return ["CPUExecutionProvider"]
-        if not get_resource_guard().is_gpu_allowed():
-            return ["CPUExecutionProvider"]
-        return list(self.providers)
 
     def _has_cached_weights(self) -> bool:
         if self.cache_dir is None or not self.cache_dir.exists():
@@ -161,8 +135,12 @@ class LocalReranker:
     def _load_fastembed(self):
         if not self.allow_download and not self._has_cached_weights():
             raise FileNotFoundError(f"Reranker weights not cached in {self.cache_dir}; run setup.py --download-reranker")
-        eff = self._effective_providers()
-        head = self._provider_head(eff)
+        eff = effective_onnx_providers(
+            self.providers,
+            gpu_oom_fallback=self.gpu_oom_fallback,
+            guard=get_resource_guard(),
+        )
+        head = provider_head(eff)
         try:
             model = self._init_cross_encoder(eff)
         except Exception as exc:
@@ -171,7 +149,7 @@ class LocalReranker:
                 self._active_provider = "CPUExecutionProvider"
                 return self._init_cross_encoder(["CPUExecutionProvider"])
             raise
-        if head != "CPUExecutionProvider" and not _session_has_provider(model, head):
+        if head != "CPUExecutionProvider" and not verify_fastembed_provider(model, head):
             if hasattr(model, "close") and callable(model.close):
                 try:
                     model.close()
