@@ -188,6 +188,7 @@ export interface StatusInfo {
   hardware?: HardwareProfileInfo;
   compute_plan?: ComputePlanInfo;
   guard_status?: GuardStatusInfo;
+  calibration_running?: boolean;
   auto_sort_by_keywords: boolean;
   obsidian_export_dir: string;
   encrypt_vault: boolean;

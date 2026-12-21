@@ -18,6 +18,23 @@ _LOGGER = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def _session_has_provider(model: Any, expected_provider: str) -> bool:
+    if not expected_provider or expected_provider == "CPUExecutionProvider":
+        return True
+    inner = getattr(model, "model", None)
+    sess = inner if callable(getattr(inner, "get_providers", None)) else getattr(inner, "model", None)
+    get_providers = getattr(sess, "get_providers", None)
+    if not callable(get_providers):
+        return True
+    try:
+        active = get_providers()
+    except Exception:
+        return True
+    if not active:
+        return True
+    return expected_provider in [str(p) for p in active]
+
+
 class LocalReranker:
     """Reranks top-N hybrid candidates (RRF -> CrossEncoder) with graceful fallback when uncached."""
 
@@ -55,6 +72,8 @@ class LocalReranker:
         self._active_provider = self._provider_head(self.providers)
         self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
+        self._http_in_use: int = 0
+        self._http_retire: bool = False
         self._lazy = TTLLazyModel(
             name=f"reranker:{self.backend}:{self.model_name}",
             loader=self._load_fastembed,
@@ -146,14 +165,25 @@ class LocalReranker:
         head = self._provider_head(eff)
         try:
             model = self._init_cross_encoder(eff)
-            self._active_provider = head
-            return model
         except Exception as exc:
             if head != "CPUExecutionProvider" and self.gpu_oom_fallback:
                 get_resource_guard().record_gpu_oom(f"reranker_init:{exc}", force_open=True)
                 self._active_provider = "CPUExecutionProvider"
                 return self._init_cross_encoder(["CPUExecutionProvider"])
             raise
+        if head != "CPUExecutionProvider" and not _session_has_provider(model, head):
+            if hasattr(model, "close") and callable(model.close):
+                try:
+                    model.close()
+                except Exception:
+                    pass
+            del model
+            gc.collect()
+            get_resource_guard().record_gpu_oom(f"reranker_silent_cpu_fallback:{head}", force_open=True)
+            self._active_provider = "CPUExecutionProvider"
+            return self._init_cross_encoder(["CPUExecutionProvider"])
+        self._active_provider = head
+        return model
 
     def download_weights(self) -> bool:
         """Explicitly download reranker weights into cache_dir."""
@@ -168,24 +198,28 @@ class LocalReranker:
     def is_cached(self) -> bool:
         return self._has_cached_weights()
 
-    def close(self) -> None:
+    def _close_http_client(self) -> bool:
         with self._client_lock:
-            if self._http_client is not None and not self._http_client.is_closed:
-                try:
-                    self._http_client.close()
-                except Exception:
-                    pass
+            if self._http_in_use > 0:
+                self._http_retire = True
+                return False
+            self._http_retire = False
+            client = self._http_client
             self._http_client = None
+        if client is not None and not client.is_closed:
+            try:
+                client.close()
+            except Exception:
+                pass
+        return True
+
+    def close(self) -> None:
+        self._close_http_client()
 
     def unload(self) -> bool:
-        self.close()
-        return self._lazy.unload_if_idle(force=True)
-
-    def _get_http_client(self) -> httpx.Client:
-        with self._client_lock:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.Client(timeout=30.0)
-            return self._http_client
+        http_idle = self._close_http_client()
+        lazy_unloaded = self._lazy.retire()
+        return bool(http_idle and lazy_unloaded)
 
     def _validate_llama_url(self) -> str:
         parsed = urlparse(self.llama_url)
@@ -213,7 +247,7 @@ class LocalReranker:
                         cur_batch = max(4, cur_batch // 2)
                         continue
                     guard.record_gpu_oom(f"reranker_fallback:{exc}", force_open=True)
-                    self._lazy.unload_if_idle(force=True)
+                    self._lazy.detach()
                     self._active_provider = "CPUExecutionProvider"
                     with self._lazy.acquire() as model:
                         return [float(s) for s in model.rerank(query, docs, batch_size=min(cur_batch, 16))]
@@ -221,10 +255,29 @@ class LocalReranker:
     def _score_llama_cpp(self, query: str, docs: list[str]) -> list[float]:
         url = self._validate_llama_url()
         payload = {"model": self.model_name, "query": query, "documents": docs, "top_n": len(docs)}
-        client = self._get_http_client()
-        resp = client.post(url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(timeout=30.0)
+            client = self._http_client
+            self._http_in_use += 1
+        try:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        finally:
+            to_close: httpx.Client | None = None
+            with self._client_lock:
+                self._http_in_use = max(0, self._http_in_use - 1)
+                if self._http_in_use == 0 and self._http_retire:
+                    self._http_retire = False
+                    if self._http_client is client:
+                        to_close = self._http_client
+                        self._http_client = None
+            if to_close is not None and not to_close.is_closed:
+                try:
+                    to_close.close()
+                except Exception:
+                    pass
         scores = [0.0] * len(docs)
         for row in data.get("results", []):
             idx = int(row.get("index", -1))

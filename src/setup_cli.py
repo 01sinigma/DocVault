@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -680,6 +681,36 @@ def verify_installation(cfg: HarnessConfig) -> dict[str, Any]:
     }
 
 
+def _win_no_window_kwargs() -> dict[str, Any]:
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+
+
+def _minimal_identity_onnx_bytes() -> bytes:
+    """Build a minimal valid 1-node Identity ONNX ModelProto (IR 7, opset 13) without importing onnx."""
+    def _varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            out.append(b | 0x80 if val else b)
+            if not val:
+                return bytes(out)
+
+    def _ld(field: int, payload: bytes) -> bytes:
+        return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+    def _vi(field: int, val: int) -> bytes:
+        return _varint((field << 3) | 0) + _varint(val)
+
+    shape = _ld(1, _vi(1, 1))
+    tensor_type = _ld(1, _vi(1, 1) + _ld(2, shape))
+    value_info = lambda name: _ld(1, name) + _ld(2, tensor_type)
+    node = _ld(1, b"x") + _ld(2, b"y") + _ld(4, b"Identity")
+    graph = _ld(1, node) + _ld(2, b"probe") + _ld(11, value_info(b"x")) + _ld(12, value_info(b"y"))
+    opset = _vi(2, 13)
+    return _vi(1, 7) + _ld(7, graph) + _ld(8, opset)
+
+
 def _pip_install_args(py_bin: str, packages: list[str], *, uninstall: list[str] | None = None) -> tuple[bool, str]:
     uv_bin = shutil.which("uv")
     cmds: list[list[str]] = []
@@ -693,6 +724,7 @@ def _pip_install_args(py_bin: str, packages: list[str], *, uninstall: list[str] 
     else:
         cmds.append([py_bin, "-m", "pip", "install", *packages])
     out_parts: list[str] = []
+    popen_kw = _win_no_window_kwargs()
     for cmd in cmds:
         proc = subprocess.run(
             cmd,
@@ -702,6 +734,7 @@ def _pip_install_args(py_bin: str, packages: list[str], *, uninstall: list[str] 
             errors="replace",
             timeout=240,
             check=False,
+            **popen_kw,
         )
         out_parts.append(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip())
         if proc.returncode != 0 and cmd is cmds[-1]:
@@ -710,9 +743,14 @@ def _pip_install_args(py_bin: str, packages: list[str], *, uninstall: list[str] 
 
 
 def _check_ort_provider_subprocess(py_bin: str, provider_name: str) -> bool:
+    model_b64 = base64.b64encode(_minimal_identity_onnx_bytes()).decode("ascii")
     code = (
-        "import onnxruntime as ort; "
-        f"raise SystemExit(0 if {provider_name!r} in ort.get_available_providers() else 1)"
+        "import base64, onnxruntime as ort\n"
+        f"prov = {provider_name!r}\n"
+        "if prov not in ort.get_available_providers():\n"
+        "    raise SystemExit(1)\n"
+        f"sess = ort.InferenceSession(base64.b64decode({model_b64!r}), providers=[prov])\n"
+        "raise SystemExit(0 if prov in sess.get_providers() else 1)\n"
     )
     proc = subprocess.run(
         [py_bin, "-c", code],
@@ -722,6 +760,7 @@ def _check_ort_provider_subprocess(py_bin: str, provider_name: str) -> bool:
         errors="replace",
         timeout=30,
         check=False,
+        **_win_no_window_kwargs(),
     )
     return proc.returncode == 0
 
@@ -853,6 +892,7 @@ def _install_updated_deps(root_dir: Path) -> tuple[bool, str]:
         errors="replace",
         timeout=180,
         check=False,
+        **_win_no_window_kwargs(),
     )
     out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     return proc.returncode == 0, out.strip()
@@ -996,7 +1036,7 @@ def main() -> None:
         _print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
-    if args.calibrate:
+    if args.calibrate and not args.non_interactive:
         from .hardware import run_hardware_calibration
 
         res = run_hardware_calibration(cfg, force=True)
@@ -1068,6 +1108,12 @@ def main() -> None:
     stats = db.get_stats()
     out_dir = generate_mcp_configs(cfg)
     seal_active_vault_session(cfg, force=False)
+
+    if args.calibrate and args.non_interactive:
+        from .hardware import run_hardware_calibration
+
+        cal_res = run_hardware_calibration(cfg, force=True)
+        _print(f"[setup] Calibration: {json.dumps(cal_res, ensure_ascii=False)}")
 
     start_hint = "start.bat" if os.name == "nt" else "./start.sh"
     _print(

@@ -242,6 +242,13 @@ def main() -> None:
             stop_event.set()
             if watch_thread is not None:
                 watch_thread.join(timeout=15.0)
+            web_jobs_mod = sys.modules.get("src.web_jobs")
+            jm = getattr(web_jobs_mod, "job_manager", None) if web_jobs_mod is not None else None
+            if jm is not None:
+                try:
+                    jm.shutdown(wait=True)
+                except Exception as exc:
+                    log_event(cfg.logs_dir, "launcher", "job_shutdown_failed", {"error": str(exc)}, level="WARNING")
             wait_for_active_ingests(timeout=15.0)
             ingest_locked = False
             try:
@@ -249,6 +256,13 @@ def main() -> None:
             except Exception:
                 ingest_locked = False
             try:
+                runtime_mod = sys.modules.get("src.runtime")
+                get_mm = getattr(runtime_mod, "get_model_manager", None) if runtime_mod is not None else None
+                if callable(get_mm):
+                    try:
+                        get_mm().clear_models()
+                    except Exception as exc:
+                        log_event(cfg.logs_dir, "launcher", "model_clear_failed", {"error": str(exc)}, level="WARNING")
                 try:
                     if cfg.encrypt_vault:
                         if cfg.resolve_master_key():

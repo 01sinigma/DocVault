@@ -26,6 +26,7 @@ class JobManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
         self._max_finished = max(1, int(max_finished))
+        self._rejecting_new = False
 
     def _prune_locked(self) -> None:
         finished_ids = [jid for jid, job in self._jobs.items() if job.get("status") in _FINISHED_STATUSES]
@@ -60,6 +61,8 @@ class JobManager:
             "updated_at": now,
         }
         with self._lock:
+            if self._rejecting_new:
+                raise RuntimeError("Server is restarting")
             self._jobs[job_id] = snapshot
             self._cancel_flags[job_id] = threading.Event()
             self._prune_locked()
@@ -180,6 +183,14 @@ class JobManager:
         lim = max(1, int(limit))
         with self._lock:
             return [dict(j) for j in reversed(list(self._jobs.values()))][:lim]
+
+    def has_active_jobs(self) -> bool:
+        with self._lock:
+            return any(job.get("status") in {"queued", "running"} for job in self._jobs.values())
+
+    def reject_new_jobs(self) -> None:
+        with self._lock:
+            self._rejecting_new = True
 
     def shutdown(self, *, wait: bool = False) -> None:
         self._executor.shutdown(wait=wait)

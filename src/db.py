@@ -63,8 +63,8 @@ _SEARCH_STOP_WORDS: frozenset[str] = frozenset(
 )
 
 _SCHEMA_READY_LOCK = threading.Lock()
-_SCHEMA_READY_KEYS: set[tuple[str, int]] = set()
-_SCHEMA_META_CACHE: dict[tuple[str, int], tuple[bool, bool, int]] = {}
+_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
+_SCHEMA_META_CACHE: dict[tuple[str, int, int], tuple[bool, bool, int]] = {}
 
 _PLAIN_LOCAL = threading.local()
 _PLAIN_GEN_LOCK = threading.Lock()
@@ -234,7 +234,8 @@ class HarnessDB:
         self.db_path = Path(db_path)
         self.embedding_dim = int(embedding_dim)
         self._vault_session: VaultSession | None = get_vault_session_by_runtime_path(self.db_path)
-        if self._vault_session is None:
+        self._vault_backed = (self._vault_session is not None) or self.db_path.name.startswith(".vault_mem_")
+        if not self._vault_backed:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.vec_enabled = False
         self.trigram_enabled = False
@@ -249,10 +250,10 @@ class HarnessDB:
         self._vault_session = found
         return found
 
-    def _schema_cache_key(self) -> tuple[str, int]:
+    def _schema_cache_key(self) -> tuple[str, int, int]:
         sess = self._session()
         conn_id = id(sess._conn) if (sess is not None and sess._conn is not None) else 0
-        return (str(self.db_path.resolve()), conn_id)
+        return (str(self.db_path.resolve()), conn_id, self.embedding_dim)
 
     def _invalidate_schema_ready(self) -> None:
         db_str = str(self.db_path.resolve())
@@ -367,6 +368,8 @@ class HarnessDB:
                     self._vec_checked = True
                 yield conn
             return
+        if self._vault_backed:
+            raise VaultKeyError("Vault session is closed or locked")
 
         conn, st = self._get_or_open_plain_conn()
         suppress = st["batch_depth"] > 0 or st["tx_depth"] > 0
@@ -401,6 +404,8 @@ class HarnessDB:
             with sess.batch_write():
                 yield
             return
+        if self._vault_backed:
+            raise VaultKeyError("Vault session is closed or locked")
 
         conn, st = self._get_or_open_plain_conn()
         outer = st["batch_depth"] == 0
@@ -822,22 +827,23 @@ class HarnessDB:
                 self.trigram_enabled = False
 
             if self.vec_enabled:
-                conn.execute(
-                    f"""
-                    CREATE VIRTUAL TABLE IF NOT EXISTS vec_pages USING vec0(
-                        page_id INTEGER PRIMARY KEY,
-                        embedding float[{self.embedding_dim}]
-                    );
-                    """
-                )
-                conn.execute(
-                    f"""
-                    CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
-                        chunk_id INTEGER PRIMARY KEY,
-                        embedding float[{self.embedding_dim}]
-                    );
-                    """
-                )
+                for tbl, pk_col in (("vec_pages", "page_id"), ("vec_chunks", "chunk_id")):
+                    row_sql = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                        (tbl,),
+                    ).fetchone()
+                    if row_sql and row_sql[0]:
+                        m = re.search(r"float\s*\[\s*(\d+)\s*\]", str(row_sql[0]), flags=re.IGNORECASE)
+                        if m and int(m.group(1)) != self.embedding_dim:
+                            conn.execute(f"DROP TABLE IF EXISTS {tbl};")
+                    conn.execute(
+                        f"""
+                        CREATE VIRTUAL TABLE IF NOT EXISTS {tbl} USING vec0(
+                            {pk_col} INTEGER PRIMARY KEY,
+                            embedding float[{self.embedding_dim}]
+                        );
+                        """
+                    )
 
             now = _utc_now()
             for td in DEFAULT_TAG_DEFINITIONS:
@@ -2146,7 +2152,7 @@ class HarnessDB:
                 missing_ids,
             ).fetchall():
                 vec = deserialize_f32(pr["embedding_blob"])
-                if vec.size > 0:
+                if vec.size == self.embedding_dim:
                     pages_by_doc.setdefault(pr["doc_id"], []).append(vec)
 
         ids: list[str] = []
@@ -2159,6 +2165,8 @@ class HarnessDB:
                 v = _norm_centroid(pages_by_doc[did])
                 conn.execute("UPDATE documents SET centroid_blob = ? WHERE doc_id = ?", (serialize_f32(v), did))
             else:
+                continue
+            if v.size != self.embedding_dim:
                 continue
             norm = float(np.linalg.norm(v))
             if norm > 1e-8:
@@ -2646,6 +2654,8 @@ class HarnessDB:
                 temp_c: list[tuple[str, int, str, str, str, str, str, float]] = []
                 for row in conn.execute(sql_cnp, doc_params).fetchall():
                     vec = deserialize_f32(row["embedding_blob"])
+                    if vec.shape != q_norm.shape:
+                        continue
                     v_norm = vec / (np.linalg.norm(vec) + 1e-9)
                     dist = float(1.0 - np.dot(q_norm, v_norm))
                     temp_c.append(
@@ -2736,6 +2746,8 @@ class HarnessDB:
                 temp: list[tuple[str, int, str, str, str, float]] = []
                 for row in conn.execute(sql_np, doc_params).fetchall():
                     vec = deserialize_f32(row["embedding_blob"])
+                    if vec.shape != q_norm.shape:
+                        continue
                     v_norm = vec / (np.linalg.norm(vec) + 1e-9)
                     dist = float(1.0 - np.dot(q_norm, v_norm))
                     temp.append((row["doc_id"], int(row["page_num"]), row["filename"], row["topic"], row["snippet"], dist))

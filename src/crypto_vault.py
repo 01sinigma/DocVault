@@ -621,11 +621,13 @@ class _VaultConnProxy:
 class VaultSession:
     """In-memory SQLite session backed by AES-256-GCM harness.db.enc (zero plaintext DB on disk)."""
 
-    def __init__(self, db_path: Path, passphrase: str) -> None:
+    def __init__(self, db_path: Path, passphrase: str, *, cfg: Any = None) -> None:
         self.plain_db_path = db_path
         self.enc_db_path = _enc_sibling(db_path)
         self.lock_path = self.enc_db_path.with_name(self.enc_db_path.name + ".lock")
         self.passphrase = passphrase
+        self._cfg = cfg
+        self._rekeyed_old_key = ""
         if not self.passphrase:
             raise VaultKeyError("Для работы с зашифрованной базой задайте HARNESS_MASTER_KEY или разблокируйте хранилище.")
 
@@ -671,6 +673,20 @@ class VaultSession:
         for suf in ("-wal", "-shm"):
             Path(str(self.plain_db_path) + suf).unlink(missing_ok=True)
 
+    def _sync_active_session_key(self) -> None:
+        old_key = self._rekeyed_old_key
+        if not old_key:
+            return
+        with _SESSIONS_GUARD:
+            old_key = self._rekeyed_old_key
+            if not old_key:
+                return
+            db_key = str(self.plain_db_path.resolve())
+            if _ACTIVE_SESSIONS.get((db_key, old_key)) is self:
+                _ACTIVE_SESSIONS.pop((db_key, old_key), None)
+                _ACTIVE_SESSIONS[(db_key, self.passphrase)] = self
+            self._rekeyed_old_key = ""
+
     def _reload_from_disk_locked(self) -> bool:
         if not self.enc_db_path.is_file():
             return False
@@ -681,7 +697,28 @@ class VaultSession:
         enc_raw = self.enc_db_path.read_bytes()
         cur_hash = hashlib.sha256(enc_raw).hexdigest()
         if cur_hash and cur_hash != self._loaded_enc_hash:
-            raw_bytes = decrypt_bytes(enc_raw, self.passphrase, kind="sqlite_db")
+            try:
+                raw_bytes = decrypt_bytes(enc_raw, self.passphrase, kind="sqlite_db")
+            except VaultKeyError:
+                if self._cfg is None or is_manually_locked(self._cfg):
+                    raise
+                try:
+                    from .vault_ipc import fetch_key_from_coordinator, get_manual_lock_from_coordinator
+
+                    if get_manual_lock_from_coordinator(self._cfg):
+                        raise VaultKeyError("Хранилище заблокировано: введите мастер-ключ (HARNESS_MASTER_KEY).")
+                    new_key = fetch_key_from_coordinator(self._cfg)
+                except VaultKeyError:
+                    raise
+                except Exception:
+                    new_key = ""
+                if not new_key or new_key == self.passphrase:
+                    raise
+                raw_bytes = decrypt_bytes(enc_raw, new_key, kind="sqlite_db")
+                if not self._rekeyed_old_key:
+                    self._rekeyed_old_key = self.passphrase
+                self.passphrase = new_key
+                set_session_master_key(self._cfg, new_key, persist_keyring=False)
             old = self._conn
             self._conn = _open_memory_sqlite(raw_bytes)
             if old is not None:
@@ -710,73 +747,79 @@ class VaultSession:
 
     def refresh_if_changed(self) -> bool:
         """Reload in-memory SQLite DB if another process updated harness.db.enc."""
-        with self._mem_lock:
-            if self._tx_depth > 0:
-                return False
-            with vault_file_lock(self.lock_path):
-                return self._reload_from_disk_locked()
+        try:
+            with self._mem_lock:
+                if self._tx_depth > 0:
+                    return False
+                with vault_file_lock(self.lock_path):
+                    return self._reload_from_disk_locked()
+        finally:
+            self._sync_active_session_key()
 
     @contextmanager
     def connection_context(self) -> Iterator[_VaultConnProxy]:
         """Thread- and process-safe transaction context with automatic atomic refresh & seal on mutation."""
-        with self._mem_lock:
-            outer = self._tx_depth == 0
-            lock_entered = False
-            tx_entered = False
-            failed = False
-            try:
-                if outer:
-                    self._file_lock_ctx = vault_file_lock(self.lock_path)
-                    self._file_lock_ctx.__enter__()
-                    lock_entered = True
-                    if self._batch_depth == 0:
-                        self._reload_from_disk_locked()
-                    assert self._conn is not None
-                    self._changes_before = self._conn.total_changes
-                    self._schema_before = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
-                    self._user_ver_before = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-                self._tx_depth += 1
-                tx_entered = True
-                assert self._conn is not None
-                yield _VaultConnProxy(self._conn, suppress_commit=self._batch_depth > 0)
-            except Exception:
-                failed = True
-                if outer and tx_entered and self._conn is not None:
-                    try:
-                        self._conn.rollback()
-                    except Exception:
-                        pass
-                    if self.enc_db_path.is_file():
-                        self._loaded_enc_hash = ""
-                        try:
+        try:
+            with self._mem_lock:
+                outer = self._tx_depth == 0
+                lock_entered = False
+                tx_entered = False
+                failed = False
+                try:
+                    if outer:
+                        self._file_lock_ctx = vault_file_lock(self.lock_path)
+                        self._file_lock_ctx.__enter__()
+                        lock_entered = True
+                        if self._batch_depth == 0:
                             self._reload_from_disk_locked()
+                        assert self._conn is not None
+                        self._changes_before = self._conn.total_changes
+                        self._schema_before = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
+                        self._user_ver_before = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+                    self._tx_depth += 1
+                    tx_entered = True
+                    assert self._conn is not None
+                    yield _VaultConnProxy(self._conn, suppress_commit=self._batch_depth > 0)
+                except Exception:
+                    failed = True
+                    if outer and tx_entered and self._conn is not None:
+                        try:
+                            self._conn.rollback()
                         except Exception:
                             pass
-                raise
-            finally:
-                if tx_entered:
-                    self._tx_depth -= 1
-                if outer and lock_entered:
-                    try:
-                        if tx_entered and not failed and self._conn is not None:
-                            ch_after = self._conn.total_changes
-                            sc_after = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
-                            uv_after = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-                            mutated = (
-                                ch_after > self._changes_before
-                                or sc_after != self._schema_before
-                                or uv_after != self._user_ver_before
-                            )
-                            if mutated:
-                                self._conn.commit()
-                                self._dirty = True
-                                if self._batch_depth == 0:
-                                    self._write_encrypted_locked()
-                    finally:
-                        ctx = self._file_lock_ctx
-                        self._file_lock_ctx = None
-                        if ctx is not None:
-                            ctx.__exit__(None, None, None)
+                        if self.enc_db_path.is_file():
+                            self._loaded_enc_hash = ""
+                            try:
+                                self._reload_from_disk_locked()
+                            except Exception:
+                                pass
+                    raise
+                finally:
+                    if tx_entered:
+                        self._tx_depth -= 1
+                    if outer and lock_entered:
+                        try:
+                            if tx_entered and not failed and self._conn is not None:
+                                ch_after = self._conn.total_changes
+                                sc_after = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
+                                uv_after = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+                                mutated = (
+                                    ch_after > self._changes_before
+                                    or sc_after != self._schema_before
+                                    or uv_after != self._user_ver_before
+                                )
+                                if mutated:
+                                    self._conn.commit()
+                                    self._dirty = True
+                                    if self._batch_depth == 0:
+                                        self._write_encrypted_locked()
+                        finally:
+                            ctx = self._file_lock_ctx
+                            self._file_lock_ctx = None
+                            if ctx is not None:
+                                ctx.__exit__(None, None, None)
+        finally:
+            self._sync_active_session_key()
 
     @contextmanager
     def batch_write(self) -> Iterator[None]:
@@ -815,42 +858,45 @@ class VaultSession:
         """Encrypt in-memory DB back to .db.enc under lock, optionally write encrypted backup."""
         backup_enc: Path | None = None
         skipped_unchanged = False
-        with self._mem_lock:
-            with vault_file_lock(self.lock_path):
-                if self._conn is not None:
-                    has_enc = self.enc_db_path.is_file()
-                    if not self._dirty and has_enc:
-                        # Refresh before sealing/backing up so stale in-memory DB never overwrites another process's writes.
-                        self._reload_from_disk_locked()
-                    if not self._dirty and has_enc and backups_dir is None:
-                        skipped_unchanged = True
-                    else:
-                        if self._dirty or not has_enc:
-                            self._write_encrypted_locked()
-                        if backups_dir is not None:
-                            backups_dir.mkdir(parents=True, exist_ok=True)
-                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            backup_enc = backups_dir / f"harness_{stamp}.db.enc"
-                            idx = 1
-                            while backup_enc.exists():
-                                backup_enc = backups_dir / f"harness_{stamp}_{idx}.db.enc"
-                                idx += 1
-                            raw_bytes = self._conn.serialize()
-                            _atomic_write_bytes(
-                                backup_enc,
-                                encrypt_bytes(raw_bytes, self.passphrase, kind="sqlite_backup"),
-                                mode=0o600,
-                            )
-                            for old_plain in backups_dir.glob("harness_*.db"):
-                                old_plain.unlink(missing_ok=True)
-                            backups = sorted(
-                                backups_dir.glob("harness_*.db.enc"),
-                                key=lambda p: p.stat().st_mtime,
-                                reverse=True,
-                            )
-                            for old in backups[max(1, keep_count) :]:
-                                old.unlink(missing_ok=True)
-                self._remove_plain_db_files()
+        try:
+            with self._mem_lock:
+                with vault_file_lock(self.lock_path):
+                    if self._conn is not None:
+                        has_enc = self.enc_db_path.is_file()
+                        if not self._dirty and has_enc:
+                            # Refresh before sealing/backing up so stale in-memory DB never overwrites another process's writes.
+                            self._reload_from_disk_locked()
+                        if not self._dirty and has_enc and backups_dir is None:
+                            skipped_unchanged = True
+                        else:
+                            if self._dirty or not has_enc:
+                                self._write_encrypted_locked()
+                            if backups_dir is not None:
+                                backups_dir.mkdir(parents=True, exist_ok=True)
+                                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                                backup_enc = backups_dir / f"harness_{stamp}.db.enc"
+                                idx = 1
+                                while backup_enc.exists():
+                                    backup_enc = backups_dir / f"harness_{stamp}_{idx}.db.enc"
+                                    idx += 1
+                                raw_bytes = self._conn.serialize()
+                                _atomic_write_bytes(
+                                    backup_enc,
+                                    encrypt_bytes(raw_bytes, self.passphrase, kind="sqlite_backup"),
+                                    mode=0o600,
+                                )
+                                for old_plain in backups_dir.glob("harness_*.db"):
+                                    old_plain.unlink(missing_ok=True)
+                                backups = sorted(
+                                    backups_dir.glob("harness_*.db.enc"),
+                                    key=lambda p: p.stat().st_mtime,
+                                    reverse=True,
+                                )
+                                for old in backups[max(1, keep_count) :]:
+                                    old.unlink(missing_ok=True)
+                    self._remove_plain_db_files()
+        finally:
+            self._sync_active_session_key()
         return {
             "ok": True,
             "enc_db": str(self.enc_db_path),
@@ -889,7 +935,7 @@ def get_active_vault_session(cfg: Any) -> VaultSession | None:
         key = (str(cfg.db_path.resolve()), passphrase)
         sess = _ACTIVE_SESSIONS.get(key)
         if sess is None or sess._conn is None:
-            sess = VaultSession(cfg.db_path, passphrase)
+            sess = VaultSession(cfg.db_path, passphrase, cfg=cfg)
             _ACTIVE_SESSIONS[key] = sess
         return sess
 
@@ -1034,6 +1080,24 @@ def _rekey_target_spec(path: Path) -> tuple[str, tuple[str, ...], bool]:
     return "parsed_bin", ("parsed_text", "parsed_md", "parsed_json", "parsed_png", "generic"), True
 
 
+def _snapshot_rekey_backup(target: Path) -> Path:
+    bak = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.rekey.bak")
+    try:
+        with target.open("rb") as src, bak.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if os.name != "nt":
+            os.chmod(bak, 0o600)
+        return bak
+    except Exception:
+        try:
+            bak.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def rekey_vault(cfg: Any, old_passphrase: str, new_passphrase: str) -> dict[str, Any]:
     """Atomically re-encrypt DB, parsed artifacts, Obsidian bundle, and backups under a new passphrase."""
     if not new_passphrase or not str(new_passphrase).strip():
@@ -1053,29 +1117,30 @@ def rekey_vault(cfg: Any, old_passphrase: str, new_passphrase: str) -> dict[str,
 
     enc_db = _enc_sibling(cfg.db_path)
     lock_path = enc_db.with_name(enc_db.name + ".lock")
-    targets: list[tuple[Path, str, tuple[str, ...], bool, str]] = []
-    if enc_db.is_file():
-        targets.append((enc_db, "sqlite_db", (), False, "db"))
-    if cfg.parsed_dir.is_dir():
-        for p in sorted(cfg.parsed_dir.rglob("*.enc")):
-            if p.is_file():
-                kind, fb, fast = _rekey_target_spec(p)
-                targets.append((p, kind, fb, fast, "parsed"))
-    bundle_path = cfg.obsidian_export_dir / "vault_bundle.enc"
-    if bundle_path.is_file():
-        targets.append((bundle_path, "obsidian_bundle", ("generic",), True, "obsidian"))
-    if cfg.backups_dir.is_dir():
-        for b in sorted(cfg.backups_dir.glob("*.db.enc")):
-            if b.is_file():
-                targets.append((b, "sqlite_backup", ("sqlite_db", "generic"), False, "backup"))
-
     staged: list[tuple[Path, Path, str]] = []
+    backups: list[tuple[Path, Path]] = []
     db_rekeyed = False
     parsed_rekeyed = 0
     backups_rekeyed = 0
     obsidian_rekeyed = False
 
     with vault_file_lock(lock_path):
+        targets: list[tuple[Path, str, tuple[str, ...], bool, str]] = []
+        if enc_db.is_file():
+            targets.append((enc_db, "sqlite_db", (), False, "db"))
+        if cfg.parsed_dir.is_dir():
+            for p in sorted(cfg.parsed_dir.rglob("*.enc")):
+                if p.is_file():
+                    kind, fb, fast = _rekey_target_spec(p)
+                    targets.append((p, kind, fb, fast, "parsed"))
+        bundle_path = cfg.obsidian_export_dir / "vault_bundle.enc"
+        if bundle_path.is_file():
+            targets.append((bundle_path, "obsidian_bundle", ("generic",), True, "obsidian"))
+        if cfg.backups_dir.is_dir():
+            for b in sorted(cfg.backups_dir.glob("*.db.enc")):
+                if b.is_file():
+                    targets.append((b, "sqlite_backup", ("sqlite_db", "generic"), False, "backup"))
+
         try:
             for target, kind, fallback_kinds, fast_kdf, category in targets:
                 raw_plain = decrypt_bytes(
@@ -1087,26 +1152,62 @@ def rekey_vault(cfg: Any, old_passphrase: str, new_passphrase: str) -> dict[str,
                 new_blob = encrypt_bytes(raw_plain, new_passphrase, kind=kind, fast_kdf=fast_kdf)
                 tmp = _stage_bytes_temp(target, new_blob, mode=0o600, suffix="rekey.part")
                 staged.append((tmp, target, category))
+            for _, target, _ in staged:
+                backups.append((_snapshot_rekey_backup(target), target))
         except Exception:
             for tmp, _, _ in staged:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+            for bak, _ in backups:
+                try:
+                    bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
 
         touched_dirs: set[Path] = set()
-        for tmp, target, category in staged:
-            tmp.replace(target)
-            touched_dirs.add(target.parent)
-            if category == "db":
-                db_rekeyed = True
-            elif category == "parsed":
-                parsed_rekeyed += 1
-            elif category == "backup":
-                backups_rekeyed += 1
-            elif category == "obsidian":
-                obsidian_rekeyed = True
+        replaced: list[tuple[Path, Path]] = []
+        try:
+            for (tmp, target, category), (bak, _) in zip(staged, backups):
+                tmp.replace(target)
+                replaced.append((bak, target))
+                touched_dirs.add(target.parent)
+                if category == "db":
+                    db_rekeyed = True
+                elif category == "parsed":
+                    parsed_rekeyed += 1
+                elif category == "backup":
+                    backups_rekeyed += 1
+                elif category == "obsidian":
+                    obsidian_rekeyed = True
+        except Exception:
+            for bak, target in reversed(replaced):
+                try:
+                    bak.replace(target)
+                    touched_dirs.add(target.parent)
+                except OSError:
+                    pass
+            for tmp, _, _ in staged:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for bak, _ in backups:
+                try:
+                    bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for parent_dir in touched_dirs:
+                _fsync_dir(parent_dir)
+            raise
+
+        for bak, _ in backups:
+            try:
+                bak.unlink(missing_ok=True)
+            except OSError:
+                pass
         for parent_dir in touched_dirs:
             _fsync_dir(parent_dir)
 

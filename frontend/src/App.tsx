@@ -147,6 +147,7 @@ export function App() {
     'quickstart',
   );
   const [systemSubTabNonce, setSystemSubTabNonce] = useState(0);
+  const [hwRevision, setHwRevision] = useState(0);
   const [restarting, setRestarting] = useState(false);
   const [restartBusy, setRestartBusy] = useState(false);
   const [upgradeBusy, setUpgradeBusy] = useState(false);
@@ -329,6 +330,9 @@ export function App() {
     onStateChanged: (data) => {
       if (data.kind === 'system_update' && data.restart_required === true) {
         setRestartRequired(true);
+      }
+      if (data.kind === 'hardware_calibrated' || data.kind === 'preferences') {
+        setHwRevision((n) => n + 1);
       }
       if (data.reason === 'vault_unlocked') {
         setVaultStatus((prev) => (prev ? { ...prev, vault_locked: false } : prev));
@@ -725,7 +729,7 @@ export function App() {
               type="button"
               onClick={() => openUploadWithItems([])}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
               title={t('uploadBtnTitle')}
             >
               <Upload className="h-3.5 w-3.5" />
@@ -743,7 +747,7 @@ export function App() {
               <FolderSync className="h-3.5 w-3.5" />
               <span className="hidden md:inline">INBOX</span>
               {(status?.pending_inbox_files || 0) > 0 && (
-                <span className="rounded-full px-1.5 text-[10px] font-bold text-white" style={{ background: 'var(--warn)' }}>
+                <span className="rounded-full px-1.5 text-[10px] font-bold text-white" style={{ background: 'var(--warn-solid)' }}>
                   {status?.pending_inbox_files}
                 </span>
               )}
@@ -815,7 +819,7 @@ export function App() {
                 disabled={restartBusy}
                 onClick={() => void handleRestartServer()}
                 className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-solid)' }}
               >
                 <RefreshCw className={`h-3 w-3 ${restartBusy ? 'animate-spin' : ''}`} />
                 <span>{t('restartNowBtn')}</span>
@@ -865,7 +869,7 @@ export function App() {
                   disabled={upgradeBusy || Boolean(activeUpgradeJob)}
                   onClick={() => void handleStartArchiveUpgrade('missing_only')}
                   className="rounded-md px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-solid)' }}
                 >
                   {t('upgradeMissingBtn')}
                 </button>
@@ -967,6 +971,7 @@ export function App() {
               vaultStatus={vaultStatus}
               initialSubTab={systemInitialSubTab}
               subTabNonce={systemSubTabNonce}
+              hwRevision={hwRevision}
               activeJobs={activeJobs}
               restartBusy={restartBusy}
               onTriggerRestart={handleRestartServer}
@@ -1086,7 +1091,7 @@ export function App() {
                 void handleStartArchiveUpgrade('all');
               }}
               className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               {t('upgradeConfirmAllSubmit')}
             </button>

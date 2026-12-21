@@ -5,8 +5,10 @@
 )
 
 $ErrorActionPreference = "Stop"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
-[Console]::InputEncoding  = [System.Text.UTF8Encoding]::new()
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+    [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new()
+} catch {}
 $env:PYTHONUTF8 = "1"
 
 $InstallDev = $Dev.IsPresent

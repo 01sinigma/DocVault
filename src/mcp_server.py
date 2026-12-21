@@ -44,7 +44,7 @@ from .desktop_integration import (
 )
 from .embedder import LocalEmbedder
 from .evidence import attach_evidence_to_items, build_compact_evidence, build_evidence
-from .hardware import detect_hardware, get_compute_plan
+from .hardware import detect_hardware, get_compute_plan, get_resource_guard
 from .i18n import resolve_locale, t as i18n_t, tag_display_name, topic_display_name
 from .ingest import (
     _detect_inbox_hints,
@@ -59,7 +59,7 @@ from .ingest import (
 from .logging_utils import log_event
 from .model_lifecycle import get_loaded_models_status
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
-from .parser import extract_entities, extract_markdown_tables, render_pdf_page_png
+from .parser import VISUAL_OCR_EXTENSIONS, extract_entities, extract_markdown_tables, render_pdf_page_png
 from .reranker import LocalReranker
 from .runtime import get_model_manager, get_shared_pipeline
 from .vault_ipc import notify_coordinator_change
@@ -260,14 +260,13 @@ def _create_embedder(cfg: HarnessConfig) -> LocalEmbedder:
 
 
 def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
-    global _CFG, _CFG_MTIME, _DB, _EMBEDDER, _RERANKER
+    global _CFG, _CFG_MTIME, _DB, _RERANKER
     in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     if _CFG is not None and _DB is not None and _CFG_MTIME == 0.0:
         if _CFG.encrypt_vault:
             refresh_active_vault_session(_CFG)
-        if _EMBEDDER is None:
-            _EMBEDDER = _create_embedder(_CFG)
-        return _CFG, _DB, _EMBEDDER
+        embedder = _EMBEDDER if _EMBEDDER is not None else _create_embedder(_CFG)
+        return _CFG, _DB, embedder
 
     prev_cfg = _CFG
     cfg_reloaded = False
@@ -294,9 +293,8 @@ def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
     if in_pytest and not cfg_reloaded and _CFG is not None and _DB is not None:
         if _CFG.encrypt_vault:
             refresh_active_vault_session(_CFG)
-        if _EMBEDDER is None:
-            _EMBEDDER = _create_embedder(_CFG)
-        return _CFG, _DB, _EMBEDDER
+        embedder = _EMBEDDER if _EMBEDDER is not None else _create_embedder(_CFG)
+        return _CFG, _DB, embedder
 
     db_target_changed = (
         cfg_reloaded
@@ -312,17 +310,8 @@ def _get_runtime() -> tuple[HarnessConfig, HarnessDB, LocalEmbedder]:
     elif _CFG.encrypt_vault:
         refresh_active_vault_session(_CFG)
 
-    embedder_changed = (
-        cfg_reloaded
-        and prev_cfg is not None
-        and (
-            prev_cfg.embedding_model_name != _CFG.embedding_model_name
-            or prev_cfg.embedder_cache_dir != _CFG.embedder_cache_dir
-        )
-    )
-    if _EMBEDDER is None or embedder_changed:
-        _EMBEDDER = _create_embedder(_CFG)
-    return _CFG, _DB, _EMBEDDER
+    embedder = _EMBEDDER if _EMBEDDER is not None else _create_embedder(_CFG)
+    return _CFG, _DB, embedder
 
 
 def _notify_ui_change(cfg: HarnessConfig, tool_name: str) -> None:
@@ -700,15 +689,19 @@ def ingest_file_now(
     cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
     _ = db_rt
     topic_hint, _ = _detect_inbox_hints(target, cfg)
-    res = run_ingest_file(
-        target,
-        cfg,
-        db,
-        parser,
-        embedder,
-        move_from_inbox=False,
-        forced_topic=topic_hint,
-    )
+    with get_resource_guard().dynamic_slot(
+        get_compute_plan(cfg),
+        is_heavy=(target.suffix.lower() in VISUAL_OCR_EXTENSIONS),
+    ):
+        res = run_ingest_file(
+            target,
+            cfg,
+            db,
+            parser,
+            embedder,
+            move_from_inbox=False,
+            forced_topic=topic_hint,
+        )
     if res.get("status") in {"ingested", "quarantined"}:
         _notify_ui_change(cfg, "ingest_file_now")
     return res

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,7 +12,6 @@ import numpy as np
 
 from .config import HarnessConfig, to_portable_relpath
 from .crypto_vault import (
-    get_active_vault_session,
     seal_active_vault_session,
     write_protected_text,
 )
@@ -42,6 +41,7 @@ from .parser import (
 
 _SEAL_EVERY_DOCS = 20
 _SAMPLE_LIMIT = 10
+_UPGRADE_LOCK = threading.Lock()
 
 
 def _portable_rel_str(val: Any) -> str:
@@ -400,10 +400,21 @@ def compute_upgrade_plan(
                 int(pr["nonempty_pages"] or 0),
                 int(pr["bad_emb_count"] or 0),
             )
-        chunk_counts: dict[str, int] = {
-            str(cr["doc_id"]): int(cr["chunk_count"] or 0)
-            for cr in conn.execute("SELECT doc_id, COUNT(*) AS chunk_count FROM chunks GROUP BY doc_id").fetchall()
-        }
+        chunk_stats: dict[str, tuple[int, int]] = {}
+        for cr in conn.execute(
+            """
+            SELECT doc_id,
+                   COUNT(*) AS chunk_count,
+                   SUM(CASE WHEN embedding_blob IS NOT NULL AND length(embedding_blob) != ? THEN 1 ELSE 0 END) AS bad_chunk_emb_count
+            FROM chunks
+            GROUP BY doc_id
+            """,
+            (expected_blob_bytes,),
+        ).fetchall():
+            chunk_stats[str(cr["doc_id"])] = (
+                int(cr["chunk_count"] or 0),
+                int(cr["bad_chunk_emb_count"] or 0),
+            )
 
     stale_parse: list[str] = []
     stale_parse_by_format_raw: dict[str, int] = {}
@@ -422,7 +433,7 @@ def compute_upgrade_plan(
             truncated_docs += 1
 
         page_total, nonempty_pages, bad_emb_count = page_stats.get(did, (0, 0, 0))
-        chunk_count = chunk_counts.get(did, 0)
+        chunk_count, mismatched_chunk_emb_count = chunk_stats.get(did, (0, 0))
         parse_ver = int(row["parse_version"] or 0)
         chunk_ver = int(row["chunk_version"] or 0)
         tag_ver = int(row["tag_version"] or 0)
@@ -430,12 +441,18 @@ def compute_upgrade_plan(
         centroid_blob = row["centroid_blob"]
         doc_ext = Path(str(row["original_filename"] or row["filename"] or row["archive_path"] or "")).suffix.lower() or "unknown"
         expected_parse_ver = get_parse_version_for_ext("" if doc_ext == "unknown" else doc_ext)
+        sig_mismatch = doc_embed_sig != "" and doc_embed_sig != cfg.embed_signature
 
         if parse_ver < expected_parse_ver:
             stale_parse.append(did)
             reasons.append("stale_parse")
             stale_parse_by_format_raw[doc_ext] = stale_parse_by_format_raw.get(doc_ext, 0) + 1
-        if page_total > 0 and (chunk_ver < CHUNK_PIPELINE_VERSION or (nonempty_pages > 0 and chunk_count == 0)):
+        if page_total > 0 and (
+            chunk_ver < CHUNK_PIPELINE_VERSION
+            or (nonempty_pages > 0 and chunk_count == 0)
+            or mismatched_chunk_emb_count > 0
+            or sig_mismatch
+        ):
             missing_chunks.append(did)
             reasons.append("missing_chunks")
         if tag_ver < TAG_RULES_VERSION:
@@ -445,7 +462,8 @@ def compute_upgrade_plan(
             centroid_blob is None
             or len(centroid_blob) != expected_blob_bytes
             or bad_emb_count > 0
-            or (doc_embed_sig != "" and doc_embed_sig != cfg.embed_signature)
+            or mismatched_chunk_emb_count > 0
+            or sig_mismatch
         ):
             stale_embeddings.append(did)
             reasons.append("stale_embeddings")
@@ -541,7 +559,52 @@ def run_archive_upgrade(
     """Upgrade stale/missing derived archive artifacts non-destructively in place."""
     if scope not in {"missing_only", "all"}:
         raise ValueError(f"Unsupported upgrade scope: {scope}")
+    if not _UPGRADE_LOCK.acquire(blocking=False):
+        return {
+            "ok": False,
+            "busy": True,
+            "error": "upgrade_already_running",
+            "scope": scope,
+            "cancelled": False,
+        }
+    try:
+        return _run_archive_upgrade_locked(
+            cfg,
+            db,
+            parser,
+            embedder,
+            scope=scope,
+            include_reparse=include_reparse,
+            include_embeddings=include_embeddings,
+            include_chunks=include_chunks,
+            include_tags_relations=include_tags_relations,
+            include_quarantine=include_quarantine,
+            doc_ids=doc_ids,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+            actor=actor,
+        )
+    finally:
+        _UPGRADE_LOCK.release()
 
+
+def _run_archive_upgrade_locked(
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    parser: DocumentParser,
+    embedder: LocalEmbedder,
+    *,
+    scope: str = "missing_only",
+    include_reparse: bool = True,
+    include_embeddings: bool = True,
+    include_chunks: bool = True,
+    include_tags_relations: bool = True,
+    include_quarantine: bool = False,
+    doc_ids: list[str] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    actor: str = "upgrade_engine",
+) -> dict[str, Any]:
     plan = compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=True)
     stale_parse_set = set(plan["affected_doc_ids"]["stale_parse"])
     missing_chunks_set = set(plan["affected_doc_ids"]["missing_chunks"])
@@ -570,18 +633,28 @@ def run_archive_upgrade(
     guard = get_resource_guard()
     workers = max(1, int(hw_plan.ingest_workers))
 
+    root_res = cfg.root_dir.resolve()
     visual_reparse_map: dict[str, bool] = {}
     if candidate_ids:
+        candidate_set = set(candidate_ids)
         with db._connect() as conn:
             meta_rows = conn.execute(
-                "SELECT doc_id, original_filename, filename, archive_path FROM documents"
+                "SELECT doc_id, original_filename, filename, archive_path, original_path FROM documents"
             ).fetchall()
-        ext_by_id = {
-            str(r["doc_id"]): Path(
+        ext_by_id: dict[str, str] = {}
+        size_by_id: dict[str, int] = {}
+        for r in meta_rows:
+            r_did = str(r["doc_id"])
+            if r_did not in candidate_set:
+                continue
+            ext_by_id[r_did] = Path(
                 str(r["original_filename"] or r["filename"] or r["archive_path"] or "")
             ).suffix.lower()
-            for r in meta_rows
-        }
+            src_p = _locate_source_file(root_res, cfg.root_dir, r["original_path"], r["archive_path"])
+            try:
+                size_by_id[r_did] = int(src_p.stat().st_size) if src_p is not None else 0
+            except OSError:
+                size_by_id[r_did] = 0
         for did in candidate_ids:
             do_reparse_hint = (
                 bool(include_reparse)
@@ -591,9 +664,8 @@ def run_archive_upgrade(
             visual_reparse_map[did] = do_reparse_hint and (
                 ext_by_id.get(did, "") in VISUAL_OCR_EXTENSIONS
             )
-        candidate_ids.sort(key=lambda did: (visual_reparse_map.get(did, False), did))
+        candidate_ids.sort(key=lambda did: (visual_reparse_map.get(did, False), size_by_id.get(did, 0), did))
 
-    root_res = cfg.root_dir.resolve()
     expected_blob_bytes = int(cfg.embedding_dimensions) * 4
     total_docs = len(candidate_ids)
     documents_updated = 0
@@ -623,15 +695,24 @@ def run_archive_upgrade(
         reparse_payload: dict[str, Any] | None = None
         patch_payload: dict[str, Any] | None = None
 
+        with _INGEST_THREAD_LOCK:
+            if cancelled:
+                return
+        if cancel_check is not None and cancel_check():
+            with _INGEST_THREAD_LOCK:
+                cancelled = True
+            return
+        guard.wait_for_ram_headroom(hw_plan.min_free_ram_mb)
+        with _INGEST_THREAD_LOCK:
+            if cancelled:
+                return
+        if cancel_check is not None and cancel_check():
+            with _INGEST_THREAD_LOCK:
+                cancelled = True
+            return
+
         # Stage 1: parallel read/parse/chunk/embed outside _INGEST_THREAD_LOCK.
         with guard.dynamic_slot(hw_plan, is_heavy=is_visual_reparse):
-            with _INGEST_THREAD_LOCK:
-                if cancelled:
-                    return
-            if cancel_check is not None and cancel_check():
-                with _INGEST_THREAD_LOCK:
-                    cancelled = True
-                return
 
             with db._connect() as conn:
                 row = conn.execute(
@@ -682,7 +763,6 @@ def run_archive_upgrade(
 
             try:
                 if do_reparse and src_path is not None:
-                    guard.wait_for_ram_headroom(hw_plan.min_free_ram_mb)
                     try:
                         fsize = int(src_path.stat().st_size)
                     except OSError:
@@ -698,6 +778,24 @@ def run_archive_upgrade(
                         merged_pages, merged_tables, kept_vlm = _merge_protected_pages(
                             parsed.pages, parsed.tables, protected
                         )
+                        if doc_ext == ".pdf":
+                            prior_by_page = {int(pr["page_num"]): pr for pr in existing_page_rows}
+                            for p in merged_pages:
+                                if str(p.get("text_source") or "parser") != "parser":
+                                    continue
+                                prior = prior_by_page.get(int(p["page_num"]))
+                                if prior is None:
+                                    continue
+                                if not p.get("screenshot_path"):
+                                    prior_shot = str(prior["screenshot_path"] or "")
+                                    if prior_shot:
+                                        p["screenshot_path"] = prior_shot
+                                if (
+                                    p.get("needs_vlm_ocr")
+                                    and not bool(prior["needs_vlm_ocr"])
+                                    and str(p.get("text") or "").strip() == str(prior["text"] or "").strip()
+                                ):
+                                    p["needs_vlm_ocr"] = False
 
                         merged_entities: list[dict[str, Any]] = []
                         for p in merged_pages:
@@ -796,6 +894,7 @@ def run_archive_upgrade(
                             reparse_payload = {
                                 "doc_ext": doc_ext,
                                 "topic": topic,
+                                "header": header,
                                 "locked_fields": locked_fields,
                                 "md_path_raw": row["md_path"],
                                 "json_path_raw": row["json_path"],
@@ -851,8 +950,9 @@ def run_archive_upgrade(
                         if (do_embeddings and db_pages)
                         else []
                     )
+                    want_chunks = do_chunks or (do_embeddings and bool(include_chunks))
                     child_chunks: list[dict[str, Any]] = []
-                    if do_chunks and db_pages:
+                    if want_chunks and db_pages:
                         child_chunks = build_parent_child_chunks(
                             db_pages,
                             filename=filename,
@@ -875,7 +975,7 @@ def run_archive_upgrade(
                     clean_vecs = batch_vecs[n_p + n_c :]
 
                     did_write_embs = do_embeddings and bool(db_pages) and len(p_vecs) == len(db_pages)
-                    did_write_chunks = do_chunks and bool(db_pages) and (
+                    did_write_chunks = want_chunks and bool(db_pages) and (
                         (bool(child_chunks) and len(c_vecs) == len(child_chunks))
                         or not any(p["text"].strip() for p in db_pages)
                     )
@@ -907,6 +1007,7 @@ def run_archive_upgrade(
                             "centroid_vec": centroid_vec,
                             "child_chunks": child_chunks,
                             "c_vecs": c_vecs,
+                            "want_chunks": want_chunks,
                             "did_write_embs": did_write_embs,
                             "did_write_chunks": did_write_chunks,
                             "need_cache": need_cache,
@@ -927,118 +1028,244 @@ def run_archive_upgrade(
             if early_error is not None:
                 errors.append(early_error)
             elif commit_mode == "reparse" and reparse_payload is not None:
+                did_commit = False
+                live_kept_vlm = 0
+                live_chunks_ok = False
+                live_embedded_all_now = False
+                any_live_reembedded = False
                 try:
-                    sess = get_active_vault_session(cfg) if cfg.encrypt_vault else None
-                    batch_ctx = sess.batch_write() if sess is not None else nullcontext()
-                    with batch_ctx:
-                        db.add_pages_and_tables(
-                            doc_id=doc_id,
-                            filename=filename,
-                            topic=reparse_payload["topic"],
-                            pages=reparse_payload["merged_pages"],
-                            embeddings=reparse_payload["final_page_vecs"],
-                            tables=reparse_payload["merged_tables"],
-                            update_centroid=True,
-                        )
+                    with db.batch_write():
                         with db._connect() as conn:
-                            set_parts = ["page_count = ?", "status = ?"]
-                            params: list[Any] = [len(reparse_payload["merged_pages"]), reparse_payload["new_status"]]
-                            if "outline" not in reparse_payload["locked_fields"]:
-                                set_parts.append("outline_json = ?")
-                                params.append(json.dumps(reparse_payload["merged_outline"], ensure_ascii=False))
-                            if reparse_payload["clean_centroid"] is not None:
-                                set_parts.append("centroid_blob = ?")
-                                params.append(serialize_f32(reparse_payload["clean_centroid"]))
-                            params.append(doc_id)
-                            conn.execute(f"UPDATE documents SET {', '.join(set_parts)} WHERE doc_id = ?", params)
-                            conn.commit()
-                        if reparse_payload["chunks_ok"] and reparse_payload["child_chunks"]:
-                            db.add_chunks(
-                                doc_id=doc_id,
-                                chunks=reparse_payload["child_chunks"],
-                                embeddings=reparse_payload["chunk_vecs"],
-                            )
-                        db.add_entities_and_build_relations(doc_id, reparse_payload["merged_entities"])
-                        db.stamp_document_pipeline_versions(
-                            doc_id,
-                            parse_version=get_parse_version_for_ext(reparse_payload["doc_ext"]),
-                            chunk_version=CHUNK_PIPELINE_VERSION if reparse_payload["chunks_ok"] else None,
-                            embed_signature=cfg.embed_signature if reparse_payload["embedded_all_now"] else None,
-                        )
-                        new_md_rel, new_json_rel = _write_parsed_cache(
-                            cfg,
-                            root_res,
-                            doc_id=doc_id,
-                            filename=filename,
-                            md_path_raw=reparse_payload["md_path_raw"],
-                            json_path_raw=reparse_payload["json_path_raw"],
-                            pages=reparse_payload["merged_pages"],
-                            tables=reparse_payload["merged_tables"],
-                            entities=reparse_payload["merged_entities"],
-                            outline=reparse_payload["eff_outline"],
-                            truncated=reparse_payload["truncated"],
-                        )
-                        _update_parsed_cache_paths(db, doc_id, new_md_rel, new_json_rel)
+                            live_row = conn.execute(
+                                """
+                                SELECT doc_id, filename, topic, md_path, json_path,
+                                       locked_fields_json, outline_json, status
+                                FROM documents
+                                WHERE doc_id = ?
+                                """,
+                                (doc_id,),
+                            ).fetchone()
+                        if live_row is not None:
+                            live_filename = str(live_row["filename"] or filename)
+                            live_topic = str(live_row["topic"] or reparse_payload["topic"])
+                            live_locked = _parse_locked_fields(live_row["locked_fields_json"])
+                            live_outline = _parse_json_safe(live_row["outline_json"], [])
+                            if not isinstance(live_outline, list):
+                                live_outline = []
 
-                    preserved_vlm_pages += int(reparse_payload["kept_vlm"])
-                    reparsed += 1
-                    if reparse_payload["embedded_all_now"] or reparse_payload["any_pages_embedded"]:
-                        embeddings_updated += 1
-                    if reparse_payload["chunks_ok"] and reparse_payload["child_chunks"]:
-                        chunks_updated += 1
-                    if doc_id in missing_parsed_set:
-                        parsed_cache_rebuilt += 1
-                    doc_changed = True
-                except Exception as exc:
-                    errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": str(exc)})
-            elif commit_mode == "patch" and patch_payload is not None:
-                try:
-                    sess = get_active_vault_session(cfg) if cfg.encrypt_vault else None
-                    batch_ctx = sess.batch_write() if sess is not None else nullcontext()
-                    with batch_ctx:
-                        if patch_payload["did_write_embs"]:
-                            page_emb_map = {
-                                int(p["page_num"]): vec
-                                for p, vec in zip(patch_payload["db_pages"], patch_payload["p_vecs"])
-                            }
-                            db.update_page_embeddings(
-                                doc_id,
-                                page_emb_map,
-                                centroid=patch_payload["centroid_vec"],
-                                embed_signature=cfg.embed_signature,
+                            live_prot_raw = db.get_protected_pages(doc_id)
+                            live_prot = {int(k): v for k, v in (live_prot_raw or {}).items()}
+                            stage1_pages = reparse_payload["merged_pages"]
+                            stage1_tables = reparse_payload["merged_tables"]
+                            stage1_vecs = reparse_payload["final_page_vecs"]
+                            live_pages, live_tables, live_kept_vlm = _merge_protected_pages(
+                                stage1_pages, stage1_tables, live_prot
                             )
-                            embeddings_updated += 1
-                            doc_changed = True
-                        if patch_payload["did_write_chunks"]:
-                            if patch_payload["child_chunks"]:
+
+                            stage1_vec_by_page = {
+                                int(p["page_num"]): (str(p.get("text") or ""), vec)
+                                for p, vec in zip(stage1_pages, stage1_vecs)
+                            }
+                            live_vecs_opt: list[np.ndarray | None] = [None] * len(live_pages)
+                            reembed_idx: list[int] = []
+                            for idx, p in enumerate(live_pages):
+                                p_num = int(p["page_num"])
+                                prev_entry = stage1_vec_by_page.get(p_num)
+                                if prev_entry is not None and prev_entry[0] == str(p.get("text") or ""):
+                                    live_vecs_opt[idx] = prev_entry[1]
+                                else:
+                                    reembed_idx.append(idx)
+
+                            live_entities = reparse_payload["merged_entities"]
+                            live_chunks_ok = bool(reparse_payload["chunks_ok"])
+                            live_embedded_all_now = bool(reparse_payload["embedded_all_now"])
+                            any_live_reembedded = bool(reembed_idx)
+                            if reembed_idx:
+                                hdr = str(reparse_payload["header"] or "")
+                                re_vecs = embedder.embed_passages(
+                                    [f"{hdr}\n{live_pages[i]['text']}" for i in reembed_idx]
+                                )
+                                for slot_i, vec in zip(reembed_idx, re_vecs):
+                                    live_vecs_opt[slot_i] = vec
+                                live_entities = []
+                                for p in live_pages:
+                                    live_entities.extend(extract_entities(str(p["text"]), int(p["page_num"])))
+                                live_chunks_ok = False
+                            live_final_vecs = [v for v in live_vecs_opt if v is not None]
+                            if len(live_final_vecs) != len(live_pages):
+                                raise RuntimeError(
+                                    f"embedding_count_mismatch:{len(live_final_vecs)}!={len(live_pages)}"
+                                )
+
+                            live_merged_outline = (
+                                _extract_outline_from_pages(live_pages)
+                                if reembed_idx
+                                else reparse_payload["merged_outline"]
+                            )
+                            eff_outline = live_outline if "outline" in live_locked else live_merged_outline
+
+                            db.add_pages_and_tables(
+                                doc_id=doc_id,
+                                filename=live_filename,
+                                topic=live_topic,
+                                pages=live_pages,
+                                embeddings=live_final_vecs,
+                                tables=live_tables,
+                                update_centroid=True,
+                            )
+                            with db._connect() as conn:
+                                set_parts = ["page_count = ?", "status = ?"]
+                                params: list[Any] = [len(live_pages), reparse_payload["new_status"]]
+                                if "outline" not in live_locked:
+                                    set_parts.append("outline_json = ?")
+                                    params.append(json.dumps(live_merged_outline, ensure_ascii=False))
+                                if reparse_payload["clean_centroid"] is not None and not reembed_idx:
+                                    set_parts.append("centroid_blob = ?")
+                                    params.append(serialize_f32(reparse_payload["clean_centroid"]))
+                                params.append(doc_id)
+                                conn.execute(f"UPDATE documents SET {', '.join(set_parts)} WHERE doc_id = ?", params)
+                                conn.commit()
+                            if live_chunks_ok and reparse_payload["child_chunks"]:
                                 db.add_chunks(
                                     doc_id=doc_id,
-                                    chunks=patch_payload["child_chunks"],
-                                    embeddings=patch_payload["c_vecs"],
+                                    chunks=reparse_payload["child_chunks"],
+                                    embeddings=reparse_payload["chunk_vecs"],
                                 )
-                            db.stamp_document_pipeline_versions(doc_id, chunk_version=CHUNK_PIPELINE_VERSION)
-                            chunks_updated += 1
-                            doc_changed = True
-                        if patch_payload["need_cache"]:
-                            eff_outline = patch_payload["existing_outline"] or _extract_outline_from_pages(
-                                patch_payload["db_pages"]
+                            db.add_entities_and_build_relations(doc_id, live_entities)
+                            db.stamp_document_pipeline_versions(
+                                doc_id,
+                                parse_version=get_parse_version_for_ext(reparse_payload["doc_ext"]),
+                                chunk_version=CHUNK_PIPELINE_VERSION if live_chunks_ok else 0,
+                                tag_version=None if include_tags_relations else 0,
+                                embed_signature=cfg.embed_signature if live_embedded_all_now else None,
                             )
                             new_md_rel, new_json_rel = _write_parsed_cache(
                                 cfg,
                                 root_res,
                                 doc_id=doc_id,
-                                filename=filename,
-                                md_path_raw=patch_payload["md_path_raw"],
-                                json_path_raw=patch_payload["json_path_raw"],
-                                pages=patch_payload["db_pages"],
-                                tables=patch_payload["db_tables"],
-                                entities=patch_payload["db_entities"],
+                                filename=live_filename,
+                                md_path_raw=live_row["md_path"],
+                                json_path_raw=live_row["json_path"],
+                                pages=live_pages,
+                                tables=live_tables,
+                                entities=live_entities,
                                 outline=eff_outline,
-                                truncated=(patch_payload["status"] == "truncated"),
+                                truncated=reparse_payload["truncated"],
                             )
                             _update_parsed_cache_paths(db, doc_id, new_md_rel, new_json_rel)
+                            did_commit = True
+
+                    if did_commit:
+                        preserved_vlm_pages += int(live_kept_vlm)
+                        reparsed += 1
+                        if live_embedded_all_now or reparse_payload["any_pages_embedded"] or any_live_reembedded:
+                            embeddings_updated += 1
+                        if live_chunks_ok and reparse_payload["child_chunks"]:
+                            chunks_updated += 1
+                        if doc_id in missing_parsed_set:
                             parsed_cache_rebuilt += 1
-                            doc_changed = True
+                        doc_changed = True
+                except Exception as exc:
+                    errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": str(exc)})
+            elif commit_mode == "patch" and patch_payload is not None:
+                did_emb = False
+                did_chk = False
+                did_cache = False
+                try:
+                    with db.batch_write():
+                        with db._connect() as conn:
+                            live_row = conn.execute(
+                                """
+                                SELECT doc_id, filename, topic, md_path, json_path,
+                                       outline_json, status
+                                FROM documents
+                                WHERE doc_id = ?
+                                """,
+                                (doc_id,),
+                            ).fetchone()
+                            if live_row is not None:
+                                live_page_rows, live_table_rows, live_entity_rows = _load_doc_artifacts(conn, doc_id)
+                        if live_row is not None:
+                            live_filename = str(live_row["filename"] or filename)
+                            live_text_by_page = {int(pr["page_num"]): str(pr["text"] or "") for pr in live_page_rows}
+                            stage1_text_by_page = {
+                                int(p["page_num"]): str(p["text"] or "") for p in patch_payload["db_pages"]
+                            }
+                            unchanged_page_nums = {
+                                p_num
+                                for p_num, s1_txt in stage1_text_by_page.items()
+                                if live_text_by_page.get(p_num) == s1_txt
+                            }
+                            any_page_changed = (
+                                set(live_text_by_page.keys()) != set(stage1_text_by_page.keys())
+                                or len(unchanged_page_nums) != len(stage1_text_by_page)
+                            )
+
+                            chunks_ready_for_sig = not patch_payload["want_chunks"]
+                            if patch_payload["did_write_chunks"] and not any_page_changed:
+                                if patch_payload["child_chunks"]:
+                                    db.add_chunks(
+                                        doc_id=doc_id,
+                                        chunks=patch_payload["child_chunks"],
+                                        embeddings=patch_payload["c_vecs"],
+                                    )
+                                db.stamp_document_pipeline_versions(doc_id, chunk_version=CHUNK_PIPELINE_VERSION)
+                                chunks_ready_for_sig = True
+                                did_chk = True
+
+                            if patch_payload["did_write_embs"]:
+                                page_emb_map = {
+                                    int(p["page_num"]): vec
+                                    for p, vec in zip(patch_payload["db_pages"], patch_payload["p_vecs"])
+                                    if int(p["page_num"]) in unchanged_page_nums
+                                }
+                                if page_emb_map:
+                                    stamp_sig = (
+                                        cfg.embed_signature
+                                        if (not any_page_changed and chunks_ready_for_sig)
+                                        else None
+                                    )
+                                    db.update_page_embeddings(
+                                        doc_id,
+                                        page_emb_map,
+                                        centroid=patch_payload["centroid_vec"] if not any_page_changed else None,
+                                        embed_signature=stamp_sig,
+                                    )
+                                    did_emb = True
+
+                            if patch_payload["need_cache"]:
+                                live_db_pages, live_db_tables, live_db_entities = _rows_to_cache_payload(
+                                    live_page_rows,
+                                    live_table_rows,
+                                    live_entity_rows,
+                                )
+                                live_outline = _parse_json_safe(live_row["outline_json"], [])
+                                if not isinstance(live_outline, list):
+                                    live_outline = []
+                                eff_outline = live_outline or _extract_outline_from_pages(live_db_pages)
+                                new_md_rel, new_json_rel = _write_parsed_cache(
+                                    cfg,
+                                    root_res,
+                                    doc_id=doc_id,
+                                    filename=live_filename,
+                                    md_path_raw=live_row["md_path"],
+                                    json_path_raw=live_row["json_path"],
+                                    pages=live_db_pages,
+                                    tables=live_db_tables,
+                                    entities=live_db_entities,
+                                    outline=eff_outline,
+                                    truncated=(str(live_row["status"] or "") == "truncated"),
+                                )
+                                _update_parsed_cache_paths(db, doc_id, new_md_rel, new_json_rel)
+                                did_cache = True
+
+                    if did_emb:
+                        embeddings_updated += 1
+                    if did_chk:
+                        chunks_updated += 1
+                    if did_cache:
+                        parsed_cache_rebuilt += 1
+                    doc_changed = did_emb or did_chk or did_cache
                 except Exception as exc:
                     errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": str(exc)})
 
@@ -1148,9 +1375,9 @@ def run_archive_upgrade(
                     break
                 quarantine_retried += 1
                 try:
-                    q_res = retry_quarantine_file(fn, cfg, db, parser, embedder)
+                    q_res = retry_quarantine_file(fn, cfg, db, parser, embedder, force=False)
                     status = str(q_res.get("status") or "")
-                    if status in {"ingested", "duplicate"}:
+                    if status in {"ingested", "duplicate", "zip_unpacked"}:
                         quarantine_succeeded += 1
                     else:
                         errors.append(
@@ -1238,9 +1465,7 @@ def run_lightweight_upgrade_if_enabled(
     tags_res: dict[str, Any] = {}
 
     with _INGEST_THREAD_LOCK:
-        sess = get_active_vault_session(cfg) if cfg.encrypt_vault else None
-        batch_ctx = sess.batch_write() if sess is not None else nullcontext()
-        with batch_ctx:
+        with db.batch_write():
             for did in missing_cache_ids:
                 with db._connect() as conn:
                     row = conn.execute(

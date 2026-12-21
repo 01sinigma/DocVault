@@ -27,6 +27,7 @@ class TTLLazyModel:
         self._lock = threading.Lock()
         self._instance: Any = None
         self._in_use: int = 0
+        self._retired: bool = False
         self.last_used: float = 0.0
         register_managed_model(self)
 
@@ -41,6 +42,27 @@ class TTLLazyModel:
             self.last_used = time.monotonic()
             return self._instance
 
+    def _teardown_instance(self, inst: Any) -> None:
+        if self._on_unload is not None:
+            try:
+                self._on_unload(inst)
+            except Exception:
+                pass
+        elif hasattr(inst, "close") and callable(inst.close):
+            try:
+                inst.close()
+            except Exception:
+                pass
+        del inst
+        gc.collect()
+        if "torch" in sys.modules:
+            try:
+                torch_mod = sys.modules.get("torch")
+                if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+            except Exception:
+                pass
+
     @contextmanager
     def acquire(self) -> Iterator[Any]:
         """Acquire loaded model instance and pin _in_use across inference."""
@@ -53,9 +75,45 @@ class TTLLazyModel:
         try:
             yield inst
         finally:
+            to_unregister = False
             with self._lock:
                 self._in_use = max(0, self._in_use - 1)
                 self.last_used = time.monotonic()
+                if self._in_use == 0 and self._retired:
+                    if self._instance is not None:
+                        if self._instance is inst:
+                            stale = self._instance
+                            self._instance = None
+                            self._teardown_instance(stale)
+                            to_unregister = True
+                    else:
+                        to_unregister = True
+            if to_unregister:
+                unregister_managed_model(self)
+
+    def detach(self) -> bool:
+        """Detach active instance so new callers reload immediately; unload now if idle."""
+        with self._lock:
+            inst = self._instance
+            self._instance = None
+            self.last_used = 0.0
+            idle = self._in_use == 0
+            if idle and inst is not None:
+                self._teardown_instance(inst)
+            return idle
+
+    def retire(self) -> bool:
+        """Mark model retired; unload immediately if idle, else keep registered until callers exit."""
+        with self._lock:
+            self._retired = True
+            if self._instance is None:
+                return True
+            if self._in_use > 0:
+                return False
+            inst = self._instance
+            self._instance = None
+            self._teardown_instance(inst)
+            return True
 
     def touch(self) -> None:
         with self._lock:
@@ -70,25 +128,7 @@ class TTLLazyModel:
                 return False
             inst = self._instance
             self._instance = None
-            if self._on_unload is not None:
-                try:
-                    self._on_unload(inst)
-                except Exception:
-                    pass
-            elif hasattr(inst, "close") and callable(inst.close):
-                try:
-                    inst.close()
-                except Exception:
-                    pass
-            del inst
-            gc.collect()
-            if "torch" in sys.modules:
-                try:
-                    torch_mod = sys.modules.get("torch")
-                    if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
-                        torch_mod.cuda.empty_cache()
-                except Exception:
-                    pass
+            self._teardown_instance(inst)
             return True
 
 

@@ -1,6 +1,8 @@
 ﻿$ErrorActionPreference = "Stop"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
-[Console]::InputEncoding  = [System.Text.UTF8Encoding]::new()
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+    [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new()
+} catch {}
 
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RootDir

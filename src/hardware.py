@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import json
+import math
 import os
 import platform
 import re
@@ -13,7 +14,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,6 +148,9 @@ class ComputePlan:
 
 def _run_cmd_text(cmd: list[str], *, timeout: float = 3.0) -> str:
     try:
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -154,12 +159,76 @@ def _run_cmd_text(cmd: list[str], *, timeout: float = 3.0) -> str:
             errors="replace",
             timeout=timeout,
             check=False,
+            **kwargs,
         )
         if proc.returncode == 0:
             return (proc.stdout or "").strip()
     except Exception:
         pass
     return ""
+
+
+def _apply_linux_cpu_quota(logical: int) -> int:
+    capped = max(1, int(logical or 1))
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                capped = min(capped, aff)
+        except OSError:
+            pass
+    v2_max = Path("/sys/fs/cgroup/cpu.max")
+    if v2_max.is_file():
+        try:
+            parts = v2_max.read_text(encoding="utf-8", errors="ignore").strip().split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                quota = int(parts[0])
+                period = int(parts[1])
+                if quota > 0 and period > 0:
+                    capped = min(capped, max(1, math.ceil(quota / period)))
+            return capped
+        except OSError:
+            pass
+    v1_quota = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    v1_period = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if v1_quota.is_file() and v1_period.is_file():
+        try:
+            quota = int(v1_quota.read_text(encoding="utf-8", errors="ignore").strip())
+            period = int(v1_period.read_text(encoding="utf-8", errors="ignore").strip())
+            if quota > 0 and period > 0:
+                capped = min(capped, max(1, math.ceil(quota / period)))
+        except (OSError, ValueError):
+            pass
+    return capped
+
+
+def _clamp_linux_cgroup_memory_mb(total_mb: int, avail_mb: int) -> tuple[int, int]:
+    if platform.system().lower() != "linux":
+        return total_mb, avail_mb
+    host_total_bytes = max(1, int(total_mb)) * 1024 * 1024
+    for max_path, cur_path in (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    ):
+        if not max_path.is_file():
+            continue
+        try:
+            max_raw = max_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if not max_raw.isdigit():
+                continue
+            limit_b = int(max_raw)
+            if not (0 < limit_b < host_total_bytes):
+                continue
+            cg_total_mb = max(64, limit_b // (1024 * 1024))
+            cg_avail_mb = min(avail_mb, cg_total_mb)
+            if cur_path.is_file():
+                cur_raw = cur_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if cur_raw.isdigit():
+                    cg_avail_mb = max(0, (limit_b - int(cur_raw)) // (1024 * 1024))
+            return cg_total_mb, max(0, min(cg_total_mb, min(avail_mb, cg_avail_mb)))
+        except OSError:
+            continue
+    return total_mb, avail_mb
 
 
 def get_physical_cores(logical: int) -> int:
@@ -170,6 +239,19 @@ def get_physical_cores(logical: int) -> int:
         if out.isdigit() and int(out) > 0:
             return min(safe_logical, int(out))
     elif sys_name == "linux":
+        sys_cpu = Path("/sys/devices/system/cpu")
+        if sys_cpu.is_dir():
+            for topo_name in ("core_cpus_list", "thread_siblings_list"):
+                groups: set[str] = set()
+                for topo_file in sorted(sys_cpu.glob(f"cpu[0-9]*/topology/{topo_name}")):
+                    try:
+                        val = topo_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        if val:
+                            groups.add(val)
+                    except OSError:
+                        continue
+                if groups:
+                    return min(safe_logical, len(groups))
         try:
             pairs: set[tuple[str, str]] = set()
             phys_id = ""
@@ -205,21 +287,32 @@ def get_physical_cores(logical: int) -> int:
 
 def get_system_memory_mb() -> tuple[int, int]:
     """Return (total_ram_mb, available_ram_mb) using psutil when present or OS-native APIs."""
+    global _MAC_MEMSIZE_MB
+    sys_name = platform.system().lower()
     try:
         import psutil  # type: ignore
 
         vm = psutil.virtual_memory()
         total = max(512, int(vm.total // (1024 * 1024)))
         avail = max(0, min(total, int(vm.available // (1024 * 1024))))
+        if sys_name == "linux":
+            total, avail = _clamp_linux_cgroup_memory_mb(total, avail)
         return total, avail
     except Exception:
         pass
 
-    sys_name = platform.system().lower()
     if sys_name == "darwin":
         try:
-            total_raw = _run_cmd_text(["sysctl", "-n", "hw.memsize"], timeout=2.0)
-            total_mb = int(total_raw) // (1024 * 1024) if total_raw.isdigit() else 0
+            total_mb = _MAC_MEMSIZE_MB
+            if total_mb <= 0:
+                with _MAC_MEMSIZE_LOCK:
+                    total_mb = _MAC_MEMSIZE_MB
+                    if total_mb <= 0:
+                        total_raw = _run_cmd_text(["sysctl", "-n", "hw.memsize"], timeout=2.0)
+                        if total_raw.isdigit():
+                            total_mb = int(total_raw) // (1024 * 1024)
+                            if total_mb > 0:
+                                _MAC_MEMSIZE_MB = total_mb
             vm_out = _run_cmd_text(["vm_stat"], timeout=2.0)
             page_size = 4096
             m_ps = re.search(r"page size of (\d+) bytes", vm_out)
@@ -253,7 +346,8 @@ def get_system_memory_mb() -> tuple[int, int]:
             if total_kb > 0:
                 total_mb = max(512, total_kb // 1024)
                 avail_mb = (avail_kb // 1024) if avail_kb > 0 else (total_mb // 2)
-                return total_mb, min(total_mb, max(64, avail_mb))
+                avail_mb = min(total_mb, max(64, avail_mb))
+                return _clamp_linux_cgroup_memory_mb(total_mb, avail_mb)
         except Exception:
             pass
     elif sys_name == "windows":
@@ -405,6 +499,10 @@ def _probe_linux_amd() -> dict[str, Any] | None:
         count = 0
         for total_file in sorted(drm_root.glob("card*/device/mem_info_vram_total")):
             try:
+                rt_status_file = total_file.with_name("power") / "runtime_status"
+                if rt_status_file.is_file():
+                    if rt_status_file.read_text(encoding="utf-8", errors="ignore").strip().lower() == "suspended":
+                        continue
                 t_b = int(total_file.read_text(encoding="utf-8").strip())
                 if t_b < 256 * 1024 * 1024:
                     continue
@@ -561,8 +659,23 @@ def _detect_discrete_gpu(is_mac: bool, ort_providers: tuple[str, ...]) -> dict[s
     }
 
 
+@dataclass(frozen=True)
+class _RawTelemetry:
+    total_ram_mb: int
+    available_ram_mb: int
+    cpu_load_ratio: float
+    on_battery: bool
+    low_power_mode: bool
+    vram_free_mb: int
+    sampled_at: float
+
+
 _HW_LOCK = threading.Lock()
 _HW_CACHE: HardwareProfile | None = None
+_MAC_MEMSIZE_LOCK = threading.Lock()
+_MAC_MEMSIZE_MB = 0
+_CPU_DELTA_LOCK = threading.Lock()
+_CPU_LAST_SAMPLE: tuple[int, int] | None = None
 _POWER_CACHE_LOCK = threading.Lock()
 _POWER_CACHE_TS = 0.0
 _POWER_CACHE: tuple[bool, bool] = (False, False)
@@ -570,25 +683,90 @@ _VRAM_CACHE_LOCK = threading.Lock()
 _VRAM_CACHE_TS = 0.0
 _VRAM_CACHE_MB = 0
 _TELEMETRY_LOCK = threading.Lock()
-_TELEMETRY_CACHE: LiveTelemetry | None = None
-_TELEMETRY_CACHE_TS = 0.0
-_TELEMETRY_MIN_FREE_MB = 1536
+_RAW_TELEMETRY_CACHE: _RawTelemetry | None = None
+_CAL_CACHE_LOCK = threading.Lock()
+_CAL_CACHE_KEY: tuple[str, int, int] | None = None
+_CAL_CACHE_DATA: dict[str, Any] | None = None
+_CALIBRATION_LOCK = threading.Lock()
+_CALIBRATION_RUNNING = False
+
+
+def is_calibration_running() -> bool:
+    return _CALIBRATION_RUNNING
+
+
+def _sample_cpu_delta_ratio() -> float | None:
+    global _CPU_LAST_SAMPLE
+    sys_name = platform.system().lower()
+    sample: tuple[int, int] | None = None
+    if sys_name == "linux":
+        try:
+            for line in Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("cpu "):
+                    vals = [int(x) for x in line.split()[1:9]]
+                    if len(vals) >= 4:
+                        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                        total = sum(vals)
+                        sample = (idle, total)
+                    break
+        except (OSError, ValueError):
+            sample = None
+    elif sys_name == "windows":
+        try:
+            class _FileTime(ctypes.Structure):
+                _fields_ = [
+                    ("dwLowDateTime", ctypes.c_uint32),
+                    ("dwHighDateTime", ctypes.c_uint32),
+                ]
+
+            idle_ft = _FileTime()
+            kernel_ft = _FileTime()
+            user_ft = _FileTime()
+            if ctypes.windll.kernel32.GetSystemTimes(  # type: ignore[attr-defined]
+                ctypes.byref(idle_ft),
+                ctypes.byref(kernel_ft),
+                ctypes.byref(user_ft),
+            ):
+                idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
+                kernel = (kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime
+                user = (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime
+                sample = (idle, kernel + user)
+        except Exception:
+            sample = None
+    if sample is None:
+        return None
+    with _CPU_DELTA_LOCK:
+        prev = _CPU_LAST_SAMPLE
+        _CPU_LAST_SAMPLE = sample
+    if prev is None:
+        return None
+    d_idle = sample[0] - prev[0]
+    d_total = sample[1] - prev[1]
+    if d_total <= 0:
+        return None
+    return max(0.0, (d_total - d_idle) / d_total)
 
 
 def _sample_cpu_load_ratio(logical_cores: int) -> float:
     cores = max(1, int(logical_cores or 1))
     ratio = 0.0
+    psutil_ok = False
     try:
         import psutil  # type: ignore
 
         ratio = float(psutil.cpu_percent(interval=None)) / 100.0
+        psutil_ok = True
     except Exception:
         ratio = 0.0
-    if ratio <= 0.0 and hasattr(os, "getloadavg"):
-        try:
-            ratio = float(os.getloadavg()[0]) / cores
-        except OSError:
-            ratio = 0.0
+    if not psutil_ok:
+        delta_ratio = _sample_cpu_delta_ratio()
+        if delta_ratio is not None:
+            ratio = delta_ratio
+        elif hasattr(os, "getloadavg"):
+            try:
+                ratio = float(os.getloadavg()[0]) / cores
+            except OSError:
+                ratio = 0.0
     return round(max(0.0, min(4.0, ratio)), 4)
 
 
@@ -609,6 +787,8 @@ def _sample_power_state(*, max_age_sec: float = 15.0) -> tuple[bool, bool]:
         if batt is not None and batt.power_plugged is not None:
             on_battery = not bool(batt.power_plugged)
             battery_known = True
+            if on_battery and batt.percent is not None and 0 < batt.percent <= 20:
+                low_power_mode = True
     except Exception:
         pass
 
@@ -620,33 +800,70 @@ def _sample_power_state(*, max_age_sec: float = 15.0) -> tuple[bool, bool]:
                 on_battery = "Battery Power" in batt_out
         pm_out = _run_cmd_text(["pmset", "-g"], timeout=1.5)
         if pm_out:
-            low_power_mode = bool(re.search(r"lowpowermode\s+1", pm_out, re.I))
-    elif sys_name == "linux" and not battery_known:
-        ps_root = Path("/sys/class/power_supply")
-        if ps_root.is_dir():
-            found_ac = False
-            any_online = False
-            for online_file in sorted(ps_root.glob("*/online")):
-                name_low = online_file.parent.name.lower()
-                if "usb" in name_low or "bat" in name_low:
-                    continue
-                type_file = online_file.with_name("type")
-                if type_file.is_file():
-                    try:
-                        ps_type = type_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
-                        if ps_type in {"battery", "usb"}:
+            low_power_mode = low_power_mode or bool(re.search(r"lowpowermode\s+1", pm_out, re.I))
+    elif sys_name == "linux":
+        if not battery_known:
+            ps_root = Path("/sys/class/power_supply")
+            if ps_root.is_dir():
+                found_ac = False
+                any_online = False
+                for online_file in sorted(ps_root.glob("*/online")):
+                    name_low = online_file.parent.name.lower()
+                    if "usb" in name_low or "bat" in name_low:
+                        continue
+                    type_file = online_file.with_name("type")
+                    if type_file.is_file():
+                        try:
+                            ps_type = type_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                            if ps_type in {"battery", "usb"}:
+                                continue
+                        except Exception:
                             continue
+                    try:
+                        val = online_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        found_ac = True
+                        if val == "1":
+                            any_online = True
                     except Exception:
                         continue
-                try:
-                    val = online_file.read_text(encoding="utf-8", errors="ignore").strip()
-                    found_ac = True
-                    if val == "1":
-                        any_online = True
-                except Exception:
-                    continue
-            if found_ac:
-                on_battery = not any_online
+                if found_ac:
+                    on_battery = not any_online
+                if not on_battery:
+                    for status_file in sorted(ps_root.glob("BAT*/status")):
+                        try:
+                            if status_file.read_text(encoding="utf-8", errors="ignore").strip().lower() == "discharging":
+                                on_battery = True
+                                break
+                        except OSError:
+                            continue
+        profile_file = Path("/sys/firmware/acpi/platform_profile")
+        if profile_file.is_file():
+            try:
+                if profile_file.read_text(encoding="utf-8", errors="ignore").strip().lower() == "low-power":
+                    low_power_mode = True
+            except OSError:
+                pass
+    elif sys_name == "windows":
+        try:
+            class _SystemPowerStatus(ctypes.Structure):
+                _fields_ = [
+                    ("ACLineStatus", ctypes.c_ubyte),
+                    ("BatteryFlag", ctypes.c_ubyte),
+                    ("BatteryLifePercent", ctypes.c_ubyte),
+                    ("SystemStatusFlag", ctypes.c_ubyte),
+                    ("BatteryLifeTime", ctypes.c_ulong),
+                    ("BatteryFullLifeTime", ctypes.c_ulong),
+                ]
+
+            sps = _SystemPowerStatus()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):  # type: ignore[attr-defined]
+                if not battery_known and sps.ACLineStatus in (0, 1):
+                    on_battery = sps.ACLineStatus == 0
+                    battery_known = True
+                if sps.SystemStatusFlag == 1 or (on_battery and 0 < sps.BatteryLifePercent <= 20):
+                    low_power_mode = True
+        except Exception:
+            pass
 
     result = (on_battery, low_power_mode)
     with _POWER_CACHE_LOCK:
@@ -657,7 +874,7 @@ def _sample_power_state(*, max_age_sec: float = 15.0) -> tuple[bool, bool]:
 
 def _sample_live_vram_free_mb(hw: HardwareProfile, *, max_age_sec: float = 3.0) -> int:
     global _VRAM_CACHE_TS, _VRAM_CACHE_MB
-    if hw.is_mac or not hw.gpu_detected:
+    if hw.is_mac or not hw.gpu_detected or not hw.gpu_runtime_available:
         return 0
     now = time.monotonic()
     with _VRAM_CACHE_LOCK:
@@ -709,48 +926,48 @@ def sample_live_telemetry(
     max_age_sec: float = 1.5,
     force: bool = False,
 ) -> LiveTelemetry:
-    global _TELEMETRY_CACHE, _TELEMETRY_CACHE_TS, _TELEMETRY_MIN_FREE_MB
-    now = time.monotonic()
+    global _RAW_TELEMETRY_CACHE
     min_ram = max(0, int(min_free_ram_mb))
     with _TELEMETRY_LOCK:
-        if (
-            not force
-            and _TELEMETRY_CACHE is not None
-            and (now - _TELEMETRY_CACHE_TS) < max_age_sec
-            and _TELEMETRY_MIN_FREE_MB == min_ram
-        ):
-            return _TELEMETRY_CACHE
+        now = time.monotonic()
+        raw = _RAW_TELEMETRY_CACHE
+        hw_eff = hw if hw is not None else detect_hardware()
+        gpu_active = bool(not hw_eff.is_mac and hw_eff.gpu_runtime_available and _GUARD.is_gpu_allowed())
+        if force or raw is None or (now - raw.sampled_at) >= max_age_sec:
+            total_ram_mb, avail_ram_mb = get_system_memory_mb()
+            cpu_load_ratio = _sample_cpu_load_ratio(hw_eff.logical_cores)
+            on_battery, low_power_mode = _sample_power_state()
+            vram_free_mb = _sample_live_vram_free_mb(hw_eff) if gpu_active else 0
+            raw = _RawTelemetry(
+                total_ram_mb=total_ram_mb,
+                available_ram_mb=avail_ram_mb,
+                cpu_load_ratio=cpu_load_ratio,
+                on_battery=on_battery,
+                low_power_mode=low_power_mode,
+                vram_free_mb=vram_free_mb,
+                sampled_at=time.monotonic(),
+            )
+            _RAW_TELEMETRY_CACHE = raw
 
-    hw_eff = hw if hw is not None else detect_hardware()
-    total_ram_mb, avail_ram_mb = get_system_memory_mb()
-    cpu_load_ratio = _sample_cpu_load_ratio(hw_eff.logical_cores)
-    on_battery, low_power_mode = _sample_power_state()
-    vram_free_mb = _sample_live_vram_free_mb(hw_eff)
-    gpu_active = bool(not hw_eff.is_mac and hw_eff.gpu_runtime_available and _GUARD.is_gpu_allowed())
     pressure = classify_pressure(
-        avail_ram_mb,
+        raw.available_ram_mb,
         min_ram,
-        cpu_load_ratio,
-        on_battery,
-        low_power_mode,
+        raw.cpu_load_ratio,
+        raw.on_battery,
+        raw.low_power_mode,
         gpu_active,
-        vram_free_mb,
+        raw.vram_free_mb,
     )
-    tel = LiveTelemetry(
-        total_ram_mb=total_ram_mb,
-        available_ram_mb=avail_ram_mb,
-        cpu_load_ratio=cpu_load_ratio,
-        on_battery=on_battery,
-        low_power_mode=low_power_mode,
-        vram_free_mb=vram_free_mb,
+    return LiveTelemetry(
+        total_ram_mb=raw.total_ram_mb,
+        available_ram_mb=raw.available_ram_mb,
+        cpu_load_ratio=raw.cpu_load_ratio,
+        on_battery=raw.on_battery,
+        low_power_mode=raw.low_power_mode,
+        vram_free_mb=raw.vram_free_mb,
         pressure_level=pressure,
-        sampled_at=time.monotonic(),
+        sampled_at=raw.sampled_at,
     )
-    with _TELEMETRY_LOCK:
-        _TELEMETRY_CACHE = tel
-        _TELEMETRY_CACHE_TS = tel.sampled_at
-        _TELEMETRY_MIN_FREE_MB = min_ram
-    return tel
 
 
 def detect_hardware(force_refresh: bool = False) -> HardwareProfile:
@@ -763,6 +980,8 @@ def detect_hardware(force_refresh: bool = False) -> HardwareProfile:
         is_mac = os_name.lower() == "darwin"
         is_apple_silicon = is_mac and arch.lower() in {"arm64", "aarch64"}
         logical = max(1, int(os.cpu_count() or 1))
+        if os_name.lower() == "linux":
+            logical = _apply_linux_cpu_quota(logical)
         physical = get_physical_cores(logical)
         total_ram_mb, avail_ram_mb = get_system_memory_mb()
         ort_providers = _get_ort_providers()
@@ -824,9 +1043,9 @@ class AdaptiveConcurrencyController:
         if tel.low_power_mode:
             return max(1, min(2, live_ram_cap, max_w))
         if tel.on_battery and plan.profile == "auto":
-            return max(1, min(max(2, max_w // 2), live_ram_cap))
+            return max(1, min(max(2, max_w // 2), live_ram_cap, max_w))
         if tel.pressure_level == "elevated":
-            return max(1, min(max(2, int(max_w * 0.75)), live_ram_cap))
+            return max(1, min(max(2, int(max_w * 0.75)), live_ram_cap, max_w))
         return max(1, min(max_w, live_ram_cap))
 
     def adjust(self, plan: ComputePlan, tel: LiveTelemetry, *, now: float | None = None) -> int:
@@ -841,7 +1060,11 @@ class AdaptiveConcurrencyController:
                 self._current_limit = target
                 self._last_increase_ts = ts
                 self._aimd_adjustments += 1
-            elif target > self._current_limit and tel.pressure_level == "normal" and (ts - self._last_increase_ts) >= 2.0:
+            elif (
+                target > self._current_limit
+                and tel.pressure_level in {"normal", "elevated"}
+                and (ts - self._last_increase_ts) >= 2.0
+            ):
                 self._current_limit = min(target, self._current_limit + 1)
                 self._last_increase_ts = ts
                 self._aimd_adjustments += 1
@@ -854,6 +1077,13 @@ class AdaptiveConcurrencyController:
                 self._current_limit = max(1, self._current_limit // 2)
             self._last_increase_ts = time.monotonic()
             self._aimd_adjustments += 1
+            self._cond.notify_all()
+
+    def reset_limit(self) -> None:
+        with self._cond:
+            self._current_limit = 0
+            self._last_increase_ts = 0.0
+            self._last_telemetry = None
             self._cond.notify_all()
 
     @contextmanager
@@ -923,6 +1153,7 @@ class ResourceGuard:
         self._parse_timeout_count = 0
         self._ram_cache_ts = 0.0
         self._ram_cache: tuple[int, int] = (8192, 4096)
+        self._active_min_free_ram_mb = 1536
         self._sem_locks: dict[tuple[str, int], threading.BoundedSemaphore] = {}
         self._controller = AdaptiveConcurrencyController()
 
@@ -971,6 +1202,9 @@ class ResourceGuard:
             self._gpu_oom_count = 0
             self._gpu_circuit_open_until = 0.0
             self._gpu_circuit_reason = ""
+
+    def reset_controller(self) -> None:
+        self._controller.reset_limit()
 
     def record_parse_timeout(self) -> None:
         with self._lock:
@@ -1025,6 +1259,8 @@ class ResourceGuard:
 
     @contextmanager
     def dynamic_slot(self, plan: ComputePlan, *, is_heavy: bool = False) -> Iterator[int]:
+        with self._lock:
+            self._active_min_free_ram_mb = max(0, int(plan.min_free_ram_mb))
         with self._controller.dynamic_slot(plan, is_heavy=is_heavy) as limit:
             yield limit
 
@@ -1064,8 +1300,9 @@ class ResourceGuard:
             sem.release()
 
     def status(self) -> dict[str, Any]:
-        total_mb, avail_mb = self._cached_ram(max_age_sec=2.0)
-        tel = sample_live_telemetry(max_age_sec=2.0)
+        with self._lock:
+            min_ram = self._active_min_free_ram_mb
+        tel = sample_live_telemetry(min_free_ram_mb=min_ram, max_age_sec=2.0)
         with self._controller._cond:
             dyn_limit = self._controller._current_limit
             active_slots = self._controller._in_flight
@@ -1074,8 +1311,8 @@ class ResourceGuard:
             now = time.monotonic()
             circuit_open = self._gpu_circuit_open_until > now
             return {
-                "total_ram_mb": total_mb,
-                "available_ram_mb": avail_mb,
+                "total_ram_mb": tel.total_ram_mb,
+                "available_ram_mb": tel.available_ram_mb,
                 "gpu_circuit_open": circuit_open,
                 "gpu_circuit_reason": self._gpu_circuit_reason if circuit_open else "",
                 "gpu_oom_count": self._gpu_oom_count,
@@ -1148,14 +1385,98 @@ _CALIBRATION_SAMPLES = (
 )
 
 
+def _normalized_profile(cfg: Any | None) -> str:
+    profile = str(_cfg_perf(cfg, "profile", _cfg_perf(cfg, "performance_profile", "auto")) or "auto").strip().lower()
+    return profile if profile in _VALID_PROFILES else "auto"
+
+
+def _strict_int_in_range(val: Any, lo: int, hi: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi
+
+
+def _safe_pos_int(val: Any, lo: int, hi: int) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return max(lo, min(hi, n)) if n > 0 else None
+
+
+def _is_valid_calibration(data: Any) -> bool:
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return False
+    prov = data.get("best_provider")
+    if not isinstance(prov, str) or not prov.strip():
+        return False
+    if not _strict_int_in_range(data.get("best_onnx_threads"), 1, 64):
+        return False
+    if not _strict_int_in_range(data.get("best_embed_batch_size"), 4, 1024):
+        return False
+    if not _strict_int_in_range(data.get("best_embed_concurrency"), 1, 8):
+        return False
+    return True
+
+
+def _sanitize_error(msg: str) -> str:
+    try:
+        from .logging_utils import _mask_string
+
+        return _mask_string(msg)
+    except Exception:
+        return msg
+
+
+def _build_calibration_payload(count: int = 32) -> list[str]:
+    n = len(_CALIBRATION_SAMPLES)
+    out: list[str] = []
+    for i in range(count):
+        parts = [_CALIBRATION_SAMPLES[(i + j) % n].removeprefix("passage: ") for j in range(4)]
+        out.append("passage: " + " ".join(parts))
+    return out
+
+
+def verify_fastembed_provider(model: Any, expected_provider: str) -> bool:
+    if not expected_provider or model is None:
+        return True
+    candidates: list[Any] = [model]
+    for attr in ("model", "_model", "session", "_session"):
+        nxt = getattr(model, attr, None)
+        if nxt is not None:
+            candidates.append(nxt)
+    for obj in list(candidates):
+        for attr in ("model", "_model", "session", "_session"):
+            nxt = getattr(obj, attr, None)
+            if nxt is not None:
+                candidates.append(nxt)
+    session: Any = None
+    for obj in candidates:
+        if callable(getattr(obj, "get_providers", None)):
+            session = obj
+            break
+    if session is None:
+        return True
+    try:
+        providers = session.get_providers()
+    except Exception:
+        return True
+    if not isinstance(providers, (list, tuple)):
+        return True
+    return expected_provider in [str(p) for p in providers]
+
+
 def hardware_fingerprint(hw: HardwareProfile, cfg: Any | None = None) -> dict[str, Any]:
     return {
         "os_name": hw.os_name,
         "arch": hw.arch,
         "physical_cores": hw.physical_cores,
         "logical_cores": hw.logical_cores,
+        "total_ram_mb": hw.total_ram_mb,
         "gpu_provider": hw.gpu_provider,
         "gpu_name": hw.gpu_name,
+        "vram_total_mb": hw.vram_total_mb,
+        "profile": _normalized_profile(cfg),
         "embedding_model": str(getattr(cfg, "embedding_model_name", "") or ""),
     }
 
@@ -1170,146 +1491,238 @@ def _calibration_path(cfg: Any) -> Path | None:
 
 
 def load_cached_calibration(cfg: Any | None, *, hw: HardwareProfile | None = None) -> dict[str, Any] | None:
+    global _CAL_CACHE_KEY, _CAL_CACHE_DATA
     path = _calibration_path(cfg)
-    if path is None or not path.is_file():
+    if path is None:
         return None
+    path_str = str(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        if path.is_symlink() or not path.is_file():
+            with _CAL_CACHE_LOCK:
+                if _CAL_CACHE_KEY is not None and _CAL_CACHE_KEY[0] == path_str:
+                    _CAL_CACHE_KEY = None
+                    _CAL_CACHE_DATA = None
+            return None
+        st = path.stat()
+    except OSError:
+        with _CAL_CACHE_LOCK:
+            if _CAL_CACHE_KEY is not None and _CAL_CACHE_KEY[0] == path_str:
+                _CAL_CACHE_KEY = None
+                _CAL_CACHE_DATA = None
         return None
-    if not isinstance(data, dict) or data.get("ok") is not True:
+
+    key = (path_str, st.st_mtime_ns, st.st_size)
+    with _CAL_CACHE_LOCK:
+        if _CAL_CACHE_KEY == key:
+            data = _CAL_CACHE_DATA
+        else:
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+                data = parsed if _is_valid_calibration(parsed) else None
+            except Exception:
+                data = None
+            _CAL_CACHE_KEY = key
+            _CAL_CACHE_DATA = data
+    if data is None:
         return None
     if data.get("fingerprint") != hardware_fingerprint(hw or detect_hardware(), cfg):
         return None
-    return data
+    return dict(data)
 
 
-def run_hardware_calibration(cfg: Any, *, force: bool = False) -> dict[str, Any]:
-    if not force:
-        cached = load_cached_calibration(cfg)
-        if cached is not None:
-            return cached
+def _run_hardware_calibration_locked(cfg: Any, *, force: bool = False) -> dict[str, Any]:
+    from .crypto_vault import vault_file_lock
 
-    cache_dir_raw = getattr(cfg, "embedder_cache_dir", None) if cfg is not None else None
-    cache_dir = Path(cache_dir_raw) if cache_dir_raw else None
-    if cache_dir is None or not cache_dir.is_dir() or not any(p.is_file() for p in cache_dir.rglob("*")):
-        return {"ok": False, "skipped": True, "reason": "embedder_not_cached"}
+    cal_path = _calibration_path(cfg)
+    lock_ctx = vault_file_lock(cal_path.with_name(".hw_calibration.lock"), timeout=30.0) if cal_path is not None else nullcontext()
+    with lock_ctx:
+        if not force:
+            cached = load_cached_calibration(cfg)
+            if cached is not None:
+                return cached
 
-    hw = detect_hardware()
-    plan = build_compute_plan(hw, cfg, guard=_GUARD, calibration={"ok": False})
-    model_name = str(getattr(cfg, "embedding_model_name", "") or "")
-    fp = hardware_fingerprint(hw, cfg)
-
-    budget = max(1, int(plan.budget_cores))
-    raw_threads = {
-        max(1, hw.physical_cores // 2),
-        max(2, budget // 2),
-        max(2, int(budget * 0.75)),
-        budget,
-    }
-    cpu_threads = sorted({max(1, min(budget, t)) for t in raw_threads})[:4]
-    cpu_bs = min(48, max(24, plan.embed_batch_size))
-    candidates: list[tuple[str, list[Any], int, int]] = [
-        ("CPUExecutionProvider", ["CPUExecutionProvider"], thr, cpu_bs) for thr in cpu_threads
-    ]
-    if not hw.is_mac and hw.gpu_runtime_available and hw.gpu_provider:
-        candidates.append(
-            (
-                hw.gpu_provider,
-                _gpu_provider_entry(hw.gpu_provider, plan.vram_limit_mb),
-                max(1, min(4, budget)),
-                plan.embed_batch_size,
-            )
+        cache_dir_raw = getattr(cfg, "embedder_cache_dir", None) if cfg is not None else None
+        cache_dir = Path(cache_dir_raw) if cache_dir_raw else None
+        has_onnx = (
+            cache_dir is not None
+            and cache_dir.is_dir()
+            and any(p.is_file() and p.suffix.lower() == ".onnx" and p.stat().st_size > 0 for p in cache_dir.rglob("*"))
         )
+        if not has_onnx:
+            return {"ok": False, "skipped": True, "reason": "embedder_not_cached"}
 
-    try:
-        from fastembed import TextEmbedding  # type: ignore
+        hw = detect_hardware()
+        plan = build_compute_plan(hw, cfg, guard=_GUARD, calibration={"ok": False})
+        model_name = str(getattr(cfg, "embedding_model_name", "") or "")
+        fp = hardware_fingerprint(hw, cfg)
 
-        from .embedder import ensure_model_registered
+        budget = max(1, int(plan.budget_cores))
+        raw_threads = {
+            max(1, hw.physical_cores // 2),
+            max(2, budget // 2),
+            max(2, int(budget * 0.75)),
+            budget,
+        }
+        cpu_threads = sorted({max(1, min(budget, t)) for t in raw_threads})[:4]
+        cpu_bs = min(48, max(24, plan.embed_batch_size))
+        candidates: list[tuple[str, list[Any], int, int]] = [
+            ("CPUExecutionProvider", ["CPUExecutionProvider"], thr, cpu_bs) for thr in cpu_threads
+        ]
+        if not hw.is_mac and plan.requested_device != "cpu" and hw.gpu_runtime_available and hw.gpu_provider:
+            candidates.append(
+                (
+                    hw.gpu_provider,
+                    _gpu_provider_entry(hw.gpu_provider, plan.vram_limit_mb),
+                    max(1, min(4, budget)),
+                    plan.embed_batch_size,
+                )
+            )
 
-        ensure_model_registered(model_name)
-    except Exception as exc:
-        return {"ok": False, "skipped": True, "reason": f"fastembed_unavailable: {str(exc)[:180]}"}
-
-    results: list[dict[str, Any]] = []
-    for prov_name, prov_arg, thr, bs in candidates:
-        model: Any = None
         try:
-            model = TextEmbedding(
-                model_name=model_name,
-                cache_dir=str(cache_dir),
-                providers=prov_arg,
-                threads=thr,
-            )
-            list(model.embed(_CALIBRATION_SAMPLES[:2], batch_size=min(2, bs)))
-            t0 = time.perf_counter()
-            list(model.embed(_CALIBRATION_SAMPLES, batch_size=bs))
-            elapsed = time.perf_counter() - t0
-            tps = round(len(_CALIBRATION_SAMPLES) / max(elapsed, 1e-4), 2)
-            results.append(
-                {
-                    "provider": prov_name,
-                    "onnx_threads": thr,
-                    "batch_size": bs,
-                    "elapsed_sec": round(elapsed, 4),
-                    "throughput_texts_per_sec": tps,
-                    "ok": True,
-                }
-            )
-        except Exception as exc:
-            results.append(
-                {
-                    "provider": prov_name,
-                    "onnx_threads": thr,
-                    "batch_size": bs,
-                    "ok": False,
-                    "error": str(exc)[:240],
-                }
-            )
-        finally:
-            if model is not None:
-                del model
-            gc.collect()
+            from fastembed import TextEmbedding  # type: ignore
 
-    successful = [r for r in results if r.get("ok") is True]
-    if not successful:
-        return {
-            "ok": False,
-            "reason": "all_candidates_failed",
+            from .embedder import ensure_model_registered
+
+            ensure_model_registered(model_name)
+        except Exception as exc:
+            return {"ok": False, "skipped": True, "reason": _sanitize_error(f"fastembed_unavailable: {str(exc)[:180]}")}
+
+        samples = _build_calibration_payload(32)
+        results: list[dict[str, Any]] = []
+        for prov_name, prov_arg, thr, bs in candidates:
+            model: Any = None
+            try:
+                try:
+                    model = TextEmbedding(
+                        model_name=model_name,
+                        cache_dir=str(cache_dir),
+                        providers=prov_arg,
+                        threads=thr,
+                        local_files_only=True,
+                    )
+                except TypeError:
+                    model = TextEmbedding(
+                        model_name=model_name,
+                        cache_dir=str(cache_dir),
+                        providers=prov_arg,
+                        threads=thr,
+                    )
+                if prov_name != "CPUExecutionProvider" and not verify_fastembed_provider(model, prov_name):
+                    results.append(
+                        {
+                            "provider": prov_name,
+                            "onnx_threads": thr,
+                            "batch_size": bs,
+                            "ok": False,
+                            "error": "silent_cpu_fallback",
+                        }
+                    )
+                    continue
+                list(model.embed(samples[:2], batch_size=min(2, bs)))
+                t0 = time.perf_counter()
+                list(model.embed(samples, batch_size=bs))
+                elapsed = time.perf_counter() - t0
+                tps = round(len(samples) / max(elapsed, 1e-4), 2)
+                results.append(
+                    {
+                        "provider": prov_name,
+                        "onnx_threads": thr,
+                        "batch_size": bs,
+                        "elapsed_sec": round(elapsed, 4),
+                        "throughput_texts_per_sec": tps,
+                        "ok": True,
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "provider": prov_name,
+                        "onnx_threads": thr,
+                        "batch_size": bs,
+                        "ok": False,
+                        "error": _sanitize_error(str(exc)[:240]),
+                    }
+                )
+            finally:
+                if model is not None:
+                    del model
+                gc.collect()
+
+        successful = [r for r in results if r.get("ok") is True]
+        if not successful:
+            return {
+                "ok": False,
+                "reason": "all_candidates_failed",
+                "fingerprint": fp,
+                "candidates": results,
+            }
+
+        best = max(successful, key=lambda r: float(r["throughput_texts_per_sec"]))
+        best_provider = str(best["provider"])
+        best_onnx_threads = int(best["onnx_threads"])
+        best_embed_batch_size = int(best["batch_size"])
+        if (
+            (best_provider == "CPUExecutionProvider" and best_onnx_threads >= max(4, int(budget * 0.7)))
+            or best_provider == "DmlExecutionProvider"
+        ):
+            best_embed_concurrency = 1
+        else:
+            best_embed_concurrency = plan.embed_concurrency
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "best_provider": best_provider,
+            "best_onnx_threads": best_onnx_threads,
+            "best_embed_batch_size": best_embed_batch_size,
+            "best_embed_concurrency": best_embed_concurrency,
+            "throughput_texts_per_sec": float(best["throughput_texts_per_sec"]),
+            "calibrated_at": datetime.now(timezone.utc).isoformat(),
             "fingerprint": fp,
             "candidates": results,
         }
+        persisted = False
+        if cal_path is not None:
+            tmp_path = cal_path.with_name(
+                f".{cal_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                cal_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                if os.name != "nt":
+                    try:
+                        os.chmod(tmp_path, 0o600)
+                    except OSError:
+                        pass
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_path, cal_path)
+                        persisted = True
+                        break
+                    except PermissionError:
+                        if os.name == "nt" and attempt < 4:
+                            time.sleep(0.05)
+                            continue
+                        raise
+            except OSError as exc:
+                payload["persist_error"] = _sanitize_error(str(exc)[:240])
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        payload["persisted"] = persisted
+        return payload
 
-    best = max(successful, key=lambda r: float(r["throughput_texts_per_sec"]))
-    best_provider = str(best["provider"])
-    best_onnx_threads = int(best["onnx_threads"])
-    best_embed_batch_size = int(best["batch_size"])
-    if (
-        (best_provider == "CPUExecutionProvider" and best_onnx_threads >= max(4, int(budget * 0.7)))
-        or best_provider == "DmlExecutionProvider"
-    ):
-        best_embed_concurrency = 1
-    else:
-        best_embed_concurrency = plan.embed_concurrency
 
-    payload: dict[str, Any] = {
-        "ok": True,
-        "best_provider": best_provider,
-        "best_onnx_threads": best_onnx_threads,
-        "best_embed_batch_size": best_embed_batch_size,
-        "best_embed_concurrency": best_embed_concurrency,
-        "throughput_texts_per_sec": float(best["throughput_texts_per_sec"]),
-        "calibrated_at": datetime.now(timezone.utc).isoformat(),
-        "fingerprint": fp,
-        "candidates": results,
-    }
-    cal_path = _calibration_path(cfg)
-    if cal_path is not None:
-        cal_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cal_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp_path, cal_path)
-    return payload
+def run_hardware_calibration(cfg: Any, *, force: bool = False) -> dict[str, Any]:
+    global _CALIBRATION_RUNNING
+    with _CALIBRATION_LOCK:
+        _CALIBRATION_RUNNING = True
+        try:
+            return _run_hardware_calibration_locked(cfg, force=force)
+        finally:
+            _CALIBRATION_RUNNING = False
 
 
 def build_compute_plan(
@@ -1444,9 +1857,15 @@ def build_compute_plan(
         vram_limit_mb = 0
         reranker_on_gpu = False
         ner_on_gpu = False
+        embed_batch = 16 if profile == "eco" else (32 if profile == "balanced" else (48 if profile == "auto" else 64))
+        rerank_batch = 8 if profile == "eco" else (16 if profile in {"balanced", "auto"} else 24)
+        embed_concurrency = 1 if budget_cores < 6 or profile == "eco" else 2
 
-    if eff_cal is not None and eff_cal.get("best_embed_concurrency"):
-        embed_concurrency = max(1, min(4, int(eff_cal["best_embed_concurrency"])))
+    cal_matches_provider = eff_cal is not None and eff_cal.get("best_provider") == onnx_provider_name
+    if cal_matches_provider and profile != "eco":
+        cal_conc = _safe_pos_int(eff_cal.get("best_embed_concurrency"), 1, 4)
+        if cal_conc is not None:
+            embed_concurrency = cal_conc
 
     ram_worker_cap = max(1, int(max(1024, hw.total_ram_mb - 2048) // 1536))
     if ingest_sequential:
@@ -1468,10 +1887,11 @@ def build_compute_plan(
     else:
         ocr_workers = max(1, budget_cores // max(1, ocr_pool_size))
 
+    cal_thr = _safe_pos_int(eff_cal.get("best_onnx_threads"), 1, budget_cores) if cal_matches_provider else None
     if user_onnx_threads > 0:
         onnx_threads = max(1, min(budget_cores, user_onnx_threads))
-    elif eff_cal is not None and eff_cal.get("best_onnx_threads"):
-        onnx_threads = max(1, min(budget_cores, int(eff_cal["best_onnx_threads"])))
+    elif cal_thr is not None:
+        onnx_threads = cal_thr
     elif active_device == "gpu":
         onnx_threads = max(1, min(4, budget_cores))
     else:
@@ -1479,8 +1899,10 @@ def build_compute_plan(
 
     if user_embed_batch > 0:
         embed_batch = max(4, min(1024, user_embed_batch))
-    elif eff_cal is not None and eff_cal.get("best_embed_batch_size"):
-        embed_batch = max(4, min(1024, int(eff_cal["best_embed_batch_size"])))
+    elif cal_matches_provider and profile != "eco":
+        cal_bs = _safe_pos_int(eff_cal.get("best_embed_batch_size"), 4, 1024)
+        if cal_bs is not None:
+            embed_batch = cal_bs
     if user_rerank_batch > 0:
         rerank_batch = max(2, min(256, user_rerank_batch))
 

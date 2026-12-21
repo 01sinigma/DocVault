@@ -355,6 +355,29 @@ def _needs_vlm_ocr(
     return False
 
 
+def _safe_pdf_render_scale(
+    page: Any,
+    requested_scale: float,
+    *,
+    max_dim: int = 4096,
+    max_pixels: int = 16_000_000,
+) -> float:
+    """Clamp PDFium render scale so output dimensions and pixel count stay bounded."""
+    scale = max(0.1, float(requested_scale))
+    try:
+        width, height = page.get_size()
+        w = float(width)
+        h = float(height)
+    except Exception:
+        return scale
+    if not math.isfinite(w) or not math.isfinite(h) or w <= 0.0 or h <= 0.0:
+        return scale
+    dim_cap = min(max_dim / w, max_dim / h)
+    area = w * h
+    pixel_cap = math.sqrt(max_pixels / area) if math.isfinite(area) and area > 0.0 else dim_cap
+    return min(scale, dim_cap, pixel_cap)
+
+
 def render_pdf_page_png(
     pdf_path: Path,
     page_num: int,
@@ -367,6 +390,7 @@ def render_pdf_page_png(
         import pypdfium2 as pdfium
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        pil_image = None
         with _PDFIUM_LOCK:
             pdf = pdfium.PdfDocument(str(pdf_path), password=password or None)
             try:
@@ -374,18 +398,33 @@ def render_pdf_page_png(
                 if idx < 0 or idx >= len(pdf):
                     return False
                 page = pdf[idx]
+                bitmap = None
                 try:
-                    bitmap = page.render(scale=scale)
-                    pil_image = bitmap.to_pil()
-                    pil_image.save(str(out_path), format="PNG")
-                    return True
+                    safe_scale = _safe_pdf_render_scale(page, scale)
+                    bitmap = page.render(scale=safe_scale)
+                    pil_image = bitmap.to_pil().copy()
                 finally:
+                    if bitmap is not None:
+                        try:
+                            bitmap.close()
+                        except Exception:
+                            pass
                     try:
                         page.close()
                     except Exception:
                         pass
             finally:
                 pdf.close()
+        if pil_image is None:
+            return False
+        try:
+            pil_image.save(str(out_path), format="PNG")
+            return True
+        finally:
+            try:
+                pil_image.close()
+            except Exception:
+                pass
     except Exception:
         return False
 
@@ -397,54 +436,93 @@ def render_pdf_pages_to_bytes(
     password: str = "",
     dpi: int = 150,
 ) -> tuple[dict[int, bytes], dict[int, bool]]:
-    """Open a PDF once, render requested 1-indexed pages to PNG bytes in memory, and flag blank pages."""
+    """Open a PDF in bounded batches, render requested 1-indexed pages to PNG bytes, and flag blank pages."""
     images_by_page: dict[int, bytes] = {}
     blank_pages_map: dict[int, bool] = {}
-    if not page_nums:
+    sorted_pages = sorted({int(p) for p in page_nums})
+    if not sorted_pages:
         return images_by_page, blank_pages_map
     try:
         import numpy as np
         import pypdfium2 as pdfium
 
         scale = max(0.5, float(dpi) / 72.0)
-        rendered: list[tuple[int, Any]] = []
-        with _PDFIUM_LOCK:
-            pdf = pdfium.PdfDocument(str(pdf_path), password=password or None)
-            try:
-                total = len(pdf)
-                for p_num in sorted({int(p) for p in page_nums}):
-                    idx = p_num - 1
-                    if idx < 0 or idx >= total:
-                        continue
-                    page = pdf[idx]
-                    try:
-                        rendered.append((p_num, page.render(scale=scale).to_pil()))
-                    finally:
-                        try:
-                            page.close()
-                        except Exception:
-                            pass
-            finally:
-                pdf.close()
+        batch_size = 8
 
-        def _encode_one(item: tuple[int, Any]) -> tuple[int, bytes, bool]:
+        def _encode_one(item: tuple[int, Any]) -> tuple[int, bytes, bool] | None:
             p_num, pil_image = item
-            gray_arr = np.asarray(pil_image.convert("L"))
-            is_blank = (int(gray_arr.max()) - int(gray_arr.min()) < 8) or (
-                int(np.count_nonzero(gray_arr < 245)) < 50
-            )
-            buf = io.BytesIO()
-            pil_image.save(buf, format="PNG", compress_level=3)
-            return p_num, buf.getvalue(), bool(is_blank)
+            try:
+                gray_arr = np.asarray(pil_image.convert("L"))
+                if gray_arr.size == 0:
+                    is_blank = True
+                else:
+                    is_blank = (int(gray_arr.max()) - int(gray_arr.min()) < 8) or (
+                        int(np.count_nonzero(gray_arr < 245)) < 50
+                    )
+                buf = io.BytesIO()
+                pil_image.save(buf, format="PNG", compress_level=3)
+                return p_num, buf.getvalue(), bool(is_blank)
+            except Exception:
+                return None
+            finally:
+                try:
+                    pil_image.close()
+                except Exception:
+                    pass
 
-        if len(rendered) >= 3:
-            with ThreadPoolExecutor(max_workers=min(4, len(rendered))) as ex:
-                encoded = list(ex.map(_encode_one, rendered))
-        else:
-            encoded = [_encode_one(item) for item in rendered]
-        for p_num, png_bytes, is_blank in encoded:
-            blank_pages_map[p_num] = is_blank
-            images_by_page[p_num] = png_bytes
+        total_pages: int | None = None
+        for offset in range(0, len(sorted_pages), batch_size):
+            batch_nums = sorted_pages[offset : offset + batch_size]
+            if total_pages is not None:
+                batch_nums = [p for p in batch_nums if 1 <= p <= total_pages]
+                if not batch_nums:
+                    break
+            rendered: list[tuple[int, Any]] = []
+            with _PDFIUM_LOCK:
+                pdf = pdfium.PdfDocument(str(pdf_path), password=password or None)
+                try:
+                    total_pages = len(pdf)
+                    for p_num in batch_nums:
+                        idx = p_num - 1
+                        if idx < 0 or idx >= total_pages:
+                            continue
+                        page = None
+                        bitmap = None
+                        try:
+                            page = pdf[idx]
+                            safe_scale = _safe_pdf_render_scale(page, scale)
+                            bitmap = page.render(scale=safe_scale)
+                            rendered.append((p_num, bitmap.to_pil().copy()))
+                        except Exception:
+                            continue
+                        finally:
+                            if bitmap is not None:
+                                try:
+                                    bitmap.close()
+                                except Exception:
+                                    pass
+                            if page is not None:
+                                try:
+                                    page.close()
+                                except Exception:
+                                    pass
+                finally:
+                    pdf.close()
+
+            if not rendered:
+                continue
+            if len(rendered) >= 3:
+                with ThreadPoolExecutor(max_workers=min(4, len(rendered))) as ex:
+                    encoded = list(ex.map(_encode_one, rendered))
+            else:
+                encoded = [_encode_one(item) for item in rendered]
+            rendered.clear()
+            for item in encoded:
+                if item is None:
+                    continue
+                p_num, png_bytes, is_blank = item
+                blank_pages_map[p_num] = is_blank
+                images_by_page[p_num] = png_bytes
     except Exception:
         pass
     return images_by_page, blank_pages_map
@@ -458,6 +536,14 @@ def _split_pdf_bytes_chunks(
     """Split up to max_pages of a PDF into balanced in-memory byte chunks with 0-based page offsets."""
     import pypdfium2 as pdfium
 
+    max_input_bytes = 50 * 1024 * 1024
+    max_total_chunk_bytes = 100 * 1024 * 1024
+    try:
+        if pdf_path.stat().st_size > max_input_bytes:
+            return 0, []
+    except OSError:
+        return 0, []
+
     with _PDFIUM_LOCK:
         pdf = pdfium.PdfDocument(str(pdf_path))
         try:
@@ -468,6 +554,7 @@ def _split_pdf_bytes_chunks(
             k = min(num_chunks, eff_pages // 4)
             q, r = divmod(eff_pages, k)
             chunks: list[tuple[int, bytes]] = []
+            total_chunk_bytes = 0
             start = 0
             for i in range(k):
                 end = start + q + (1 if i < r else 0)
@@ -476,13 +563,48 @@ def _split_pdf_bytes_chunks(
                     sub.import_pages(pdf, list(range(start, end)))
                     buf = io.BytesIO()
                     sub.save(buf)
-                    chunks.append((start, buf.getvalue()))
+                    chunk_bytes = buf.getvalue()
                 finally:
                     sub.close()
+                total_chunk_bytes += len(chunk_bytes)
+                if total_chunk_bytes > max_total_chunk_bytes:
+                    return total_pages, []
+                chunks.append((start, chunk_bytes))
                 start = end
             return total_pages, chunks
         finally:
             pdf.close()
+
+
+def _validate_ooxml_zip(
+    file_path: Path,
+    *,
+    max_uncompressed_bytes: int = 256 * 1024 * 1024,
+    max_entries: int = 5000,
+    max_ratio: int = 100,
+) -> None:
+    """Reject ZIP-bomb or overly dense OOXML archives before loading them into DOM parsers."""
+    import zipfile
+
+    with zipfile.ZipFile(file_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(
+                f"OOXML archive exceeds max entry count ({len(infos)} > {max_entries}): {file_path.name}"
+            )
+        total_uncompressed = 0
+        for info in infos:
+            total_uncompressed += info.file_size
+            if total_uncompressed > max_uncompressed_bytes:
+                raise ValueError(
+                    f"OOXML archive exceeds max uncompressed size ({total_uncompressed} > {max_uncompressed_bytes}): {file_path.name}"
+                )
+            if info.compress_size > 0 and info.file_size > 1024 * 1024:
+                ratio = info.file_size / info.compress_size
+                if ratio > max_ratio:
+                    raise ValueError(
+                        f"OOXML entry exceeds max compression ratio ({info.filename}: {ratio:.1f}x > {max_ratio}x): {file_path.name}"
+                    )
 
 
 def _rows_to_markdown_table(rows: list[list[str]]) -> str:
@@ -1474,6 +1596,7 @@ class DocumentParser:
 
     @classmethod
     def _parse_docx(cls, file_path: Path) -> str:
+        _validate_ooxml_zip(file_path)
         from docx import Document
         from docx.oxml.table import CT_Tbl
         from docx.oxml.text.paragraph import CT_P
@@ -1646,6 +1769,7 @@ class DocumentParser:
                 text=True,
                 timeout=30,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return proc.stdout.strip(), ""
@@ -1660,6 +1784,7 @@ class DocumentParser:
                     text=True,
                     timeout=30,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     return proc.stdout.strip(), ""
@@ -1682,6 +1807,7 @@ class DocumentParser:
                     text=True,
                     timeout=45,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 out_txt = Path(td) / f"{file_path.stem}.txt"
                 if proc.returncode == 0 and out_txt.is_file():
@@ -1738,6 +1864,7 @@ class DocumentParser:
         return str(val).strip()
 
     def _parse_xlsx(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
+        _validate_ooxml_zip(file_path)
         import openpyxl
 
         wb = openpyxl.load_workbook(str(file_path), data_only=True, read_only=True)

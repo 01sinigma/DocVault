@@ -57,6 +57,7 @@ from .hardware import (
     detect_hardware,
     get_compute_plan,
     get_resource_guard,
+    is_calibration_running,
     load_cached_calibration,
     run_hardware_calibration,
 )
@@ -75,7 +76,13 @@ from .ingest import (
 from .logging_utils import log_event, read_recent_logs, sanitize_diagnostics_payload
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
 from .os_actions import open_file_natively, pick_folder_dialog, reveal_file_in_os, resolve_safe_user_file
-from .parser import SUPPORTED_EXTENSIONS, extract_entities, extract_markdown_tables, render_pdf_pages_to_bytes
+from .parser import (
+    SUPPORTED_EXTENSIONS,
+    VISUAL_OCR_EXTENSIONS,
+    extract_entities,
+    extract_markdown_tables,
+    render_pdf_pages_to_bytes,
+)
 from .runtime import get_model_manager, get_shared_pipeline
 from .vault_ipc import clear_key_in_coordinator, push_key_to_coordinator
 from .web_events import attach_ipc_bridge, event_bus, schedule_obsidian_export
@@ -855,9 +862,21 @@ _BG_CALIBRATE_LOCK = threading.Lock()
 _BG_CALIBRATE_STARTED = False
 
 
+def _can_run_bg_calibration() -> bool:
+    guard = get_resource_guard()
+    return (
+        not is_calibration_running()
+        and not job_manager.has_active_jobs()
+        and guard.active_ingest_slots == 0
+        and str(guard.status().get("pressure_level", "normal")) == "normal"
+    )
+
+
 def _maybe_start_bg_calibration(cfg: HarnessConfig) -> None:
     global _BG_CALIBRATE_STARTED
     if _is_pytest_process() or load_cached_calibration(cfg) is not None:
+        return
+    if not _can_run_bg_calibration():
         return
     with _BG_CALIBRATE_LOCK:
         if _BG_CALIBRATE_STARTED:
@@ -865,13 +884,24 @@ def _maybe_start_bg_calibration(cfg: HarnessConfig) -> None:
         _BG_CALIBRATE_STARTED = True
 
     def _worker() -> None:
+        global _BG_CALIBRATE_STARTED
+        started_cal = False
         try:
+            time.sleep(2.0)
+            if _is_pytest_process() or load_cached_calibration(cfg) is not None or not _can_run_bg_calibration():
+                return
+            started_cal = True
             res = run_hardware_calibration(cfg, force=False)
             if res.get("ok"):
+                get_resource_guard().reset_controller()
                 get_model_manager().clear_models()
                 event_bus.publish_sync("state_changed", {"kind": "hardware_calibrated"})
         except Exception:
             pass
+        finally:
+            if not started_cal:
+                with _BG_CALIBRATE_LOCK:
+                    _BG_CALIBRATE_STARTED = False
 
     threading.Thread(target=_worker, name="dv-bg-hw-calibrate", daemon=True).start()
 
@@ -914,6 +944,7 @@ def api_status(request: Request, lang: str | None = Query(default=None)) -> dict
         "hardware": detect_hardware().to_dict(),
         "compute_plan": get_compute_plan(cfg).to_dict(),
         "guard_status": get_resource_guard().status(),
+        "calibration_running": is_calibration_running(),
         "auto_sort_by_keywords": cfg.auto_sort_by_keywords,
         "obsidian_export_dir": str(cfg.obsidian_export_dir),
         "encrypt_vault": bool(cfg.encrypt_vault),
@@ -1070,9 +1101,6 @@ async def api_upload(
     if cfg_rt.encrypt_vault:
         refresh_active_vault_session(cfg_rt)
 
-    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
-    if LocalEmbedder is not _ORIG_LOCAL_EMBEDDER:
-        embedder = _get_embedder(cfg)
     safe_name = Path(file.filename or "upload.pdf").name
     ext = Path(safe_name).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -1085,7 +1113,7 @@ async def api_upload(
                 allowed=", ".join(sorted(SUPPORTED_EXTENSIONS)),
             ),
         )
-    staging_dir = cfg.inbox_dir / ".uploading"
+    staging_dir = cfg_rt.inbox_dir / ".uploading"
     staging_dir.mkdir(parents=True, exist_ok=True)
     part_file = staging_dir / f".{uuid.uuid4().hex[:10]}_{safe_name}.part"
 
@@ -1095,7 +1123,7 @@ async def api_upload(
         if rel_dir:
             base = (topic or "").strip()
             combined = f"{base}/{rel_dir}" if base else rel_dir
-            norm_t, _, _ = normalize_folder_path(combined, default_topic=cfg.default_topic, max_depth=cfg.max_folder_depth)
+            norm_t, _, _ = normalize_folder_path(combined, default_topic=cfg_rt.default_topic, max_depth=cfg_rt.max_folder_depth)
             forced_topic = norm_t
 
     clean_staging = staging_dir / uuid.uuid4().hex[:8]
@@ -1126,24 +1154,38 @@ async def api_upload(
         try:
             if job_id:
                 job_manager.update(job_id, phase="ingesting", current=0, total=1, detail=safe_name)
-            res_in = ingest_file(
-                clean_src,
-                cfg,
-                db,
-                parser,
-                embedder,
-                move_from_inbox=True,
-                forced_topic=forced_topic,
-                defer_obsidian_export=True,
-                precomputed_sha256=digest,
-            )
+            cfg_job = _load_cfg()
+            if not cfg_job.db_path.parent.is_dir():
+                cfg_job.ensure_directories()
+            attach_ipc_bridge(cfg_job)
+            if cfg_job.encrypt_vault:
+                refresh_active_vault_session(cfg_job)
+            mgr = get_model_manager()
+            db_job = mgr.get_db(cfg_job)
+            parser_job = mgr.get_parser(cfg_job)
+            embedder_job = _get_embedder(cfg_job)
+            with get_resource_guard().dynamic_slot(
+                get_compute_plan(cfg_job),
+                is_heavy=(ext in VISUAL_OCR_EXTENSIONS),
+            ):
+                res_in = ingest_file(
+                    clean_src,
+                    cfg_job,
+                    db_job,
+                    parser_job,
+                    embedder_job,
+                    move_from_inbox=True,
+                    forced_topic=forced_topic,
+                    defer_obsidian_export=True,
+                    precomputed_sha256=digest,
+                )
             log_event(
-                cfg.logs_dir,
+                cfg_job.logs_dir,
                 "web_ui",
                 "upload",
                 {"filename": safe_name, "status": res_in.get("status"), "topic": res_in.get("topic", "")},
             )
-            schedule_obsidian_export(cfg)
+            schedule_obsidian_export(cfg_job)
             if job_id:
                 job_manager.update(job_id, phase="done", current=1, total=1, detail=safe_name)
             return res_in
@@ -2890,12 +2932,20 @@ def api_system_upgrade_archive(
     attach_ipc_bridge(cfg_rt)
     if cfg_rt.encrypt_vault:
         refresh_active_vault_session(cfg_rt)
-    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
-    if LocalEmbedder is not _ORIG_LOCAL_EMBEDDER:
-        embedder = _get_embedder(cfg)
     from .upgrade_engine import run_archive_upgrade
 
     def _run_upgrade(job_id: str | None = None) -> dict[str, Any]:
+        cfg_job = _load_cfg()
+        if not cfg_job.db_path.parent.is_dir():
+            cfg_job.ensure_directories()
+        attach_ipc_bridge(cfg_job)
+        if cfg_job.encrypt_vault:
+            refresh_active_vault_session(cfg_job)
+        mgr = get_model_manager()
+        db_job = mgr.get_db(cfg_job)
+        parser_job = mgr.get_parser(cfg_job)
+        embedder_job = _get_embedder(cfg_job)
+
         def _progress(info: dict[str, Any]) -> None:
             if job_id:
                 job_manager.update(
@@ -2907,10 +2957,10 @@ def api_system_upgrade_archive(
                 )
 
         res = run_archive_upgrade(
-            cfg,
-            db,
-            parser,
-            embedder,
+            cfg_job,
+            db_job,
+            parser_job,
+            embedder_job,
             scope=req.scope,
             include_reparse=req.include_reparse,
             include_embeddings=req.include_embeddings,
@@ -2923,7 +2973,7 @@ def api_system_upgrade_archive(
             actor="web_ui_user",
         )
         log_event(
-            cfg.logs_dir,
+            cfg_job.logs_dir,
             "web_ui",
             "archive_upgrade",
             {
@@ -2985,13 +3035,17 @@ def api_system_restart(req: RestartRequest) -> JSONResponse:
         cfg.ensure_directories()
     _require_unlocked(cfg)
     active = [j for j in job_manager.list_jobs(limit=50) if j.get("status") in {"queued", "running"}]
-    if active and not req.force:
+    active_ingests = get_resource_guard().active_ingest_slots
+    cal_running = is_calibration_running()
+    if (active or active_ingests > 0 or cal_running) and not req.force:
         return JSONResponse(
             {
                 "ok": False,
                 "restarting": False,
                 "active_jobs": len(active),
-                "detail": "Active background jobs are running. Wait or cancel them before restarting.",
+                "active_ingest_slots": active_ingests,
+                "calibration_running": cal_running,
+                "detail": "Active background jobs, ingestions, or hardware calibration are running. Wait or cancel them before restarting.",
             },
             status_code=409,
         )
@@ -3004,6 +3058,7 @@ def api_system_restart(req: RestartRequest) -> JSONResponse:
 
     scheduled = request_graceful_restart(delay_sec=0.35)
     if scheduled:
+        job_manager.reject_new_jobs()
         mode = "supervised" if os.environ.get("DOCVAULT_SUPERVISED") == "1" else ("execv" if os.name != "nt" else "detached_spawn")
         event_bus.publish_sync("state_changed", {"kind": "system_restarting", "mode": mode})
         log_event(cfg.logs_dir, "web_ui", "system_restart_requested", {"mode": mode})
@@ -3033,24 +3088,38 @@ def api_system_hardware(refresh: int = Query(default=0)) -> dict[str, Any]:
         "compute_plan": get_compute_plan(cfg).to_dict(),
         "guard_status": get_resource_guard().status(),
         "calibration": load_cached_calibration(cfg),
+        "calibration_running": is_calibration_running(),
         "auto_watch_archive": bool(cfg.auto_watch_archive),
         "fallback_scan_interval_sec": int(cfg.fallback_scan_interval_sec),
     }
 
 
 @app.post("/api/system/hardware/calibrate")
-async def api_system_hardware_calibrate() -> dict[str, Any]:
+async def api_system_hardware_calibrate() -> Any:
     cfg = _load_cfg()
     _require_unlocked(cfg)
+    guard = get_resource_guard()
+    if is_calibration_running() or job_manager.has_active_jobs() or guard.active_ingest_slots > 0:
+        return JSONResponse(
+            {
+                "ok": False,
+                "calibration_running": is_calibration_running(),
+                "detail": "Calibration cannot start while calibration, background jobs, or ingestions are active.",
+            },
+            status_code=409,
+        )
     cal = await anyio.to_thread.run_sync(lambda: run_hardware_calibration(cfg, force=True))
     if cal.get("ok"):
+        guard.reset_controller()
+        guard.reset_gpu_circuit()
         get_model_manager().clear_models()
         event_bus.publish_sync("state_changed", {"kind": "hardware_calibrated"})
     return {
         "ok": bool(cal.get("ok")),
         "calibration": cal,
         "compute_plan": get_compute_plan(cfg).to_dict(),
-        "guard_status": get_resource_guard().status(),
+        "guard_status": guard.status(),
+        "calibration_running": is_calibration_running(),
     }
 
 
@@ -3110,6 +3179,9 @@ def api_system_preferences(req: SystemPreferencesRequest, request: Request) -> d
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        guard = get_resource_guard()
+        guard.reset_controller()
+        guard.reset_gpu_circuit()
         get_model_manager().clear_models()
     if not cfg.db_path.parent.is_dir():
         cfg.ensure_directories()

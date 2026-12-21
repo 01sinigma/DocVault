@@ -18,19 +18,26 @@ from .reranker import LocalReranker
 
 def _dispose_model(inst: Any) -> None:
     lazy = getattr(inst, "_lazy", None) or getattr(inst, "_lazy_parser", None)
-    if hasattr(inst, "unload") and callable(inst.unload):
+    unloaded = True
+    if lazy is not None and hasattr(lazy, "retire") and callable(lazy.retire):
         try:
-            inst.unload()
+            unloaded = bool(lazy.retire())
         except Exception:
-            pass
+            unloaded = False
+    elif hasattr(inst, "unload") and callable(inst.unload):
+        try:
+            res = inst.unload()
+            unloaded = True if res is None else bool(res)
+        except Exception:
+            unloaded = False
     elif lazy is not None:
         try:
-            lazy.unload_if_idle(force=True)
+            unloaded = bool(lazy.unload_if_idle(force=True))
         except Exception:
-            pass
-    if lazy is not None:
+            unloaded = False
+    if lazy is not None and unloaded:
         unregister_managed_model(lazy)
-    if hasattr(inst, "close") and callable(inst.close):
+    if unloaded and hasattr(inst, "close") and callable(inst.close):
         try:
             inst.close()
         except Exception:

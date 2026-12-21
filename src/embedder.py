@@ -15,6 +15,23 @@ from .hardware import get_resource_guard
 from .model_lifecycle import TTLLazyModel
 
 
+def _session_has_provider(model: Any, expected_provider: str) -> bool:
+    if not expected_provider or expected_provider == "CPUExecutionProvider":
+        return True
+    inner = getattr(model, "model", None)
+    sess = inner if callable(getattr(inner, "get_providers", None)) else getattr(inner, "model", None)
+    get_providers = getattr(sess, "get_providers", None)
+    if not callable(get_providers):
+        return True
+    try:
+        active = get_providers()
+    except Exception:
+        return True
+    if not active:
+        return True
+    return expected_provider in [str(p) for p in active]
+
+
 def ensure_model_registered(model_name: str) -> None:
     """Register supported custom ONNX models (e.g. intfloat/multilingual-e5-small) in fastembed."""
     from fastembed import TextEmbedding
@@ -127,14 +144,25 @@ class LocalEmbedder:
         head = self._provider_head(eff)
         try:
             model = self._init_fastembed(self.model_name, self.cache_dir, eff, self.threads)
-            self._active_provider = head
-            return model
         except Exception as exc:
             if head != "CPUExecutionProvider" and self.gpu_oom_fallback:
                 get_resource_guard().record_gpu_oom(f"embedder_init:{exc}", force_open=True)
                 self._active_provider = "CPUExecutionProvider"
                 return self._init_fastembed(self.model_name, self.cache_dir, ["CPUExecutionProvider"], self.threads)
             raise
+        if head != "CPUExecutionProvider" and not _session_has_provider(model, head):
+            if hasattr(model, "close") and callable(model.close):
+                try:
+                    model.close()
+                except Exception:
+                    pass
+            del model
+            gc.collect()
+            get_resource_guard().record_gpu_oom(f"embedder_silent_cpu_fallback:{head}", force_open=True)
+            self._active_provider = "CPUExecutionProvider"
+            return self._init_fastembed(self.model_name, self.cache_dir, ["CPUExecutionProvider"], self.threads)
+        self._active_provider = head
+        return model
 
     def _get_model(self):
         return self._lazy.get()
@@ -174,7 +202,7 @@ class LocalEmbedder:
                         cur_batch = max(8, cur_batch // 2)
                         continue
                     guard.record_gpu_oom(f"embedder_fallback:{exc}", force_open=True)
-                    self.unload()
+                    self._lazy.detach()
                     self._active_provider = "CPUExecutionProvider"
                     cur_batch = min(cur_batch, 32)
                     with self._lazy.acquire() as model:

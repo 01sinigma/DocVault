@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import socket
+import stat
 import struct
 import tempfile
 import threading
@@ -35,12 +36,29 @@ def _ipc_dir(cfg: Any) -> Path:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o700)
-        except OSError:
-            pass
+    if os.name == "nt":
+        path.mkdir(parents=True, exist_ok=True)
+        return
+    if path.is_symlink():
+        raise PermissionError(f"IPC directory must not be a symlink: {path}")
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError:
+        pass
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"IPC path is not a directory: {path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"IPC directory owned by unexpected uid {st.st_uid}: {path}")
+        os.chmod(path, 0o700)
+        st = os.lstat(path)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise PermissionError(f"Cannot secure IPC directory {path}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+        raise PermissionError(f"Insecure IPC directory permissions or ownership: {path}")
 
 
 def _unix_socket_path(cfg: Any, ipc_dir: Path) -> tuple[Path, bool]:
@@ -49,7 +67,7 @@ def _unix_socket_path(cfg: Any, ipc_dir: Path) -> tuple[Path, bool]:
     if len(str(cand).encode("utf-8")) < 100:
         return cand, False
     root_hash = hashlib.sha256(_root_key(cfg).encode("utf-8")).hexdigest()[:12]
-    tmp_dir = Path(tempfile.gettempdir()) / f"dv_ipc_{root_hash}"
+    tmp_dir = Path(tempfile.gettempdir()) / f"dv_ipc_{os.getuid()}_{root_hash}"
     return tmp_dir / "vault.sock", True
 
 
@@ -155,6 +173,8 @@ def _socket_call(ipc_dir: Path, payload: dict[str, Any], timeout: float) -> dict
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(timeout)
             sock.connect(sock_str)
+            if not _verify_peer_uid(sock):
+                return None
         elif family == "AF_INET":
             host = str(info.get("host") or "127.0.0.1")
             port = int(info.get("port") or 0)

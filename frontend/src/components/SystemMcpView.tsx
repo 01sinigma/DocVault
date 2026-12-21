@@ -88,6 +88,7 @@ interface HardwareResponse {
   compute_plan: ComputePlanInfo;
   guard_status: GuardStatusInfo;
   calibration?: HardwareCalibrationInfo | null;
+  calibration_running?: boolean;
   auto_watch_archive: boolean;
   fallback_scan_interval_sec: number;
 }
@@ -99,6 +100,7 @@ interface Props {
   vaultStatus: VaultStatus | null;
   initialSubTab?: SystemSubTab;
   subTabNonce?: number;
+  hwRevision?: number;
   activeJobs?: JobStatus[];
   restartBusy?: boolean;
   onTriggerRestart?: () => Promise<void>;
@@ -120,6 +122,7 @@ export function SystemMcpView({
   vaultStatus,
   initialSubTab,
   subTabNonce,
+  hwRevision,
   activeJobs,
   restartBusy,
   onTriggerRestart,
@@ -166,36 +169,41 @@ export function SystemMcpView({
   const [resetBackupFirst, setResetBackupFirst] = useState(true);
 
   const loadAll = useCallback(async () => {
-    try {
-      const [ci, dr, rs, bk, up, uplan, uh, wf, hw, lg] = await Promise.all([
-        apiGet<ConnectInfo>('/api/connect-info'),
-        apiGet<DoctorReport>('/api/doctor'),
-        apiGet<VaultRecoveryStatus>('/api/vault/recovery-status'),
-        apiGet<BackupItem[]>('/api/backups'),
-        apiGet<SystemUpdateInfo>('/api/system/update-check?fetch=0'),
-        apiGet<UpgradePlanInfo>('/api/system/upgrade-plan').catch(() => null),
-        apiGet<UpgradeHistoryItem[]>('/api/system/upgrade-history?limit=8').catch(() => []),
-        apiGet<WatchedFolderRule[]>('/api/watched-folders'),
-        apiGet<HardwareResponse>('/api/system/hardware'),
-        apiGet<{ lines: string[] }>('/api/logs?file=harness.log&limit=80'),
-      ]);
-      setConnectInfo(ci);
-      setDoctor(dr);
-      setRecoveryStatus(rs);
-      setBackups(bk);
-      setUpdateInfo(up);
-      setUpgradePlan(uplan);
-      setUpgradeHistory(uh || []);
-      setWatchedFolders(wf);
-      setHwInfo(hw);
-      setScanIntervalInput(String(hw.fallback_scan_interval_sec ?? 30));
-      setLogs(lg.lines || []);
-    } catch (err) {
-      if (!(err instanceof VaultLockedError)) {
-        notify(err instanceof Error ? err.message : String(err), 'err');
-      }
+    if (vaultStatus?.vault_locked) return;
+    const [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes] = await Promise.allSettled([
+      apiGet<ConnectInfo>('/api/connect-info'),
+      apiGet<DoctorReport>('/api/doctor'),
+      apiGet<VaultRecoveryStatus>('/api/vault/recovery-status'),
+      apiGet<BackupItem[]>('/api/backups'),
+      apiGet<SystemUpdateInfo>('/api/system/update-check?fetch=0'),
+      apiGet<UpgradePlanInfo>('/api/system/upgrade-plan').catch(() => null),
+      apiGet<UpgradeHistoryItem[]>('/api/system/upgrade-history?limit=8').catch(() => []),
+      apiGet<WatchedFolderRule[]>('/api/watched-folders'),
+      apiGet<HardwareResponse>('/api/system/hardware'),
+      apiGet<{ lines: string[] }>('/api/logs?file=harness.log&limit=80'),
+    ]);
+    if (ciRes.status === 'fulfilled') setConnectInfo(ciRes.value);
+    if (drRes.status === 'fulfilled') setDoctor(drRes.value);
+    if (rsRes.status === 'fulfilled') setRecoveryStatus(rsRes.value);
+    if (bkRes.status === 'fulfilled') setBackups(bkRes.value);
+    if (upRes.status === 'fulfilled') setUpdateInfo(upRes.value);
+    if (uplanRes.status === 'fulfilled') setUpgradePlan(uplanRes.value);
+    if (uhRes.status === 'fulfilled') setUpgradeHistory(uhRes.value || []);
+    if (wfRes.status === 'fulfilled') setWatchedFolders(wfRes.value);
+    if (hwRes.status === 'fulfilled') {
+      setHwInfo(hwRes.value);
+      setScanIntervalInput(String(hwRes.value.fallback_scan_interval_sec ?? 30));
     }
-  }, [notify]);
+    if (lgRes.status === 'fulfilled') setLogs(lgRes.value.lines || []);
+
+    const results = [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes];
+    const firstErr = results.find(
+      (r): r is PromiseRejectedResult => r.status === 'rejected' && !(r.reason instanceof VaultLockedError),
+    );
+    if (firstErr) {
+      notify(firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason), 'err');
+    }
+  }, [notify, vaultStatus?.vault_locked]);
 
   useEffect(() => {
     if (initialSubTab) setSubTab(initialSubTab);
@@ -203,7 +211,36 @@ export function SystemMcpView({
 
   useEffect(() => {
     void loadAll();
-  }, [status?.effective_language, loadAll]);
+  }, [status?.effective_language, vaultStatus?.vault_locked, hwRevision, loadAll]);
+
+  const shouldPollHardware =
+    subTab === 'diagnostics' &&
+    !vaultStatus?.vault_locked &&
+    ((activeJobs?.length ?? 0) > 0 || Boolean(hwInfo?.calibration_running) || calibrating);
+
+  useEffect(() => {
+    if (!shouldPollHardware) return;
+    let cancelled = false;
+    let inFlight = false;
+    const id = globalThis.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void apiGet<HardwareResponse>('/api/system/hardware')
+        .then((hw) => {
+          if (!cancelled) setHwInfo(hw);
+        })
+        .catch((err) => {
+          if (err instanceof VaultLockedError) return;
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 2500);
+    return () => {
+      cancelled = true;
+      globalThis.clearInterval(id);
+    };
+  }, [shouldPollHardware]);
 
   const activeUpgradeJob = (activeJobs || []).find(
     (j) => j.kind === 'archive_upgrade' && (j.status === 'queued' || j.status === 'running'),
@@ -256,27 +293,54 @@ export function SystemMcpView({
   }
 
   async function handleCalibrateHardware() {
-    if (busy || calibrating) return;
+    if (
+      busy ||
+      calibrating ||
+      Boolean(hwInfo?.calibration_running) ||
+      (activeJobs?.length ?? 0) > 0 ||
+      Boolean(vaultStatus?.vault_locked)
+    ) {
+      return;
+    }
     setCalibrating(true);
     try {
-      const res = await apiPost<{ ok: boolean; calibration: HardwareCalibrationInfo }>(
-        '/api/system/hardware/calibrate',
-        {},
+      const res = await apiPost<{
+        ok: boolean;
+        calibration: HardwareCalibrationInfo;
+        compute_plan?: ComputePlanInfo;
+        guard_status?: GuardStatusInfo;
+      }>('/api/system/hardware/calibrate', {});
+      setHwInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              calibration: res.calibration,
+              calibration_running: false,
+              ...(res.compute_plan ? { compute_plan: res.compute_plan } : {}),
+              ...(res.guard_status ? { guard_status: res.guard_status } : {}),
+            }
+          : prev,
       );
-      await loadAll();
       if (res.calibration?.ok) {
         notify(
           t('hardwareCalibratedOk', {
             tps: Number(res.calibration.throughput_texts_per_sec ?? 0).toFixed(1),
-            threads: res.calibration.best_onnx_threads ?? hwInfo?.compute_plan.onnx_threads ?? 1,
+            threads:
+              res.calibration.best_onnx_threads ??
+              res.compute_plan?.onnx_threads ??
+              hwInfo?.compute_plan.onnx_threads ??
+              1,
           }),
           'ok',
         );
       } else {
         notify(res.calibration?.reason || 'Calibration skipped', 'err');
       }
+      await onRefresh();
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'err');
+      if (!(err instanceof VaultLockedError)) {
+        notify(err instanceof Error ? err.message : String(err), 'err');
+      }
     } finally {
       setCalibrating(false);
     }
@@ -518,7 +582,7 @@ export function SystemMcpView({
               disabled={restartBusy}
               onClick={() => void onTriggerRestart()}
               className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               <RefreshCw className={`h-3 w-3 ${restartBusy ? 'animate-spin' : ''}`} />
               <span>{t('restartNowBtn')}</span>
@@ -664,7 +728,7 @@ export function SystemMcpView({
                       }
                     }}
                     className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-solid)' }}
                   >
                     {t('shortcutCreateBtn')}
                   </button>
@@ -696,7 +760,7 @@ export function SystemMcpView({
                     type="button"
                     onClick={() => void copyText(t('agentPromptLabel'), connectInfo.agent_prompt)}
                     className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-solid)' }}
                   >
                     <Copy className="h-3.5 w-3.5" />
                     {t('copyPromptBtn')}
@@ -860,7 +924,7 @@ export function SystemMcpView({
                   type="submit"
                   disabled={busy || !newWatchPath.trim()}
                   className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium text-white disabled:opacity-40"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-solid)' }}
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
                   {t('watchedAddBtn')}
@@ -1074,7 +1138,7 @@ export function SystemMcpView({
                   void handleAction(() => apiPost('/api/export/obsidian?export_plain=true'), t('obsidianExportPlainOk'))
                 }
                 className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-solid)' }}
               >
                 {t('obsidianExportPlainBtn')}
               </button>
@@ -1229,7 +1293,7 @@ export function SystemMcpView({
                 disabled={busy}
                 onClick={() => void handleAction(() => apiPost('/api/backup'), t('backupCreatedOk'))}
                 className="rounded-lg px-2.5 py-1 text-xs font-medium text-white"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-solid)' }}
               >
                 {t('backupNowBtn')}
               </button>
@@ -1291,14 +1355,17 @@ export function SystemMcpView({
                     className="rounded px-1.5 py-0.5 text-[10px] font-medium"
                     style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
                   >
-                    {t('hardwareLivePressure', {
-                      level: hwInfo.guard_status.pressure_level || 'normal',
-                      slots:
-                        (hwInfo.guard_status.dynamic_workers_limit ?? 0) > 0
-                          ? (hwInfo.guard_status.dynamic_workers_limit as number)
-                          : hwInfo.compute_plan.ingest_workers,
-                      max: hwInfo.compute_plan.ingest_workers,
-                    })}
+                    {(() => {
+                      const rawMax = Math.max(1, hwInfo.compute_plan.ingest_workers);
+                      const dynLim = Number(hwInfo.guard_status.dynamic_workers_limit ?? 0);
+                      const effectiveCap = Math.min(dynLim > 0 ? dynLim : rawMax, rawMax);
+                      const activeSlots = Math.max(0, Number(hwInfo.guard_status.active_ingest_slots ?? 0));
+                      return t('hardwareLivePressure', {
+                        level: hwInfo.guard_status.pressure_level || 'normal',
+                        slots: activeSlots,
+                        max: effectiveCap,
+                      });
+                    })()}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1343,7 +1410,13 @@ export function SystemMcpView({
                   </label>
                   <button
                     type="button"
-                    disabled={busy || calibrating}
+                    disabled={
+                      busy ||
+                      calibrating ||
+                      Boolean(hwInfo?.calibration_running) ||
+                      (activeJobs?.length ?? 0) > 0 ||
+                      Boolean(vaultStatus?.vault_locked)
+                    }
                     onClick={() => void handleCalibrateHardware()}
                     className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium disabled:opacity-50"
                     style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
@@ -1525,7 +1598,7 @@ export function SystemMcpView({
                       disabled={busy}
                       onClick={() => void handleAction(() => apiPost('/api/system/update-apply'), t('updateAppliedOk'))}
                       className="rounded-md px-2.5 py-1 font-medium text-white"
-                      style={{ background: 'var(--accent)' }}
+                      style={{ background: 'var(--accent-solid)' }}
                     >
                       {t('updateNowBtn')}
                     </button>
@@ -1536,7 +1609,7 @@ export function SystemMcpView({
                       disabled={restartBusy}
                       onClick={() => void onTriggerRestart()}
                       className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium text-white disabled:opacity-50"
-                      style={{ background: 'var(--accent)' }}
+                      style={{ background: 'var(--accent-solid)' }}
                     >
                       <RefreshCw className={`h-3 w-3 ${restartBusy ? 'animate-spin' : ''}`} />
                       <span>{t('restartNowBtn')}</span>
@@ -1654,7 +1727,7 @@ export function SystemMcpView({
                   disabled={busy || Boolean(activeUpgradeJob) || !effectiveUpgradePlan?.needs_upgrade}
                   onClick={() => void handleStartUpgrade('missing_only')}
                   className="rounded-md px-2.5 py-1 font-medium text-white disabled:opacity-40"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-solid)' }}
                 >
                   {t('upgradeMissingBtn')}
                 </button>
@@ -1846,7 +1919,7 @@ export function SystemMcpView({
                 disabled={busy}
                 onClick={() => void handleConfirmRestore()}
                 className="inline-flex items-center gap-1 rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-solid)' }}
               >
                 <ArchiveRestore className="h-3.5 w-3.5" />
                 {t('backupRestoreBtn')}
@@ -1922,7 +1995,7 @@ export function SystemMcpView({
               type="submit"
               disabled={busy || !rekeyOldPass.trim() || !rekeyNewPass.trim()}
               className="inline-flex items-center gap-1 rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               <KeyRound className="h-3.5 w-3.5" />
               {t('rekeySubmit')}
@@ -1980,7 +2053,7 @@ export function SystemMcpView({
               type="submit"
               disabled={busy || resetConfirmText.trim().toUpperCase() !== 'RESET DOCVAULT'}
               className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--danger)' }}
+              style={{ background: 'var(--danger-solid)' }}
             >
               {t('vaultResetSubmit')}
             </button>
@@ -2018,7 +2091,7 @@ export function SystemMcpView({
                 void handleStartUpgrade('all');
               }}
               className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               {t('upgradeConfirmAllSubmit')}
             </button>
