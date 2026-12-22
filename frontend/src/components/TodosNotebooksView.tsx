@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
-import { AlertTriangle, BookOpen, CheckSquare, Eye, Pencil, Plus, Trash2 } from 'lucide-react';
-import { apiDelete, apiPost } from '../api';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, BookOpen, CheckSquare, Eye, FileStack, Pencil, Plus, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet, apiPost } from '../api';
 import { useI18n } from '../i18n';
-import type { DocItem, NotebookItem, TodoItem } from '../types';
+import type { DocItem, DossierItem, NotebookItem, TodoItem } from '../types';
 import { DocumentPicker } from './DocumentPicker';
 import { Modal } from './Modal';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -56,8 +56,72 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
   const [activeNb, setActiveNb] = useState<NotebookItem | null>(null);
   const [editorMode, setEditorMode] = useState<'write' | 'preview' | 'split'>('write');
   const [pendingNav, setPendingNav] = useState<PendingNotebookNav>(null);
+  const [nbKindFilter, setNbKindFilter] = useState<'all' | 'note' | 'dossier'>('all');
+  const [extraDossiers, setExtraDossiers] = useState<NotebookItem[]>([]);
+  const [compileOpen, setCompileOpen] = useState(false);
+  const [compileEntityKey, setCompileEntityKey] = useState('');
+  const [compileTitle, setCompileTitle] = useState('');
+  const [compileBusy, setCompileBusy] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void apiGet<DossierItem[] | { items: DossierItem[] }>('/api/dossiers')
+      .then((res) => {
+        if (cancelled) return;
+        const arr = Array.isArray(res) ? res : res?.items || [];
+        setExtraDossiers(
+          arr.map((d) => ({
+            id: d.id,
+            title: d.title,
+            topic: d.topic || '',
+            content: d.content || '',
+            doc_id: '',
+            pinned: 0,
+            created_by: 'agent',
+            kind: 'dossier',
+            entity_key: d.entity_key,
+            source_doc_ids_json: d.source_doc_ids_json,
+            source_hash: d.source_hash,
+            is_stale: d.is_stale,
+            created_at: d.created_at || '',
+            updated_at: d.updated_at || '',
+          })),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setExtraDossiers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [notebooks]);
+
+  const allNotebooks = useMemo(() => {
+    const byId = new Map<number, NotebookItem>();
+    for (const nb of notebooks) byId.set(nb.id, nb);
+    for (const ds of extraDossiers) {
+      if (!byId.has(ds.id)) {
+        byId.set(ds.id, ds);
+      } else {
+        const cur = byId.get(ds.id)!;
+        byId.set(ds.id, {
+          ...cur,
+          kind: cur.kind || 'dossier',
+          entity_key: cur.entity_key || ds.entity_key,
+          is_stale: cur.is_stale ?? ds.is_stale,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [notebooks, extraDossiers]);
+
+  const visibleNotebooks = useMemo(() => {
+    if (nbKindFilter === 'all') return allNotebooks;
+    if (nbKindFilter === 'dossier') return allNotebooks.filter((nb) => nb.kind === 'dossier');
+    return allNotebooks.filter((nb) => nb.kind !== 'dossier');
+  }, [allNotebooks, nbKindFilter]);
 
   const visibleTodos = todos.filter((td) =>
     todoFilter === 'all' ? true : todoFilter === 'open' ? td.done === 0 : td.done === 1,
@@ -204,6 +268,32 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
       return;
     }
     applyNotebookNav(nav);
+  }
+
+  async function handleCompileDossier(e: React.FormEvent) {
+    e.preventDefault();
+    if (!compileEntityKey.trim() || compileBusy) return;
+    setCompileBusy(true);
+    try {
+      const res = await apiPost<Partial<DossierItem> & { ok?: boolean; dossier?: Partial<DossierItem> }>(
+        '/api/dossiers/compile',
+        {
+          entity_key: compileEntityKey.trim(),
+          title: compileTitle.trim() || undefined,
+          save: true,
+        },
+      );
+      const compiledTitle = res.title || res.dossier?.title || compileTitle.trim() || compileEntityKey.trim();
+      setCompileOpen(false);
+      setCompileEntityKey('');
+      setCompileTitle('');
+      notify(t('dossierCompiledOk', { title: compiledTitle }), 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setCompileBusy(false);
+    }
   }
 
   async function handleConfirmDelete() {
@@ -406,7 +496,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <BookOpen className="h-4 w-4" style={{ color: 'var(--accent)' }} />
-            <h2 className="text-sm font-semibold">{t('notebooksHeader', { count: notebooks.length })}</h2>
+            <h2 className="text-sm font-semibold">{t('notebooksHeader', { count: allNotebooks.length })}</h2>
             {isNotebookDirty && (
               <span
                 className="h-2 w-2 rounded-full"
@@ -415,16 +505,47 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
               />
             )}
           </div>
-          {activeNb && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex gap-1 text-[11px]">
+              {([
+                ['all', t('filterAll')],
+                ['note', t('notebooksFilterNotes')],
+                ['dossier', t('notebooksFilterDossiers')],
+              ] as const).map(([f, lbl]) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setNbKindFilter(f)}
+                  className="rounded px-2 py-1 font-medium"
+                  style={{
+                    background: nbKindFilter === f ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                    color: nbKindFilter === f ? 'var(--accent)' : 'var(--text-muted)',
+                  }}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
-              onClick={() => requestNotebookSwitch({ kind: 'new' })}
-              className="text-xs underline"
-              style={{ color: 'var(--accent)' }}
+              onClick={() => setCompileOpen(true)}
+              className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--accent)' }}
             >
-              {t('newNotebookBtn')}
+              <FileStack className="h-3 w-3" />
+              {t('compileDossierBtn')}
             </button>
-          )}
+            {activeNb && (
+              <button
+                type="button"
+                onClick={() => requestNotebookSwitch({ kind: 'new' })}
+                className="text-xs underline"
+                style={{ color: 'var(--accent)' }}
+              >
+                {t('newNotebookBtn')}
+              </button>
+            )}
+          </div>
         </div>
 
         <form
@@ -525,59 +646,85 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
         </form>
 
         <div className="max-h-[420px] space-y-2 overflow-auto">
-          {notebooks.map((nb) => (
-            <div
-              key={nb.id}
-              className="rounded-lg border p-3 text-xs"
-              style={{
-                borderColor: activeNb?.id === nb.id ? 'var(--accent)' : 'var(--border)',
-                background: 'var(--bg)',
-              }}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => requestNotebookSwitch({ kind: 'select', nb })}
-                  className="text-left font-semibold hover:underline"
-                >
-                  {nb.title}
-                </button>
-                <div className="flex items-center gap-1.5">
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10px]"
-                    style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
-                  >
-                    {topicLabel(nb.topic)}
-                  </span>
+          {visibleNotebooks.map((nb) => {
+            const isDossier = nb.kind === 'dossier';
+            const isStale = Boolean(nb.is_stale);
+            return (
+              <div
+                key={nb.id}
+                className="rounded-lg border p-3 text-xs"
+                style={{
+                  borderColor: activeNb?.id === nb.id ? 'var(--accent)' : 'var(--border)',
+                  background: 'var(--bg)',
+                }}
+              >
+                <div className="flex items-start justify-between gap-2">
                   <button
                     type="button"
-                    aria-label={t('deleteItem')}
-                    title={t('deleteItem')}
-                    onClick={() => setDeleteTarget({ kind: 'notebook', item: nb })}
-                    className="rounded p-1 hover:bg-black/10"
-                    style={{ color: 'var(--text-muted)' }}
+                    onClick={() => requestNotebookSwitch({ kind: 'select', nb })}
+                    className="text-left font-semibold hover:underline"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    {nb.title}
                   </button>
+                  <div className="flex flex-wrap items-center justify-end gap-1">
+                    {isDossier && (
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        {t('dossierBadge')}
+                      </span>
+                    )}
+                    {isDossier && isStale && (
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
+                      >
+                        <AlertTriangle className="h-2.5 w-2.5" />
+                        {t('dossierStaleBadge')}
+                      </span>
+                    )}
+                    <span
+                      className="rounded px-1.5 py-0.5 text-[10px]"
+                      style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                    >
+                      {topicLabel(nb.topic)}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={t('deleteItem')}
+                      title={t('deleteItem')}
+                      onClick={() => setDeleteTarget({ kind: 'notebook', item: nb })}
+                      className="rounded p-1 hover:bg-black/10"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
+                {isDossier && nb.entity_key && (
+                  <div className="mt-0.5 font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    {nb.entity_key}
+                  </div>
+                )}
+                {nb.doc_id && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDoc(nb.doc_id)}
+                    className="mt-1 block text-[11px] underline"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {t('docLinkPrefix', { name: nb.doc_filename || nb.doc_id.slice(0, 8) })}
+                  </button>
+                )}
+                {nb.content && (
+                  <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {nb.content}
+                  </p>
+                )}
               </div>
-              {nb.doc_id && (
-                <button
-                  type="button"
-                  onClick={() => onOpenDoc(nb.doc_id)}
-                  className="mt-1 block text-[11px] underline"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  {t('docLinkPrefix', { name: nb.doc_filename || nb.doc_id.slice(0, 8) })}
-                </button>
-              )}
-              {nb.content && (
-                <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {nb.content}
-                </p>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 
@@ -698,6 +845,58 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
             </button>
           </div>
         </div>
+      </Modal>
+
+      {/* Compile Dossier Modal */}
+      <Modal
+        open={compileOpen}
+        onClose={() => setCompileOpen(false)}
+        title={t('compileDossierTitle')}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleCompileDossier} className="space-y-3 p-4 text-xs">
+          <div>
+            <label className="mb-1 block font-medium">{t('dossierEntityKeyLabel')}</label>
+            <input
+              type="text"
+              autoFocus
+              value={compileEntityKey}
+              onChange={(e) => setCompileEntityKey(e.target.value)}
+              placeholder={t('dossierEntityKeyPlaceholder')}
+              className="w-full rounded-md border px-2.5 py-1.5 outline-none"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+            />
+          </div>
+          <div>
+            <label className="mb-1 block font-medium">{t('dossierTitleOptionalLabel')}</label>
+            <input
+              type="text"
+              value={compileTitle}
+              onChange={(e) => setCompileTitle(e.target.value)}
+              placeholder={t('notebookTitlePlaceholder')}
+              className="w-full rounded-md border px-2.5 py-1.5 outline-none"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setCompileOpen(false)}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            <button
+              type="submit"
+              disabled={compileBusy || !compileEntityKey.trim()}
+              className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+              style={{ background: 'var(--accent-solid)' }}
+            >
+              {t('compileDossierBtn')}
+            </button>
+          </div>
+        </form>
       </Modal>
 
       {/* Delete Todo / Notebook Confirmation Modal */}

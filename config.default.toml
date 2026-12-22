@@ -1,4 +1,4 @@
-config_version = 7
+config_version = 8
 
 [ui]
 language = "auto"
@@ -35,6 +35,12 @@ extract_tables = true
 extract_entities = true
 enable_vlm_page_screenshots = true
 min_chars_per_page = 30
+apple_vision_enabled = false
+windows_ocr_enabled = false
+preserve_better_native_text = true
+detect_repetition_loops = true
+write_searchable_pdf_on_ocr = false
+extract_pdf_exhibits = true
 
 [embeddings]
 model_name = "intfloat/multilingual-e5-small"
@@ -63,7 +69,7 @@ canonical_rename = true
 filename_topic_mode = "leaf"
 max_archive_rel_path_len = 180
 auto_export_obsidian = true
-semantic_link_threshold = 0.86
+semantic_link_threshold = 0.93
 semantic_link_top_k = 3
 max_folder_depth = 4
 max_top_level_topics = 25
@@ -318,3 +324,24 @@ auto_check = true
 check_interval_hours = 24
 auto_apply_lightweight_upgrades = false
 preserve_structure_on_reparse = true
+
+[mcp]
+http_enabled = true
+http_path = "/mcp"
+http_require_token = false
+http_token_env = "DOCVAULT_MCP_HTTP_TOKEN"
+strict_taxonomy = true
+
+[trash]
+enabled = true
+retention_days = 30
+
+[imap]
+enabled = false
+accounts = []
+
+[mobile]
+qr_upload_ttl_sec = 600
+
+[logging]
+strict_privacy_redaction = true

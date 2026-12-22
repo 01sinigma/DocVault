@@ -548,8 +548,9 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     )
     _write_text_if_changed(
         out_dir / "PASTE_TO_AGENT_PROMPT.txt",
-        f"Connect the local DocVault archive (`portable-doc-harness`) via MCP and inspect readiness.\n"
+        f"Connect the local DocVault archive (`portable-doc-harness`, 45 tools, 4 resources, 4 prompts) via MCP and inspect readiness.\n"
         f"OS: {platform.system()} ({platform.machine()}) | Workspace: {root_str}\n"
+        f"Shared Streamable HTTP MCP (when Web UI server is running): http://127.0.0.1:{cfg.web_port}{cfg.mcp_http_path}\n"
         f"1. Read instructions: {cfg.root_dir / 'AGENTS.md'} (or CLAUDE.md / GEMINI.md / .agents/skills/docvault-mcp/SKILL.md)\n"
         f'2. Verify setup: "{py_bin}" "{cfg.root_dir / "setup.py"}" --mcp-configs --verify\n'
         f"3. Call get_harness_status() (auto-opens the Web UI when auto_open_ui=true), scan_inboxes_now(), get_daily_brief(detail='compact'), get_review_queue().\n"
@@ -560,7 +561,8 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f"# Connecting External AI Agents & IDEs to DocVault\n\n"
         f"- **Workspace:** `{root_str}`\n"
         f"- **Detected OS / Python:** `{platform.system()} ({platform.machine()})` -> `{py_bin}`\n"
-        f"- **Canonical Protocol:** [AGENTS.md](../AGENTS.md) | [Skill](../.agents/skills/docvault-mcp/SKILL.md)\n\n"
+        f"- **Canonical Protocol:** [AGENTS.md](../AGENTS.md) | [Skill](../.agents/skills/docvault-mcp/SKILL.md)\n"
+        f"- **Shared Streamable HTTP MCP:** `http://127.0.0.1:{cfg.web_port}{cfg.mcp_http_path}` (45 tools, 4 resources, 4 prompts; loopback-only alongside stdio configs)\n\n"
         f"## Auto-Register MCP Globally\n\n"
         f"```bash\n"
         f'"{py_bin}" setup.py --register-mcp antigravity\n'
@@ -571,13 +573,16 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f'"{py_bin}" setup.py --register-mcp windsurf\n'
         f'"{py_bin}" setup.py --register-mcp vscode\n'
         f"```\n\n"
+        f"## Streamable HTTP MCP (Alternative to stdio)\n\n"
+        f"- When DocVault Web UI is running (`./start.sh` or `start.bat`), agents supporting Streamable HTTP can connect directly to `http://127.0.0.1:{cfg.web_port}{cfg.mcp_http_path}`.\n"
+        f"- Standalone HTTP mode: `\"{py_bin}\" -m src.mcp_server --transport streamable-http --host 127.0.0.1 --port 8766`.\n\n"
         f"## Desktop Shortcut & Auto-Open UI\n\n"
         f"- **Auto-open UI on first chat message:** Enabled by default (`[ui].auto_open_ui = true` in `config.toml` with 30-min cooldown); also callable anytime via `open_web_ui()`.\n"
         f'- **Desktop Shortcut:** Create/update branded Desktop shortcut via `"{py_bin}" setup.py --create-shortcut` (or in `MCP & System` tab).\n\n'
         f"## Two Storage Zones\n\n"
         f"- **Open User Files (unencrypted):** `data/archive/` and `data/originals/`\n"
         f"- **Encrypted Analytical Core (AES-256-GCM):** `data/db/`, `data/parsed/`, `data/obsidian_vault/`, `data/backups/`\n"
-        f"- **Web UI:** `http://127.0.0.1:8765` (start with `./start.sh` on macOS/Linux or `start.bat` on Windows)\n",
+        f"- **Web UI:** `http://127.0.0.1:{cfg.web_port}` (start with `./start.sh` on macOS/Linux or `start.bat` on Windows)\n",
     )
     return out_dir
 

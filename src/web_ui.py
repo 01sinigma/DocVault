@@ -5,17 +5,20 @@ from __future__ import annotations
 import csv
 import hashlib
 import hmac
+import html
 import io
 import json
 import os
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -61,20 +64,25 @@ from .hardware import (
     load_cached_calibration,
     run_hardware_calibration,
 )
+from .archive_intel import compile_dossier_context, lint_archive as run_lint_archive
 from .ingest import (
     build_canonical_filename,
     count_pending_inbox_files,
     ingest_file,
     ingest_pending_inbox,
     list_quarantine_files,
+    mark_archive_write,
     move_to_topic_folder,
     retry_quarantine_file,
     scan_all_sources,
     sync_watched_folders,
     validate_watched_folder_path,
 )
-from .logging_utils import log_event, read_recent_logs, sanitize_diagnostics_payload
+from .intake_channels import MobileUploadManager, sync_imap_accounts
+from .logging_utils import log_event, log_stage, opaque_file_ref, read_recent_logs, sanitize_diagnostics_payload
+from .mcp_server import create_http_mcp_app
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
+from .ocr_quality import is_apple_vision_available
 from .os_actions import open_file_natively, pick_folder_dialog, reveal_file_in_os, resolve_safe_user_file
 from .parser import (
     SUPPORTED_EXTENSIONS,
@@ -83,12 +91,28 @@ from .parser import (
     extract_markdown_tables,
     render_pdf_pages_to_bytes,
 )
+from .retrieval_filters import SearchTrace, parse_metadata_filter
 from .runtime import get_model_manager, get_shared_pipeline
+from .scan_ops import merge_pdf_documents, rotate_pdf_pages, split_pdf_document, write_searchable_pdf
 from .vault_ipc import clear_key_in_coordinator, push_key_to_coordinator
 from .web_events import attach_ipc_bridge, event_bus, schedule_obsidian_export
 from .web_jobs import job_manager
 
-app = FastAPI(title="DocVault — Portable Document Harness")
+mobile_upload_manager = MobileUploadManager()
+_HTTP_MCP_APP = create_http_mcp_app(path="/")
+_MOBILE_UPLOAD_ROUTE_RE = re.compile(r"^/mobile-upload/([^/]+)$")
+
+
+@asynccontextmanager
+async def _app_lifespan(fastapi_app: FastAPI) -> Any:
+    if _HTTP_MCP_APP is not None and hasattr(_HTTP_MCP_APP, "lifespan"):
+        async with _HTTP_MCP_APP.lifespan(fastapi_app):
+            yield
+    else:
+        yield
+
+
+app = FastAPI(title="DocVault — Portable Document Harness", lifespan=_app_lifespan)
 
 _ORIG_LOCAL_EMBEDDER = LocalEmbedder
 _LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
@@ -182,24 +206,44 @@ class _SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        raw_headers = scope.get("headers") or ()
-        raw_hosts = [v.decode("latin-1") for k, v in raw_headers if k.lower() == b"host"]
+        path = str(scope.get("path") or "")
+        headers_raw = scope.get("headers") or ()
+        raw_hosts = [v.decode("latin-1") for k, v in headers_raw if k.lower() == b"host"]
         if len(raw_hosts) != 1:
             await _send_json_error(send, 403, "Forbidden Host header")
             return
         host_pair = _parse_host_header(raw_hosts[0])
-        in_test_client = _is_pytest_process() and _is_testclient_scope(scope)
-        allowed_hosts = set(_LOOPBACK_HOSTNAMES)
-        if in_test_client:
-            allowed_hosts.add("testserver")
-        if host_pair is None or host_pair[0] not in allowed_hosts:
+        if host_pair is None:
             await _send_json_error(send, 403, f"Forbidden Host header: {raw_hosts[0]}")
             return
 
-        headers_ci = {k.lower(): v.decode("latin-1") for k, v in raw_headers}
+        headers_ci = {k.lower(): v.decode("latin-1") for k, v in headers_raw}
         req_scheme = str(scope.get("scheme") or "http").lower()
         expected_origin = (req_scheme, host_pair[0], host_pair[1])
         method = str(scope.get("method") or "GET").upper()
+        in_test_client = _is_pytest_process() and _is_testclient_scope(scope)
+
+        # Strictly scoped exception 1: ephemeral LAN QR mobile upload route
+        mobile_match = _MOBILE_UPLOAD_ROUTE_RE.match(path)
+        is_valid_mobile_route = False
+        if mobile_match:
+            sess = mobile_upload_manager.validate_token(mobile_match.group(1))
+            if sess is None:
+                await _send_json_error(send, 403, "Invalid or expired mobile upload session")
+                return
+            is_valid_mobile_route = True
+
+        # Strictly scoped exception 2: local loopback Streamable HTTP MCP endpoint (/mcp)
+        is_mcp_route = path == "/mcp" or path.startswith("/mcp/")
+
+        if not is_valid_mobile_route:
+            allowed_hosts = set(_LOOPBACK_HOSTNAMES)
+            if in_test_client:
+                allowed_hosts.add("testserver")
+            if host_pair[0] not in allowed_hosts:
+                await _send_json_error(send, 403, f"Forbidden Host header: {raw_hosts[0]}")
+                return
+
         origin = headers_ci.get(b"origin")
         if origin:
             ori_origin = _parse_url_origin(origin)
@@ -215,6 +259,22 @@ class _SecurityMiddleware:
                     await _send_json_error(send, 403, f"CSRF protection: untrusted referer '{referer}'")
                     return
 
+        if is_mcp_route:
+            try:
+                cfg_mcp = _load_cfg()
+            except Exception:
+                cfg_mcp = None
+            if cfg_mcp is not None and not cfg_mcp.mcp_http_enabled:
+                await _send_json_error(send, 404, "HTTP MCP endpoint is disabled")
+                return
+            if cfg_mcp is not None and cfg_mcp.mcp_http_require_token:
+                expected_tok = os.environ.get(cfg_mcp.mcp_http_token_env, "").strip()
+                auth_hdr = headers_ci.get(b"authorization", "").strip()
+                provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                if not expected_tok or not provided or not hmac.compare_digest(provided, expected_tok):
+                    await _send_json_error(send, 401, "Missing or invalid HTTP MCP bearer token")
+                    return
+        elif not is_valid_mobile_route and method in {"POST", "PUT", "PATCH", "DELETE"}:
             enforce_token = (not in_test_client) or (headers_ci.get(b"x-docvault-enforce-token") == "1")
             if enforce_token:
                 tok = headers_ci.get(b"x-docvault-token", "")
@@ -222,8 +282,6 @@ class _SecurityMiddleware:
                 if not ((tok and hmac.compare_digest(tok, SESSION_TOKEN)) or sec_fetch == "same-origin"):
                     await _send_json_error(send, 403, "CSRF protection: missing or invalid DocVault session token")
                     return
-
-        path = str(scope.get("path") or "")
 
         async def _send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -483,6 +541,51 @@ class BulkDocActionRequest(BaseModel):
     reason: str = ""
     delete_archive_files: bool = True
     delete_original_files: bool = False
+    permanent: bool = False
+
+
+class TrashRestoreRequest(BaseModel):
+    doc_ids: list[str] = Field(default_factory=list)
+
+
+class TrashPurgeRequest(BaseModel):
+    retention_days: int = Field(default=30, ge=0, le=3650)
+    delete_archive_files: bool = True
+    delete_original_files: bool = False
+
+
+class RotatePdfRequest(BaseModel):
+    rotations: dict[str, int] = Field(default_factory=dict)
+
+
+class SplitPdfRequest(BaseModel):
+    ranges: list[list[int]] | None = None
+    auto_blank_split: bool = False
+
+
+class MergePdfRequest(BaseModel):
+    doc_ids: list[str] = Field(default_factory=list)
+    duplex_interleave: bool = False
+    reverse_back: bool = False
+
+
+class ImapSyncRequest(BaseModel):
+    account_id: str = ""
+    limit: int = Field(default=25, ge=1, le=200)
+
+
+class MobileUploadSessionRequest(BaseModel):
+    target_topic: str = ""
+    ttl_sec: int | None = Field(default=None, ge=30, le=86400)
+    max_files: int = Field(default=20, ge=1, le=200)
+
+
+class DossierCompileRequest(BaseModel):
+    entity_key: str = ""
+    doc_ids: list[str] | None = None
+    title: str = ""
+    topic: str = "Досье"
+    save: bool = False
 
 
 class SystemPreferencesRequest(BaseModel):
@@ -963,6 +1066,11 @@ def api_status(request: Request, lang: str | None = Query(default=None)) -> dict
     upgrade_summary = compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=False)
     loc = _req_locale(request, cfg, lang)
     _, key_src = resolve_master_key_with_source(cfg)
+    ui_url = ui_base_url(cfg)
+    try:
+        trash_count = len(db.list_trashed_documents(limit=500))
+    except Exception:
+        trash_count = 0
     return {
         "brand": "DocVault",
         "ui_language": cfg.ui_language,
@@ -977,6 +1085,10 @@ def api_status(request: Request, lang: str | None = Query(default=None)) -> dict
         "topic_labels": {t_path: topic_display_name(t_path, loc) for t_path in cfg.topic_categories},
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
         "quarantine_count": len(list_quarantine_files(cfg)),
+        "trash_count": trash_count,
+        "http_mcp_enabled": bool(cfg.mcp_http_enabled),
+        "http_mcp_url": f"{ui_url}{cfg.mcp_http_path}",
+        "apple_vision_available": is_apple_vision_available(cache_dir=cfg.ocria_cache_dir),
         "inbox_dirs": [str(p) for p in cfg.all_inbox_dirs],
         "originals_dir": str(cfg.originals_dir),
         "archive_dir": str(cfg.archive_dir),
@@ -994,7 +1106,7 @@ def api_status(request: Request, lang: str | None = Query(default=None)) -> dict
         "vault_locked": False,
         "key_source": key_src,
         "reranker_enabled": cfg.reranker_enabled,
-        "ui_url": ui_base_url(cfg),
+        "ui_url": ui_url,
         "auto_open_ui": bool(cfg.auto_open_ui),
         "auto_open_ui_cooldown_sec": int(cfg.auto_open_ui_cooldown_sec),
         "desktop_shortcut": get_desktop_shortcut_status(cfg),
@@ -1211,17 +1323,33 @@ async def api_upload(
                 get_compute_plan(cfg_job),
                 is_heavy=(ext in VISUAL_OCR_EXTENSIONS),
             ):
-                res_in = ingest_file(
-                    clean_src,
-                    cfg_job,
-                    db_job,
-                    parser_job,
-                    embedder_job,
-                    move_from_inbox=True,
-                    forced_topic=forced_topic,
-                    defer_obsidian_export=True,
-                    precomputed_sha256=digest,
-                )
+                try:
+                    res_in = ingest_file(
+                        clean_src,
+                        cfg_job,
+                        db_job,
+                        parser_job,
+                        embedder_job,
+                        move_from_inbox=True,
+                        forced_topic=forced_topic,
+                        defer_obsidian_export=True,
+                        precomputed_sha256=digest,
+                        channel="upload",
+                    )
+                except TypeError as exc:
+                    if "channel" not in str(exc):
+                        raise
+                    res_in = ingest_file(
+                        clean_src,
+                        cfg_job,
+                        db_job,
+                        parser_job,
+                        embedder_job,
+                        move_from_inbox=True,
+                        forced_topic=forced_topic,
+                        defer_obsidian_export=True,
+                        precomputed_sha256=digest,
+                    )
             log_event(
                 cfg_job.logs_dir,
                 "web_ui",
@@ -1313,6 +1441,8 @@ def api_search(
     include_subfolders: bool = Query(default=True),
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
+    filter_json: str = Query(default=""),
+    include_trace: bool = Query(default=False),
 ) -> dict[str, Any]:
     cfg, db, embedder = _runtime()
     _require_unlocked(cfg)
@@ -1320,8 +1450,19 @@ def api_search(
     if mode_norm not in {"hybrid", "exact", "date"}:
         raise HTTPException(status_code=400, detail=f"Unsupported search mode: {mode}")
 
+    parsed_filter: dict[str, Any] | None = None
+    if filter_json and filter_json.strip():
+        try:
+            raw_filter = json.loads(filter_json)
+            if not isinstance(raw_filter, dict):
+                raise ValueError("filter_json must be a JSON object")
+            parsed_filter = parse_metadata_filter(raw_filter)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid filter_json: {exc}") from exc
+
     q_clean = (q or "").strip()
     resolved_topic = cfg.resolve_existing_topic(topic) if (topic and topic.strip()) else None
+    trace = SearchTrace() if include_trace else None
 
     def _matches_topic(cand_topic: str) -> bool:
         if not resolved_topic:
@@ -1344,6 +1485,8 @@ def api_search(
             reranker=reranker,
             candidate_pool=cfg.reranker_candidate_pool,
             include_subfolders=include_subfolders,
+            metadata_filter=parsed_filter,
+            trace=trace,
         )
         for item in raw_hits:
             hits.append(
@@ -1358,6 +1501,11 @@ def api_search(
                     "rerank_score": item.get("rerank_score"),
                     "reranked": bool(item.get("reranked", False)),
                     "status": item.get("analysis_status") or item.get("status") or "raw",
+                    "folder_context": str(item.get("folder_context") or ""),
+                    "section_id": str(item.get("section_id") or ""),
+                    "section_path": str(item.get("section_path") or ""),
+                    "bbox": item.get("bbox") if item.get("bbox") is not None else [],
+                    "prompt_injection_risk": str(item.get("prompt_injection_risk") or ""),
                 }
             )
     elif mode_norm == "exact":
@@ -1502,7 +1650,10 @@ def api_search(
             )
         hits = hits[:limit]
 
-    return {"query": q, "mode": mode_norm, "hits": hits, "total": len(hits)}
+    resp: dict[str, Any] = {"query": q, "mode": mode_norm, "hits": hits, "total": len(hits)}
+    if trace is not None:
+        resp["trace"] = trace.to_dict()
+    return resp
 
 
 @app.post("/api/export/obsidian")
@@ -1640,9 +1791,25 @@ def api_document_detail(
     passport["tables"] = db.get_tables(doc_id)
     max_p = max(5, int(passport.get("page_count") or 10))
     pages = db.read_pages(doc_id, 1, max_p)
+    ocr_meta_map: dict[int, dict[str, Any]] = {}
+    with db._connect() as conn:
+        om_rows = conn.execute(
+            """
+            SELECT page_num, ocr_quality_score, ocr_loop_detected, text_source
+            FROM pages
+            WHERE doc_id = ? AND page_num BETWEEN 1 AND ?
+            """,
+            (doc_id, max_p),
+        ).fetchall()
+        for r in om_rows:
+            ocr_meta_map[int(r["page_num"])] = dict(r)
     total_chars = sum(len(str(p.get("text") or "")) for p in pages)
     total_words = sum(len(str(p.get("text") or "").split()) for p in pages)
     for p in pages:
+        om = ocr_meta_map.get(int(p["page_num"]), {})
+        p["ocr_quality_score"] = float(om.get("ocr_quality_score") if om.get("ocr_quality_score") is not None else -1.0)
+        p["ocr_loop_detected"] = bool(om.get("ocr_loop_detected"))
+        p["text_source"] = str(om.get("text_source") or "parser")
         if p.get("screenshot_path"):
             p["screenshot_url"] = f"/api/documents/{doc_id}/pages/{p['page_num']}/screenshot"
         if not include_blocks:
@@ -1650,6 +1817,12 @@ def api_document_detail(
         if not include_markdown:
             p.pop("text", None)
     passport["pages"] = pages
+    passport["sections"] = db.get_document_sections(doc_id)
+    passport["exhibits"] = db.get_document_exhibits(doc_id)
+    passport["prompt_injection_risk"] = str(passport.get("prompt_injection_risk") or "")
+    passport["extraction_profile"] = str(passport.get("extraction_profile") or "")
+    passport["searchable_pdf_applied"] = bool(passport.get("searchable_pdf_applied"))
+    passport["folder_context"] = db.get_folder_context_chain(str(passport.get("topic") or ""))
     if include_markdown:
         passport["pages_preview"] = pages[:5]
         passport["full_markdown"] = _read_doc_markdown_text(cfg, db, passport)
@@ -1949,6 +2122,13 @@ def api_documents_bulk_action(req: BulkDocActionRequest, request: Request) -> di
 
     action = (req.action or "").strip().lower()
     if action == "delete":
+        if cfg.trash_enabled and not bool(req.permanent):
+            res = db.soft_delete_documents(clean_ids, actor="web_ui_user")
+            if res.get("trashed_count", res.get("deleted_count", 0)) > 0:
+                schedule_obsidian_export(cfg)
+            event_bus.publish_sync("state_changed", {"kind": "bulk_action", "action": "soft_delete"})
+            log_stage(cfg.logs_dir, "web_ui", "trash_soft_delete", "ok", details={"count": len(clean_ids)})
+            return {"ok": True, "action": "soft_delete", **res}
         res = db.delete_documents(
             clean_ids,
             cfg=cfg,
@@ -2163,6 +2343,11 @@ def api_page_render(doc_id: str, page_num: int, request: Request) -> Response:
     ext = src_abs.suffix.lower()
     if ext in _IMAGE_MEDIA_TYPES:
         return _etag_response_for_file(request, src_abs, _IMAGE_MEDIA_TYPES[ext])
+    if ext in {".heic", ".heif"}:
+        png_bytes = _convert_heic_to_png_bytes(src_abs)
+        if png_bytes:
+            return _etag_response_for_bytes(request, png_bytes, "image/png")
+        raise HTTPException(status_code=400, detail=f"HEIC/HEIF preview converter unavailable for {ext}")
     if ext != ".pdf":
         raise HTTPException(status_code=400, detail=f"Page render is only supported for PDF/images, got {ext}")
 
@@ -2422,6 +2607,9 @@ def api_connect_info(request: Request, lang: str | None = Query(default=None)) -
             str(cfg.root_dir / ".vscode" / "mcp.json"),
         ],
         "encrypt_vault": bool(cfg.encrypt_vault),
+        "http_mcp_enabled": bool(cfg.mcp_http_enabled),
+        "http_mcp_url": f"{ui_base_url(cfg)}{cfg.mcp_http_path}",
+        "apple_vision_available": is_apple_vision_available(cache_dir=cfg.ocria_cache_dir),
         "mcp_data_notice": i18n_t("mcp_data_notice", loc),
         "registered_clients": registered_clients,
         "agent_prompt": (out_dir / "PASTE_TO_AGENT_PROMPT.txt").read_text(encoding="utf-8") if (out_dir / "PASTE_TO_AGENT_PROMPT.txt").is_file() else f"Подключи DocVault ({cfg.root_dir}) и вызови get_harness_status().",
@@ -3510,6 +3698,449 @@ def web_manifest() -> Response:
         headers={"Cache-Control": "no-cache"},
     )
 
+
+def _convert_heic_to_png_bytes(src_abs: Path) -> bytes | None:
+    try:
+        import pillow_heif  # type: ignore
+        from PIL import Image as PILImage
+
+        pillow_heif.register_heif_opener()
+        with PILImage.open(src_abs) as im:
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        pass
+    if sys.platform == "darwin" and Path("/usr/bin/sips").is_file():
+        with tempfile.TemporaryDirectory(prefix="dv_heic_") as td:
+            out_png = Path(td) / "preview.png"
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/sips", "-s", "format", "png", str(src_abs), "--out", str(out_png)],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_png.is_file():
+                    return out_png.read_bytes()
+            except Exception:
+                return None
+    return None
+
+
+def _ingest_with_channel(
+    file_path: Path,
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    parser: Any,
+    embedder: Any,
+    *,
+    channel: str,
+    move_from_inbox: bool = False,
+    parent_doc_id: str = "",
+    forced_topic: str | None = None,
+) -> dict[str, Any]:
+    try:
+        return ingest_file(
+            file_path,
+            cfg,
+            db,
+            parser,
+            embedder,
+            move_from_inbox=move_from_inbox,
+            parent_doc_id=parent_doc_id,
+            forced_topic=forced_topic,
+            channel=channel,
+        )
+    except TypeError as exc:
+        if "channel" not in str(exc):
+            raise
+        return ingest_file(
+            file_path,
+            cfg,
+            db,
+            parser,
+            embedder,
+            move_from_inbox=move_from_inbox,
+            parent_doc_id=parent_doc_id,
+            forced_topic=forced_topic,
+        )
+
+
+def _clear_page_screenshots(cfg: HarnessConfig, db: HarnessDB, doc_id: str) -> None:
+    for suffix in (".png", ".png.enc"):
+        for f in cfg.parsed_dir.glob(f"{doc_id}_p*{suffix}"):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+    with db._connect() as conn:
+        conn.execute("UPDATE pages SET screenshot_path = '' WHERE doc_id = ?", (doc_id,))
+        conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Trash, Structure, Scan Ops, Intake Channels, Dossiers & Lint
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/trash")
+def api_list_trash(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    items = db.list_trashed_documents(limit=limit)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.post("/api/trash/restore")
+def api_trash_restore(req: TrashRestoreRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    clean_ids = list(dict.fromkeys(str(d).strip() for d in req.doc_ids if str(d).strip()))
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="doc_ids is required")
+    res = db.restore_documents(clean_ids, actor="web_ui_user")
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "trash", "action": "restore"})
+    log_stage(cfg.logs_dir, "web_ui", "trash_restore", "ok", details={"count": len(clean_ids)})
+    return {"ok": True, **res}
+
+
+@app.post("/api/trash/purge")
+def api_trash_purge(req: TrashPurgeRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    res = db.purge_expired_trash(
+        retention_days=int(req.retention_days),
+        cfg=cfg,
+        delete_archive_files=bool(req.delete_archive_files),
+        delete_original_files=bool(req.delete_original_files),
+    )
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "trash", "action": "purge"})
+    log_stage(cfg.logs_dir, "web_ui", "trash_purge", "ok", details={"retention_days": int(req.retention_days)})
+    return {"ok": True, **res}
+
+
+@app.get("/api/documents/{doc_id}/sections")
+def api_document_sections(doc_id: str) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    if not db.document_exists(doc_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    items = db.get_document_sections(doc_id)
+    return {"ok": True, "doc_id": doc_id, "count": len(items), "sections": items}
+
+
+@app.get("/api/documents/{doc_id}/exhibits")
+def api_document_exhibits(doc_id: str) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    if not db.document_exists(doc_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    items = db.get_document_exhibits(doc_id)
+    return {"ok": True, "doc_id": doc_id, "count": len(items), "exhibits": items}
+
+
+@app.get("/api/documents/{doc_id}/pages/{page_num}/compare-ocr")
+def api_compare_ocr(doc_id: str, page_num: int) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    with db._connect() as conn:
+        row = conn.execute(
+            """
+            SELECT text, native_text, ocr_quality_score, ocr_loop_detected, text_source
+            FROM pages
+            WHERE doc_id = ? AND page_num = ?
+            """,
+            (doc_id, int(page_num)),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "page_num": int(page_num),
+        "native_text": str(row["native_text"] or ""),
+        "ocr_text": str(row["text"] or ""),
+        "ocr_quality_score": float(row["ocr_quality_score"] if row["ocr_quality_score"] is not None else -1.0),
+        "ocr_loop_detected": bool(row["ocr_loop_detected"]),
+        "text_source": str(row["text_source"] or "parser"),
+    }
+
+
+@app.post("/api/documents/merge")
+def api_documents_merge(req: MergePdfRequest) -> dict[str, Any]:
+    cfg_rt, db_rt, _ = _runtime()
+    clean_ids = [str(d).strip() for d in req.doc_ids if str(d).strip()]
+    if len(clean_ids) < 2:
+        raise HTTPException(status_code=400, detail="At least 2 doc_ids are required")
+    src_paths: list[Path] = []
+    first_topic: str | None = None
+    for did in clean_ids:
+        passport = db_rt.get_document_passport(did)
+        if not passport:
+            raise HTTPException(status_code=404, detail=f"Document not found: {did}")
+        arch = resolve_safe_user_file(cfg_rt, passport, prefer="archive", allow_fallback=False)
+        if arch is None or arch.suffix.lower() != ".pdf":
+            raise HTTPException(status_code=400, detail=f"Archive PDF not found: {did}")
+        src_paths.append(arch)
+        if first_topic is None:
+            first_topic = str(passport.get("topic") or "") or None
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    with tempfile.TemporaryDirectory(prefix="dv_merge_") as td:
+        merged_path = Path(td) / f"merged_{clean_ids[0][:8]}_{len(clean_ids)}docs.pdf"
+        merge_info = merge_pdf_documents(
+            src_paths,
+            merged_path,
+            duplex_interleave=bool(req.duplex_interleave),
+            reverse_back=bool(req.reverse_back),
+        )
+        ing_res = _ingest_with_channel(merged_path, cfg, db, parser, embedder, channel="scan_op", forced_topic=first_topic)
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "scan_ops", "action": "merge"})
+    log_stage(cfg.logs_dir, "web_ui", "scan_ops", "ok", ext=".pdf", details={"action": "merge", "inputs": len(clean_ids)})
+    return {"ok": True, "merge": merge_info, "result": ing_res}
+
+
+@app.post("/api/documents/{doc_id}/rotate")
+def api_document_rotate(doc_id: str, req: RotatePdfRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    passport = db.get_document_passport(doc_id)
+    if not passport:
+        raise HTTPException(status_code=404, detail="Document not found")
+    arch = resolve_safe_user_file(cfg, passport, prefer="archive", allow_fallback=False)
+    if arch is None or arch.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Archive PDF file not found")
+    int_rots: dict[int, int] = {}
+    for k, v in (req.rotations or {}).items():
+        try:
+            int_rots[int(k)] = int(v)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid rotation entry: {k}={v}") from exc
+    with mark_archive_write(arch):
+        res = rotate_pdf_pages(arch, int_rots, out_path=arch)
+    _clear_page_screenshots(cfg, db, doc_id)
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "scan_ops", "action": "rotate", "doc_id": doc_id})
+    log_stage(cfg.logs_dir, "web_ui", "scan_ops", "ok", doc_id=doc_id, ext=".pdf", details={"action": "rotate"})
+    return {"ok": True, "doc_id": doc_id, **res}
+
+
+@app.post("/api/documents/{doc_id}/split")
+def api_document_split(doc_id: str, req: SplitPdfRequest) -> dict[str, Any]:
+    cfg_rt, db_rt, _ = _runtime()
+    passport = db_rt.get_document_passport(doc_id)
+    if not passport:
+        raise HTTPException(status_code=404, detail="Document not found")
+    arch = resolve_safe_user_file(cfg_rt, passport, prefer="archive", allow_fallback=False)
+    if arch is None or arch.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Archive PDF file not found")
+    tuple_ranges: list[tuple[int, int]] | None = None
+    if req.ranges:
+        try:
+            tuple_ranges = [(int(r[0]), int(r[1])) for r in req.ranges if len(r) >= 2]
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid split ranges") from exc
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    ingested: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="dv_split_") as td:
+        parts = split_pdf_document(arch, Path(td), ranges=tuple_ranges, auto_blank_split=bool(req.auto_blank_split))
+        for p_file in parts:
+            ingested.append(
+                _ingest_with_channel(
+                    p_file,
+                    cfg,
+                    db,
+                    parser,
+                    embedder,
+                    channel="scan_op",
+                    parent_doc_id=doc_id,
+                    forced_topic=str(passport.get("topic") or "") or None,
+                )
+            )
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "scan_ops", "action": "split", "doc_id": doc_id})
+    log_stage(cfg.logs_dir, "web_ui", "scan_ops", "ok", doc_id=doc_id, ext=".pdf", details={"action": "split", "parts": len(ingested)})
+    return {"ok": True, "source_doc_id": doc_id, "parts_count": len(ingested), "results": ingested}
+
+
+@app.post("/api/documents/{doc_id}/make-searchable")
+def api_document_make_searchable(doc_id: str) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    passport = db.get_document_passport(doc_id)
+    if not passport:
+        raise HTTPException(status_code=404, detail="Document not found")
+    arch = resolve_safe_user_file(cfg, passport, prefer="archive", allow_fallback=False)
+    if arch is None or arch.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Archive PDF file not found")
+    page_count = max(1, int(passport.get("page_count") or 1))
+    pages_data = db.read_pages(doc_id, 1, page_count)
+    with tempfile.TemporaryDirectory(prefix="dv_searchable_") as td:
+        dst_tmp = Path(td) / arch.name
+        res = write_searchable_pdf(arch, pages_data, dst_tmp)
+        if dst_tmp.is_file():
+            with mark_archive_write(arch):
+                dst_tmp.replace(arch)
+    with db._connect() as conn:
+        conn.execute("UPDATE documents SET searchable_pdf_applied = 1 WHERE doc_id = ?", (doc_id,))
+        conn.commit()
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "scan_ops", "action": "make_searchable", "doc_id": doc_id})
+    log_stage(cfg.logs_dir, "web_ui", "scan_ops", "ok", doc_id=doc_id, ext=".pdf", details={"action": "make_searchable"})
+    return {"ok": True, "doc_id": doc_id, "searchable_pdf_applied": True, **res}
+
+
+@app.get("/api/intake-log")
+def api_intake_log(
+    limit: int = Query(default=50, ge=1, le=500),
+    status: str = Query(default=""),
+    channel: str = Query(default=""),
+) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    items = db.list_intake_log(limit=limit, status=status, channel=channel)
+    return {"ok": True, "total": len(items), "items": items}
+
+
+@app.post("/api/imap/sync")
+def api_imap_sync(req: ImapSyncRequest | None = None) -> dict[str, Any]:
+    cfg_rt, _, _ = _runtime()
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    acct_id = req.account_id if req is not None else ""
+    lim = int(req.limit) if req is not None else 25
+    res = sync_imap_accounts(cfg, db, parser, embedder, account_id=acct_id, limit=lim)
+    if int(res.get("ingested") or 0) > 0:
+        _seal(cfg)
+        event_bus.publish_sync("state_changed", {"kind": "imap_sync"})
+    return res
+
+
+@app.post("/api/mobile-upload/session")
+def api_mobile_upload_create(req: MobileUploadSessionRequest | None = None) -> dict[str, Any]:
+    cfg = _load_cfg()
+    _require_unlocked(cfg)
+    target_topic = req.target_topic if req is not None else ""
+    ttl_sec = req.ttl_sec if (req is not None and req.ttl_sec is not None) else cfg.mobile_qr_upload_ttl_sec
+    max_files = int(req.max_files) if req is not None else 20
+    sess = mobile_upload_manager.create_session(
+        target_topic=target_topic,
+        ttl_sec=ttl_sec,
+        max_files=max_files,
+        port=cfg.web_port,
+    )
+    return {"ok": True, **sess}
+
+
+@app.get("/api/mobile-upload/session")
+def api_mobile_upload_get() -> dict[str, Any]:
+    sess = mobile_upload_manager.get_active_session()
+    return {"ok": True, "active": sess is not None, "session": sess}
+
+
+@app.delete("/api/mobile-upload/session")
+def api_mobile_upload_revoke(token: str = Query(default="")) -> dict[str, Any]:
+    revoked = mobile_upload_manager.revoke_session(token=token)
+    return {"ok": True, "revoked": revoked}
+
+
+@app.get("/mobile-upload/{token}", response_class=HTMLResponse, include_in_schema=False)
+def mobile_upload_page(token: str) -> Response:
+    sess = mobile_upload_manager.validate_token(token)
+    if sess is None:
+        raise HTTPException(status_code=403, detail="Invalid or expired mobile upload session")
+    remaining = max(0, int(sess["max_files"]) - int(sess["used_count"]))
+    topic_label = html.escape(str(sess.get("target_topic") or "Auto"))
+    accept_attr = html.escape(",".join(sorted(SUPPORTED_EXTENSIONS)))
+    safe_tok = html.escape(token)
+    body = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>DocVault Mobile Upload</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:24px auto;padding:16px;"
+        "background:#f8fafc;color:#0f172a}.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px}"
+        "button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 18px;font-size:16px;width:100%;margin-top:12px}"
+        "input[type=file]{width:100%;margin-top:8px}</style></head><body><div class='card'>"
+        f"<h1>DocVault Upload</h1><p>Folder: <strong>{topic_label}</strong><br>Remaining slots: {remaining}</p>"
+        f"<form method='post' action='/mobile-upload/{safe_tok}' enctype='multipart/form-data'>"
+        f"<input type='file' name='file' accept='{accept_attr}' capture='environment' required>"
+        "<button type='submit'>Upload to DocVault</button></form></div></body></html>"
+    )
+    return HTMLResponse(content=body)
+
+
+@app.post("/mobile-upload/{token}", include_in_schema=False)
+async def mobile_upload_submit(token: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    sess = mobile_upload_manager.validate_token(token)
+    if sess is None:
+        raise HTTPException(status_code=403, detail="Invalid or expired mobile upload session")
+    safe_name = Path(file.filename or "scan.jpg").name
+    ext = Path(safe_name).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Unsupported extension: {ext}")
+    if not mobile_upload_manager.consume_upload_slot(token):
+        raise HTTPException(status_code=429, detail="Mobile upload session limit reached")
+
+    cfg_rt = _load_cfg()
+    _require_unlocked(cfg_rt)
+    cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+    with tempfile.TemporaryDirectory(prefix="dv_mobile_") as td:
+        tmp_path = Path(td) / safe_name
+        total = 0
+        with tmp_path.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Uploaded file exceeds 200 MB limit")
+                out.write(chunk)
+        forced_topic = str(sess.get("target_topic") or "").strip() or None
+        res = _ingest_with_channel(tmp_path, cfg, db, parser, embedder, channel="mobile", forced_topic=forced_topic)
+    r_status = str(res.get("status") or "error")
+    doc_id = str(res.get("doc_id") or "")
+    _seal(cfg)
+    event_bus.publish_sync("state_changed", {"kind": "mobile_upload", "status": r_status})
+    log_stage(cfg.logs_dir, "mobile_upload", "upload", "ok" if r_status in {"ingested", "stored", "duplicate"} else "error", doc_id=doc_id, ext=ext)
+    return {"ok": True, "status": r_status, "doc_id": doc_id}
+
+
+@app.get("/api/dossiers")
+def api_list_dossiers(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    _, db, _ = _runtime()
+    items = db.list_dossiers(limit=limit)
+    return {"ok": True, "count": len(items), "dossiers": items}
+
+
+@app.post("/api/dossiers/compile")
+def api_compile_dossier(req: DossierCompileRequest) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    ek = str(req.entity_key or "").strip()
+    if not ek and not req.doc_ids:
+        raise HTTPException(status_code=400, detail="entity_key or doc_ids is required")
+    compiled = compile_dossier_context(db, cfg, entity_key=ek, doc_ids=req.doc_ids, title=req.title)
+    if req.save and ek:
+        saved = db.upsert_dossier(
+            entity_key=ek,
+            title=req.title.strip() or str(compiled["title"]),
+            content=str(compiled["markdown"]),
+            topic=req.topic or "Досье",
+            source_doc_ids=list(compiled["source_doc_ids"]),
+            source_hash=str(compiled["source_hash"]),
+            created_by="web_ui_user",
+        )
+        _seal(cfg)
+        event_bus.publish_sync("state_changed", {"kind": "dossier", "action": "save"})
+        return {"ok": True, **compiled, "dossier": saved}
+    return {"ok": True, **compiled}
+
+
+@app.get("/api/archive/lint")
+def api_archive_lint(
+    checks: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=500),
+) -> dict[str, Any]:
+    cfg, db, _ = _runtime()
+    check_list = [c.strip() for c in checks.split(",") if c.strip()] if checks.strip() else None
+    return run_lint_archive(db, cfg, checks=check_list, limit=limit)
+
+
+if _HTTP_MCP_APP is not None:
+    app.mount("/mcp", _HTTP_MCP_APP)
 
 if (_FRONTEND_DIST / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(_FRONTEND_DIST / "assets")), name="assets")

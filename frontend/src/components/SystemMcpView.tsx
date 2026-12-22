@@ -14,6 +14,7 @@ import {
   History,
   KeyRound,
   Lock,
+  Mail,
   RefreshCw,
   Server,
   Shield,
@@ -33,12 +34,14 @@ import {
 } from '../api';
 import { useI18n } from '../i18n';
 import type {
+  ArchiveLintResult,
   BackupItem,
   ComputePlanInfo,
   ConnectInfo,
   GuardStatusInfo,
   HardwareCalibrationInfo,
   HardwareProfileInfo,
+  IntakeLogEntry,
   JobStatus,
   StatusInfo,
   SystemUpdateInfo,
@@ -185,6 +188,10 @@ export function SystemMcpView({
   const [watchedFolders, setWatchedFolders] = useState<WatchedFolderRule[]>([]);
   const [hwInfo, setHwInfo] = useState<HardwareResponse | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
+  const [intakeLog, setIntakeLog] = useState<IntakeLogEntry[]>([]);
+  const [lintResult, setLintResult] = useState<ArchiveLintResult | null>(null);
+  const [lintBusy, setLintBusy] = useState(false);
+  const [imapBusy, setImapBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
   const [includeQuarantine, setIncludeQuarantine] = useState(false);
@@ -214,7 +221,7 @@ export function SystemMcpView({
 
   const loadAll = useCallback(async () => {
     if (vaultStatus?.vault_locked) return;
-    const [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes] = await Promise.allSettled([
+    const [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes, ilRes] = await Promise.allSettled([
       apiGet<ConnectInfo>('/api/connect-info'),
       apiGet<DoctorReport>('/api/doctor'),
       apiGet<VaultRecoveryStatus>('/api/vault/recovery-status'),
@@ -225,6 +232,7 @@ export function SystemMcpView({
       apiGet<WatchedFolderRule[]>('/api/watched-folders'),
       apiGet<HardwareResponse>('/api/system/hardware'),
       apiGet<{ lines: string[] }>('/api/logs?file=harness.log&limit=80'),
+      apiGet<{ items: IntakeLogEntry[]; total?: number } | IntakeLogEntry[]>('/api/intake-log?limit=50').catch(() => []),
     ]);
     if (ciRes.status === 'fulfilled') setConnectInfo(ciRes.value);
     if (drRes.status === 'fulfilled') setDoctor(drRes.value);
@@ -239,6 +247,10 @@ export function SystemMcpView({
       setScanIntervalInput(String(hwRes.value.fallback_scan_interval_sec ?? 30));
     }
     if (lgRes.status === 'fulfilled') setLogs(lgRes.value.lines || []);
+    if (ilRes.status === 'fulfilled') {
+      const raw = ilRes.value;
+      setIntakeLog(Array.isArray(raw) ? raw : raw?.items || []);
+    }
 
     const results = [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes];
     const firstErr = results.find(
@@ -533,6 +545,41 @@ export function SystemMcpView({
     }
   }
 
+  async function handleRunLint() {
+    if (lintBusy) return;
+    setLintBusy(true);
+    try {
+      const res = await apiGet<ArchiveLintResult>('/api/archive/lint');
+      setLintResult(res);
+      notify(
+        res.total_findings === 0
+          ? t('archiveLintOk', { count: 0 })
+          : t('archiveLintFound', { count: res.total_findings }),
+        res.total_findings === 0 ? 'ok' : 'info',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setLintBusy(false);
+    }
+  }
+
+  async function handleSyncImap() {
+    if (imapBusy) return;
+    setImapBusy(true);
+    try {
+      const res = await apiPost<{ processed?: number; count?: number; ingested?: number }>('/api/imap/sync', {});
+      const cnt = res.processed ?? res.ingested ?? res.count ?? 0;
+      notify(t('imapSyncOk', { count: cnt }), 'ok');
+      await onRefresh();
+      await loadAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setImapBusy(false);
+    }
+  }
+
   async function handleCancelUpgradeJob() {
     if (!activeUpgradeJob || busy) return;
     setBusy(true);
@@ -814,6 +861,67 @@ export function SystemMcpView({
                 )}
               </div>
             </div>
+
+            {(connectInfo?.http_mcp_url ||
+              status?.http_mcp_url ||
+              connectInfo?.http_mcp_enabled !== undefined ||
+              status?.http_mcp_enabled !== undefined ||
+              connectInfo?.apple_vision_available !== undefined ||
+              status?.apple_vision_available !== undefined) && (
+              <div
+                className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="font-semibold">{t('httpMcpLabel')}:</span>
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      background: (connectInfo?.http_mcp_enabled ?? status?.http_mcp_enabled) ? 'var(--ok-bg)' : 'var(--surface-alt)',
+                      color: (connectInfo?.http_mcp_enabled ?? status?.http_mcp_enabled) ? 'var(--ok)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {(connectInfo?.http_mcp_enabled ?? status?.http_mcp_enabled)
+                      ? t('httpMcpEnabledBadge')
+                      : t('httpMcpDisabledBadge')}
+                  </span>
+                  {(connectInfo?.http_mcp_url || status?.http_mcp_url) && (
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      <code className="truncate font-mono text-[11px]">
+                        {connectInfo?.http_mcp_url || status?.http_mcp_url}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText(
+                            t('httpMcpLabel'),
+                            connectInfo?.http_mcp_url || status?.http_mcp_url || '',
+                          )
+                        }
+                        aria-label={t('copyBtn')}
+                        className="shrink-0 rounded p-1 hover:bg-black/10"
+                      >
+                        <Copy className="h-3 w-3" style={{ color: 'var(--accent)' }} />
+                      </button>
+                    </span>
+                  )}
+                </div>
+                {(connectInfo?.apple_vision_available !== undefined || status?.apple_vision_available !== undefined) && (
+                  <span
+                    className="rounded px-2 py-0.5 text-[10px] font-medium"
+                    style={{
+                      background: (connectInfo?.apple_vision_available ?? status?.apple_vision_available) ? 'var(--ok-bg)' : 'var(--surface-alt)',
+                      color: (connectInfo?.apple_vision_available ?? status?.apple_vision_available) ? 'var(--ok)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {t('appleVisionBadge')}:{' '}
+                    {(connectInfo?.apple_vision_available ?? status?.apple_vision_available)
+                      ? t('appleVisionAvailable')
+                      : t('appleVisionUnavailable')}
+                  </span>
+                )}
+              </div>
+            )}
 
             {connectInfo && (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -1592,6 +1700,16 @@ export function SystemMcpView({
                     <Copy className="h-3 w-3" />
                     <span>{t('copyDiagnosticsBtn')}</span>
                   </button>
+                  <button
+                    type="button"
+                    disabled={lintBusy}
+                    onClick={() => void handleRunLint()}
+                    className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium disabled:opacity-50"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>{t('archiveLintBtn')}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1941,6 +2059,164 @@ export function SystemMcpView({
                 </div>
               )}
             </div>
+          </div>
+
+          <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <ShieldCheck className="h-4 w-4" style={{ color: 'var(--accent)' }} />
+                <span>{t('archiveLintTitle')}</span>
+                {lintResult && (
+                  <span
+                    className="rounded px-2 py-0.5 text-[10px] font-medium"
+                    style={{
+                      background: lintResult.total_findings === 0 ? 'var(--ok-bg)' : 'var(--warn-bg)',
+                      color: lintResult.total_findings === 0 ? 'var(--ok)' : 'var(--warn)',
+                    }}
+                  >
+                    {lintResult.total_findings === 0
+                      ? t('archiveLintOk', { count: 0 })
+                      : t('archiveLintFound', { count: lintResult.total_findings })}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={lintBusy}
+                onClick={() => void handleRunLint()}
+                className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+              >
+                <RefreshCw className={`h-3 w-3 ${lintBusy ? 'animate-spin' : ''}`} />
+                {t('archiveLintBtn')}
+              </button>
+            </div>
+            {!lintResult ? (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                {t('archiveLintNotRun')}
+              </p>
+            ) : (
+              <div className="space-y-2 text-xs">
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {lintResult.checked_at && (
+                    <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
+                      {lintResult.checked_at.slice(0, 19).replace('T', ' ')}
+                    </span>
+                  )}
+                  {Object.entries(lintResult.summary || {}).map(([k, v]) => (
+                    <span
+                      key={k}
+                      className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                      style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                    >
+                      {k}: {v}
+                    </span>
+                  ))}
+                </div>
+                {lintResult.findings.length > 0 && (
+                  <div className="max-h-48 space-y-1 overflow-auto">
+                    {lintResult.findings.slice(0, 50).map((f, idx) => (
+                      <div
+                        key={idx}
+                        className="flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-[11px]"
+                        style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                      >
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+                          style={{
+                            background: f.severity === 'error' ? 'var(--danger-bg)' : 'var(--warn-bg)',
+                            color: f.severity === 'error' ? 'var(--danger)' : 'var(--warn)',
+                          }}
+                        >
+                          {f.severity || f.code || f.kind || 'info'}
+                        </span>
+                        {f.path && <code className="text-[10px]">{f.path}</code>}
+                        <span className="min-w-0 flex-1">{f.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Mail className="h-4 w-4" style={{ color: 'var(--accent)' }} />
+                <span>{t('intakeLogTitle')}</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  disabled={imapBusy}
+                  onClick={() => void handleSyncImap()}
+                  className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium disabled:opacity-50"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                >
+                  <RefreshCw className={`h-3 w-3 ${imapBusy ? 'animate-spin' : ''}`} />
+                  {t('imapSyncBtn')}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={t('intakeLogTitle')}
+                  title={t('intakeLogTitle')}
+                  onClick={() => void loadAll()}
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                >
+                  <RefreshCw className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+            {intakeLog.length === 0 ? (
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                {t('intakeLogEmpty')}
+              </p>
+            ) : (
+              <div className="max-h-60 overflow-auto rounded-lg border" style={{ borderColor: 'var(--border)' }}>
+                <table className="w-full text-left text-[11px]">
+                  <thead style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}>
+                    <tr>
+                      <th className="px-2.5 py-1.5 font-medium">{t('intakeColChannel')}</th>
+                      <th className="px-2.5 py-1.5 font-medium">{t('intakeColStatus')}</th>
+                      <th className="px-2.5 py-1.5 font-medium">{t('intakeColFileRef')}</th>
+                      <th className="px-2.5 py-1.5 font-medium">{t('intakeColExt')}</th>
+                      <th className="px-2.5 py-1.5 font-medium">{t('intakeColTime')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y" style={{ borderColor: 'var(--border)' }}>
+                    {intakeLog.map((entry, idx) => {
+                      const st = (entry.status || '').toLowerCase();
+                      const isErr = st.includes('err') || st.includes('fail') || st.includes('reject') || st.includes('block');
+                      const ts = (entry.created_at || entry.timestamp || '').slice(0, 19).replace('T', ' ');
+                      return (
+                        <tr key={entry.id ?? idx} style={{ background: 'var(--bg)' }}>
+                          <td className="px-2.5 py-1.5 font-medium">{entry.channel || '—'}</td>
+                          <td className="px-2.5 py-1.5">
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{
+                                background: isErr ? 'var(--danger-bg)' : 'var(--ok-bg)',
+                                color: isErr ? 'var(--danger)' : 'var(--ok)',
+                              }}
+                            >
+                              {entry.status || 'ok'}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-1.5 font-mono text-[10px]">{entry.file_ref || entry.doc_id || '—'}</td>
+                          <td className="px-2.5 py-1.5 font-mono text-[10px]">{entry.ext || '—'}</td>
+                          <td className="px-2.5 py-1.5 font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {ts || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>

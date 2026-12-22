@@ -160,6 +160,7 @@ export interface HarnessStats {
   needs_review: number;
   needs_vlm_pages: number;
   superseded_docs: number;
+  trashed_docs?: number;
   sqlite_vec_enabled: boolean;
   trigram_enabled: boolean;
 }
@@ -178,6 +179,10 @@ export interface StatusInfo {
   topic_labels?: Record<string, string>;
   supported_extensions?: string[];
   quarantine_count: number;
+  trash_count?: number;
+  http_mcp_enabled?: boolean;
+  http_mcp_url?: string;
+  apple_vision_available?: boolean;
   inbox_dirs: string[];
   originals_dir: string;
   archive_dir: string;
@@ -248,6 +253,12 @@ export interface DocItem {
   updated_at: string;
   needs_vlm_pages_count?: number;
   needs_vlm_pages?: number[];
+  prompt_injection_risk?: string;
+  extraction_profile?: string;
+  searchable_pdf_applied?: number | boolean;
+  folder_context?: string;
+  deleted_at?: string;
+  original_topic?: string;
 }
 
 export interface DocPage {
@@ -257,6 +268,98 @@ export interface DocPage {
   needs_vlm_ocr: boolean;
   screenshot_path?: string;
   screenshot_url?: string;
+  ocr_quality_score?: number;
+  ocr_loop_detected?: boolean;
+  text_source?: string;
+}
+
+export interface DocSection {
+  id?: number | string;
+  section_id?: number | string;
+  page_num?: number;
+  start_page?: number;
+  end_page?: number;
+  level?: number;
+  title?: string;
+  heading?: string;
+  section_path?: string;
+  bbox?: number[] | string | null;
+}
+
+export interface DocExhibit {
+  id?: number | string;
+  exhibit_id?: string;
+  label?: string;
+  title?: string;
+  kind?: string;
+  page_num?: number;
+  bbox?: number[] | string | null;
+  caption?: string;
+}
+
+export interface CompareOcrResult {
+  native_text: string;
+  ocr_text: string;
+  ocr_quality_score: number;
+  ocr_loop_detected: boolean;
+  text_source: string;
+}
+
+export interface IntakeLogEntry {
+  id?: number | string;
+  channel?: string;
+  status?: string;
+  file_ref?: string;
+  ext?: string;
+  size_bytes?: number;
+  doc_id?: string;
+  message?: string;
+  error?: string;
+  created_at?: string;
+  timestamp?: string;
+}
+
+export interface DossierItem {
+  id: number;
+  title: string;
+  entity_key?: string;
+  topic?: string;
+  content?: string;
+  source_doc_ids?: string[];
+  source_doc_ids_json?: string;
+  source_hash?: string;
+  is_stale?: number | boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ArchiveLintFinding {
+  code?: string;
+  severity?: string;
+  kind?: string;
+  doc_id?: string;
+  path?: string;
+  message: string;
+}
+
+export interface ArchiveLintResult {
+  ok: boolean;
+  checked_at: string;
+  summary: Record<string, number>;
+  total_findings: number;
+  findings: ArchiveLintFinding[];
+}
+
+export interface MobileUploadSession {
+  token: string;
+  url: string;
+  lan_ip?: string;
+  expires_at: string;
+  ttl_sec: number;
+  target_topic?: string;
+  max_files?: number;
+  used_count?: number;
+  qr_svg: string;
 }
 
 export interface DocTable {
@@ -369,6 +472,12 @@ export interface DocDetail extends DocItem {
   tables: DocTable[];
   pages: DocPage[];
   full_markdown?: string;
+  sections?: DocSection[];
+  exhibits?: DocExhibit[];
+  prompt_injection_risk?: string;
+  extraction_profile?: string;
+  searchable_pdf_applied?: number | boolean;
+  folder_context?: string;
   analysis_stages?: AnalysisStages;
   extraction_stats?: ExtractionStats;
 }
@@ -426,6 +535,11 @@ export interface NotebookItem {
   doc_filename?: string;
   pinned: number;
   created_by: string;
+  kind?: string;
+  entity_key?: string;
+  source_doc_ids_json?: string;
+  source_hash?: string;
+  is_stale?: number | boolean;
   created_at: string;
   updated_at: string;
 }
@@ -508,6 +622,9 @@ export interface ConnectInfo {
   claude_desktop_json: string;
   claude_code_command: string;
   client_paths: Record<string, string>;
+  http_mcp_enabled?: boolean;
+  http_mcp_url?: string;
+  apple_vision_available?: boolean;
 }
 
 export interface BackupItem {
@@ -583,6 +700,11 @@ export interface SearchHit {
   rerank_score?: number | null;
   reranked?: boolean;
   status?: string;
+  folder_context?: string;
+  section_id?: string | number;
+  section_path?: string;
+  bbox?: number[] | string | null;
+  prompt_injection_risk?: string;
 }
 
 export interface SearchResponse {

@@ -1,7 +1,8 @@
-"""FastMCP server exposing 36 compact & batch-capable tools, 3 resources, and 3 prompts for DocVault AI agents."""
+"""FastMCP server exposing 45 compact & batch-capable tools, 4 resources, and 4 prompts for DocVault AI agents."""
 
 from __future__ import annotations
 
+import argparse
 import difflib
 import json
 import os
@@ -43,7 +44,10 @@ from .desktop_integration import (
     ui_base_url,
 )
 from .embedder import LocalEmbedder
+from .archive_intel import compile_dossier_context, lint_archive as run_lint_archive
+from .doc_structure import pack_context_budget, plan_document_read
 from .evidence import attach_evidence_to_items, build_compact_evidence, build_evidence
+from .intake_channels import get_extraction_schema, get_taxonomy_constraints, sync_imap_accounts
 from .hardware import (
     detect_hardware,
     get_compute_plan,
@@ -59,15 +63,20 @@ from .ingest import (
     ingest_file as run_ingest_file,
     ingest_pending_inbox,
     list_quarantine_files,
+    mark_archive_write,
     move_to_topic_folder,
     scan_all_sources,
 )
-from .logging_utils import log_event
+from .logging_utils import log_event, log_stage
 from .model_lifecycle import get_loaded_models_status
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
+from .ocr_quality import is_apple_vision_available
 from .parser import VISUAL_OCR_EXTENSIONS, extract_entities, extract_markdown_tables, render_pdf_page_png
 from .reranker import LocalReranker
+from .retrieval_filters import SearchTrace, parse_metadata_filter
 from .runtime import get_model_manager, get_shared_pipeline
+from .scan_ops import merge_pdf_documents, rotate_pdf_pages, split_pdf_document, write_searchable_pdf
+from .security_guard import UNTRUSTED_DOCUMENT_DIRECTIVE, untrusted_envelope_notice
 from .vault_ipc import notify_coordinator_change
 
 _ORIG_LOCAL_EMBEDDER = LocalEmbedder
@@ -196,21 +205,22 @@ def _build_mcp_instructions() -> str:
     except Exception:
         pass
     return (
-        f"DocVault MCP Server (v{__version__}, 36 tools, 3 resources, 3 prompts, OS: {sys_name} {mach}, UI Language: {ui_lang}, Web UI: {ui_url}, Workspace: {root}).\n"
+        f"DocVault MCP Server (v{__version__}, 45 tools, 4 resources, 4 prompts, OS: {sys_name} {mach}, UI Language: {ui_lang}, Web UI: {ui_url}, MCP HTTP: {ui_url}/mcp, Workspace: {root}).\n"
+        f"{UNTRUSTED_DOCUMENT_DIRECTIVE}\n"
         "Where Everything Lives (Two Storage Zones):\n"
         f"- Open user files (unencrypted): {archive_dir} (nested topic folders) & {originals_dir}.\n"
         f"- Encrypted core (AES-256-GCM, NEVER read .enc directly): {db_dir}, {parsed_dir}, {obsidian_dir}, {backups_dir}.\n"
         f"- Drop/inbox folders: {inboxes}.\n"
         f"- Agent docs & skill: {root / 'AGENTS.md'}, CLAUDE.md, GEMINI.md, .cursor/rules/docvault.mdc, .github/copilot-instructions.md, {root / '.agents' / 'skills' / 'docvault-mcp' / 'SKILL.md'}.\n"
         "Resources & Prompts:\n"
-        "- Resources: `docvault://status`, `docvault://folders`, `docvault://doc/{doc_id}/passport`.\n"
-        "- Prompts: `triage_inbox`, `audit_graph`, `vlm_ocr_queue`.\n"
+        "- Resources: `docvault://status`, `docvault://folders`, `docvault://intake-log`, `docvault://doc/{doc_id}/passport`.\n"
+        "- Prompts: `triage_inbox`, `audit_graph`, `vlm_ocr_queue`, `lint_and_compile_dossiers`.\n"
         "Mandatory Workflow:\n"
         "1. First-Message Auto-Open UI & Startup: on the user's first message about documents in a new chat, call get_harness_status() (starts/opens the local Web UI automatically once per session when auto_open_ui=true, with cooldown), scan_inboxes_now(), and get_daily_brief(detail='compact'). Call open_web_ui(doc_id=..., page_num=...) when explicitly opening the UI or jumping to a cited page.\n"
-        "2. Folders & Localization: call manage_folders(action='list') before classifying. Built-in topics translate across all 10 supported languages (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`) while preserving canonical archive roots; passing `Contracts/Rent` or `Договоры/Miete` or creating custom nested folders works seamlessly.\n"
-        "3. Review Queue & Batch API (token-efficient): use get_review_queue() -> batch_get_passports() -> get_document_markdown() / get_document_tables() -> batch_update_document_analysis(). Check `needs_vlm_pages` and verify complex scans/charts visually via get_page_image() + update_page_markdown(). Inspect failed files with list_quarantine().\n"
-        "4. Graph, Tags, Diffs & Search: audit edges with get_graph_context() and review_graph_relations(), review extracted tags via review_document_tags(), compare document revisions via compare_documents(), and always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL) for every stated fact, date, amount, or ID.\n"
-        "5. Memory, Events, Todos & Safety: manage durable facts with memory_save() / memory_search() / manage_memory(), calendar events with add_event() / manage_events(), checklists with manage_todos(), and notes with manage_notebooks(); never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested.\n"
+        "2. Folders, Strict Taxonomy & Extraction Profiles: call manage_folders(action='list') before classifying and reuse existing folder paths, organization/counterparty names, and tag_types before creating new categories. Built-in topics translate across all 10 supported languages (`en`, `ru`, `de`, `es`, `fr`, `zh`, `ja`, `pt`, `ko`, `it`) while preserving canonical archive roots. Check `extraction_profile` / `extraction_schema` in passports.\n"
+        "3. Review Queue, Structural Reading & Batch API: use get_review_queue() -> batch_get_passports() -> plan_read() / read_section() / read_chunk() / context_pack() / get_document_markdown() / get_document_tables() -> batch_update_document_analysis(). Check `needs_vlm_pages` and verify complex scans/charts visually via get_page_image() + update_page_markdown(). Inspect failed files with list_quarantine() and channel logs via get_intake_log().\n"
+        "4. Graph, Tags, Diffs, Lint, Dossiers & Search: audit edges with get_graph_context() and review_graph_relations(), review extracted tags via review_document_tags(), compare document revisions via compare_documents(), run lint_archive() for consistency checks, compile dossiers via manage_dossiers(), and always cite evidence objects `ev` (d=doc_id, p=page, q=quote, u=deep-link URL, bbox when present).\n"
+        "5. Trash, Scan Ops, Memory, Events & Safety: manage soft-deleted items via manage_trash(), apply non-destructive archive PDF ops via scan_pdf_operation() (NEVER modifies data/originals/), manage facts with memory_save()/memory_search()/manage_memory(), events with add_event()/manage_events(), todos with manage_todos(), and notes with manage_notebooks(); never bypass system/data path guards in ingest_file_now(); only call export_obsidian_vault(export_plain=True) when explicitly requested.\n"
         "6. Non-Destructive Updates & Upgrades: check `upgrade_pending` and `restart_required` from get_harness_status(); never run mass archive upgrades silently—report the summary to the user and offer `missing_only` (default), `all`, or later via get_upgrade_plan() and run_archive_upgrade()."
     )
 
@@ -461,6 +471,13 @@ def _build_passport(
 
     loc = resolve_locale(cfg=cfg)
     mode = str(detail or "compact").lower()
+    sections_count = len(db.get_document_sections(doc_id))
+    exhibits_count = len(db.get_document_exhibits(doc_id))
+    ext_profile = str(passport.get("extraction_profile") or "")
+    ext_schema = get_extraction_schema(ext_profile) if ext_profile else {}
+    folder_ctx = db.get_folder_context_chain(str(passport.get("topic") or ""))
+    risk = str(passport.get("prompt_injection_risk") or "")
+    searchable_applied = bool(passport.get("searchable_pdf_applied"))
     if mode == "full":
         for t in passport.get("tags") or []:
             t["display_name"] = tag_display_name(
@@ -468,6 +485,13 @@ def _build_passport(
                 loc,
                 str(t.get("label") or ""),
             )
+        passport["sections_count"] = sections_count
+        passport["exhibits_count"] = exhibits_count
+        passport["prompt_injection_risk"] = risk
+        passport["extraction_profile"] = ext_profile
+        passport["extraction_schema"] = ext_schema
+        passport["searchable_pdf_applied"] = searchable_applied
+        passport["folder_context"] = folder_ctx
         passport["evidence"] = build_evidence(
             cfg,
             doc_id=doc_id,
@@ -538,6 +562,13 @@ def _build_passport(
         "todo_count": len(passport.get("todos") or []),
         "notebook_count": len(passport.get("notebooks") or []),
         "analysis_stages": passport.get("analysis_stages") or {},
+        "sections_count": sections_count,
+        "exhibits_count": exhibits_count,
+        "prompt_injection_risk": risk,
+        "extraction_profile": ext_profile,
+        "extraction_schema": ext_schema,
+        "searchable_pdf_applied": searchable_applied,
+        "folder_context": folder_ctx,
         "ev": build_compact_evidence(
             doc_id=doc_id,
             page_num=1,
@@ -589,6 +620,11 @@ def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]
     cached_upd = get_cached_update_status(cfg)
     pending_restart = bool(get_pending_restart(cfg))
     up_plan = compute_upgrade_plan(cfg, db, include_doc_samples=False, check_parsed_files=False)
+    ui_url = ui_base_url(cfg)
+    try:
+        trash_count = len(db.list_trashed_documents(limit=500))
+    except Exception:
+        trash_count = 0
     return {
         "name": "DocVault",
         "version": __version__,
@@ -606,7 +642,7 @@ def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]
         "archive_dir": str(cfg.archive_dir),
         "originals_dir": str(cfg.originals_dir),
         "instructions_file": str(cfg.root_dir / "AGENTS.md"),
-        "ui_url": ui_base_url(cfg),
+        "ui_url": ui_url,
         "ui_language": cfg.ui_language,
         "effective_language": loc,
         "auto_open_ui": bool(cfg.auto_open_ui),
@@ -630,6 +666,11 @@ def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]
         "calibration": load_cached_calibration(cfg),
         "calibration_running": is_calibration_running(),
         "quarantine_count": len(list_quarantine_files(cfg)),
+        "trash_count": trash_count,
+        "http_mcp_enabled": bool(cfg.mcp_http_enabled),
+        "http_mcp_url": f"{ui_url}{cfg.mcp_http_path}",
+        "imap_accounts_count": len(cfg.imap_accounts),
+        "apple_vision_available": is_apple_vision_available(cache_dir=cfg.ocria_cache_dir),
         "obsidian_export_dir": str(cfg.obsidian_export_dir),
         "topic_categories": cfg.topic_categories,
         "topic_display_names": {t_path: topic_display_name(t_path, loc) for t_path in cfg.topic_categories},
@@ -637,7 +678,7 @@ def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]
         "reranker_enabled": cfg.reranker_enabled,
         "loaded_models": get_loaded_models_status(),
         "stats": db.get_stats(),
-        "recommended_workflow": "get_review_queue -> batch_get_passports -> get_document_markdown -> batch_update_document_analysis",
+        "recommended_workflow": "get_review_queue -> batch_get_passports -> plan_read / read_section / context_pack -> batch_update_document_analysis",
     }
 
 
@@ -664,8 +705,9 @@ def get_harness_status() -> dict[str, Any]:
 def scan_inboxes_now(
     include_watched: Annotated[bool, Field(description="Also sync enabled external watched folders")] = True,
     include_archive: Annotated[bool, Field(description="Also index untracked files dropped directly into data/archive/")] = True,
+    include_imap: Annotated[bool, Field(description="Also poll configured IMAP accounts when [imap].enabled=true")] = False,
 ) -> dict[str, Any]:
-    """Scan INBOX_DROP_HERE/, data/inbox/, watched folders, and untracked data/archive/ drops in parallel."""
+    """Scan INBOX_DROP_HERE/, data/inbox/, watched folders, untracked data/archive/ drops, and optionally IMAP."""
     try:
         cfg, _, _ = _get_runtime()
     except VaultKeyError as exc:
@@ -677,6 +719,12 @@ def scan_inboxes_now(
         include_archive=bool(include_archive),
         locale=cfg.effective_locale(),
     )
+    imap_summary: dict[str, Any] | None = None
+    if include_imap and cfg.imap_enabled:
+        cfg_p, db_p, parser_p, embedder_p = get_shared_pipeline(cfg)
+        imap_summary = sync_imap_accounts(cfg_p, db_p, parser_p, embedder_p)
+        if int(imap_summary.get("ingested") or 0) > 0:
+            _notify_ui_change(cfg, "scan_inboxes_now")
     if res["processed"] > 0:
         _notify_ui_change(cfg, "scan_inboxes_now")
     log_event(
@@ -688,9 +736,10 @@ def scan_inboxes_now(
             "inbox_processed": res["inbox_processed"],
             "watched_processed": res["watched_processed"],
             "archive_processed": res["archive_processed"],
+            "include_imap": bool(include_imap),
         },
     )
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "processed": res["processed"],
         "inbox_processed": res["inbox_processed"],
@@ -701,6 +750,9 @@ def scan_inboxes_now(
         "errors": res["errors"],
         "results": res["results"],
     }
+    if imap_summary is not None:
+        out["imap"] = imap_summary
+    return out
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
@@ -913,6 +965,7 @@ def get_document_markdown(
     max_chars: Annotated[int, Field(description="Cumulative character budget across returned pages", ge=200)] = 8000,
     return_full_markdown: Annotated[bool, Field(description="When True, bypass max_chars and include full_markdown")] = False,
     detail: Annotated[Literal["compact", "full"], Field(description="'compact' strips blocks/screenshot_path; 'full' includes them")] = "compact",
+    include_native_text: Annotated[bool, Field(description="When True, include stored native_text and OCR quality fields per page")] = False,
 ) -> dict[str, Any]:
     """Read extracted Markdown across start_page..end_page enforcing cumulative max_chars budget."""
     try:
@@ -932,6 +985,19 @@ def get_document_markdown(
     md_rel = str(passport.get("md_path") or "")
     abs_md = _safe_contained_path(md_rel, cfg, cfg.parsed_dir, fallback_name=f"{doc_id}.md", check_enc_symlink=True)
     pages = db.read_pages(doc_id, start_page=lo, end_page=hi)
+    native_map: dict[int, dict[str, Any]] = {}
+    if include_native_text and pages:
+        with db._connect() as conn:
+            n_rows = conn.execute(
+                """
+                SELECT page_num, native_text, text_source, ocr_quality_score, ocr_loop_detected
+                FROM pages
+                WHERE doc_id = ? AND page_num BETWEEN ? AND ?
+                """,
+                (doc_id, lo, hi),
+            ).fetchall()
+            for r in n_rows:
+                native_map[int(r["page_num"])] = dict(r)
 
     bounded_pages: list[dict[str, Any]] = []
     md_parts: list[str] = []
@@ -966,6 +1032,12 @@ def get_document_markdown(
 
             page_item = dict(p)
             page_item["text"] = p_text
+            if include_native_text and p_num in native_map:
+                nm = native_map[p_num]
+                page_item["native_text"] = str(nm.get("native_text") or "")
+                page_item["text_source"] = str(nm.get("text_source") or "parser")
+                page_item["ocr_quality_score"] = float(nm.get("ocr_quality_score") if nm.get("ocr_quality_score") is not None else -1.0)
+                page_item["ocr_loop_detected"] = bool(nm.get("ocr_loop_detected"))
             if compact_mode:
                 page_item.pop("blocks", None)
                 page_item.pop("screenshot_path", None)
@@ -999,6 +1071,7 @@ def get_document_markdown(
                 assembled_md = disk_md[:limit]
 
     _attach_detail_evidence(cfg, db, bounded_pages, quote_fields=("text",), forced_doc_id=doc_id, detail=detail)
+    risk = str(passport.get("prompt_injection_risk") or "")
     out: dict[str, Any] = {
         "ok": True,
         "doc_id": doc_id,
@@ -1011,6 +1084,9 @@ def get_document_markdown(
         "next_page": next_page,
         "markdown": assembled_md,
         "pages": bounded_pages,
+        "untrusted_content": True,
+        "prompt_injection_risk": risk,
+        "security_notice": untrusted_envelope_notice(risk),
         "ev": build_compact_evidence(doc_id=doc_id, page_num=lo, quote=assembled_md[:140]),
     }
 
@@ -1045,7 +1121,15 @@ def get_document_tables(
     except VaultKeyError as exc:
         return [_vault_locked_error(exc)]
     tables = db.get_tables(doc_id=doc_id)
-    return _attach_detail_evidence(cfg, db, tables, quote_fields=("markdown", "csv_text"), forced_doc_id=doc_id, detail=detail)
+    passport = db.get_document_passport(doc_id) or {}
+    risk = str(passport.get("prompt_injection_risk") or "")
+    notice = untrusted_envelope_notice(risk)
+    items = _attach_detail_evidence(cfg, db, tables, quote_fields=("markdown", "csv_text"), forced_doc_id=doc_id, detail=detail)
+    for item in items:
+        if isinstance(item, dict) and not item.get("error"):
+            item["untrusted_content"] = True
+            item["security_notice"] = notice
+    return items
 
 
 def _image_media_format(ext: str) -> str:
@@ -1255,26 +1339,42 @@ def search_documents(
     detail: Annotated[Literal["compact", "full"], Field(description="Response verbosity")] = "compact",
     fields: Annotated[list[str] | None, Field(description="Optional field projection list")] = None,
     max_snippet_chars: Annotated[int, Field(description="Max parent chunk characters in compact mode (0 to omit)", ge=0, le=2000)] = 400,
+    metadata_filter: Annotated[dict[str, Any] | None, Field(description="Optional safe structured metadata filter")] = None,
+    include_trace: Annotated[bool, Field(description="Include SearchTrace timings/counts on returned hits")] = False,
+    min_rerank_score: Annotated[float | None, Field(description="Optional minimum bge-reranker score cutoff (drops weak/absent matches)")] = None,
 ) -> list[dict[str, Any]]:
     """Hybrid search: FTS5 + trigram + sqlite-vec KNN over chunks -> RRF -> optional CrossEncoder reranker -> evidence."""
     try:
         cfg, db, embedder = _get_runtime()
     except VaultKeyError as exc:
         return [_vault_locked_error(exc)]
+    try:
+        parsed_filter = parse_metadata_filter(metadata_filter) if metadata_filter is not None else None
+    except ValueError as exc:
+        return [{"ok": False, "error": str(exc)}]
     resolved_topic = _resolve_topic_arg(cfg, topic)
     q_vec = embedder.embed_query(query)
     reranker = _get_reranker(cfg) if use_reranker else None
-    hits = db.search_hybrid(
-        query=query,
-        query_embedding=q_vec,
-        topic=resolved_topic,
-        include_subfolders=include_subfolders,
-        limit=limit,
-        include_inactive=include_inactive,
-        reranker=reranker,
-        candidate_pool=cfg.reranker_candidate_pool,
-    )
+    trace = SearchTrace()
+    try:
+        hits = db.search_hybrid(
+            query=query,
+            query_embedding=q_vec,
+            topic=resolved_topic,
+            include_subfolders=include_subfolders,
+            limit=limit,
+            include_inactive=include_inactive,
+            reranker=reranker,
+            candidate_pool=cfg.reranker_candidate_pool,
+            metadata_filter=parsed_filter,
+            trace=trace,
+            min_rerank_score=min_rerank_score,
+        )
+    except ValueError as exc:
+        return [{"ok": False, "error": str(exc)}]
     _attach_detail_evidence(cfg, db, hits, quote_fields=("snippet", "parent_text"), detail=detail)
+    trace_dict = trace.to_dict()
+    log_stage(cfg.logs_dir, "mcp", "search_trace", "ok", details=trace_dict)
     mode = str(detail or "compact").lower()
     if mode == "compact":
         slim: list[dict[str, Any]] = []
@@ -1282,6 +1382,9 @@ def search_documents(
             snip_raw = str(h.get("snippet") or "")[:240]
             snip_norm = " ".join(snip_raw.split())
             ev_obj = h.get("ev")
+            bbox = h.get("bbox")
+            if isinstance(ev_obj, dict) and bbox and "bbox" not in ev_obj:
+                ev_obj = {**ev_obj, "bbox": bbox}
             ev_q = str(ev_obj.get("q") or "") if isinstance(ev_obj, dict) else ""
 
             item: dict[str, Any] = {
@@ -1293,6 +1396,12 @@ def search_documents(
                 "score": round(float(h.get("score") or 0.0), 4),
                 "analysis_status": h.get("analysis_status", "raw"),
                 "is_active": h.get("is_active", True),
+                "folder_context": str(h.get("folder_context") or ""),
+                "section_id": str(h.get("section_id") or ""),
+                "section_path": str(h.get("section_path") or ""),
+                "bbox": bbox if bbox is not None else [],
+                "prompt_injection_risk": str(h.get("prompt_injection_risk") or ""),
+                "untrusted_content": True,
                 "ev": ev_obj,
             }
             if snip_norm and snip_norm != ev_q:
@@ -1306,9 +1415,18 @@ def search_documents(
                 item["reranked"] = True
             if h.get("rerank_score") is not None:
                 item["rerank_score"] = round(float(h["rerank_score"]), 6)
+            if include_trace:
+                item["trace"] = trace_dict
             slim.append(_project_fields(item, fields))
         out = slim
     else:
+        for h in hits:
+            h["untrusted_content"] = True
+            bbox = h.get("bbox")
+            if isinstance(h.get("evidence"), dict) and bbox and "bbox" not in h["evidence"]:
+                h["evidence"]["bbox"] = bbox
+            if include_trace:
+                h["trace"] = trace_dict
         out = [_project_fields(h, fields) for h in hits]
     log_event(
         cfg.logs_dir,
@@ -1398,7 +1516,7 @@ def get_graph_context(
         }
         sval = str(e.get("shared_value") or "").strip()
         if sval:
-            ce["val"] = sval[:24]
+            ce["val"] = sval[:64]
         est = str(e.get("status") or "auto")
         if est != "auto":
             ce["st"] = est
@@ -2704,6 +2822,513 @@ def run_archive_upgrade(
     return res
 
 
+@mcp.tool(annotations=_READ_ONLY)
+def read_section(
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    section_id: Annotated[str, Field(description="Section ID from plan_read or passport sections")],
+    max_chars: Annotated[int, Field(description="Max characters across section chunks", ge=200, le=50000)] = 8000,
+) -> dict[str, Any]:
+    """Read ordered chunks belonging to a document section with untrusted-content notice and bbox citations."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    passport = db.get_document_passport(doc_id)
+    if not passport:
+        return {"ok": False, "error": f"Document {doc_id} not found"}
+    sections = db.get_document_sections(doc_id)
+    sec_meta = next((s for s in sections if str(s.get("section_id") or s.get("id") or "") == section_id), None)
+    chunks = db.get_chunks_by_section(doc_id, section_id)
+    if not chunks and sec_meta is None:
+        return {"ok": False, "error": f"Section {section_id} not found in document {doc_id}"}
+
+    limit = max(200, int(max_chars))
+    used = 0
+    truncated = False
+    out_chunks: list[dict[str, Any]] = []
+    parts: list[str] = []
+    for c in chunks:
+        txt = str(c.get("text") or "")
+        rem = limit - used
+        if rem <= 0:
+            truncated = True
+            break
+        if len(txt) > rem:
+            if out_chunks:
+                truncated = True
+                break
+            txt = txt[:rem]
+            truncated = True
+        pg = int(c.get("page_num") or 1)
+        bbox = c.get("bbox") or []
+        ev = build_compact_evidence(doc_id=doc_id, page_num=pg, quote=txt[:140], bbox=bbox or None)
+        out_chunks.append(
+            {
+                "page_num": pg,
+                "chunk_idx": int(c.get("chunk_idx") or 0),
+                "header": str(c.get("header") or ""),
+                "section_path": str(c.get("section_path") or ""),
+                "text": txt,
+                "bbox": bbox,
+                "ev": ev,
+            }
+        )
+        parts.append(txt)
+        used += len(txt)
+        if truncated:
+            break
+
+    risk = str(passport.get("prompt_injection_risk") or "")
+    first_pg = int(out_chunks[0]["page_num"]) if out_chunks else int((sec_meta or {}).get("page_start") or (sec_meta or {}).get("start_page") or 1)
+    first_bbox = out_chunks[0]["bbox"] if out_chunks else None
+    assembled = "\n\n".join(parts)
+    log_stage(cfg.logs_dir, "mcp", "read_section", "ok", doc_id=doc_id, details={"chunks": len(out_chunks), "truncated": truncated})
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "section_id": section_id,
+        "section": sec_meta,
+        "chunks": out_chunks,
+        "text": assembled,
+        "truncated": truncated,
+        "untrusted_content": True,
+        "prompt_injection_risk": risk,
+        "security_notice": untrusted_envelope_notice(risk),
+        "ev": build_compact_evidence(doc_id=doc_id, page_num=first_pg, quote=assembled[:140], bbox=first_bbox or None),
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def context_pack(
+    query: Annotated[str, Field(min_length=1, description="Query to assemble budget-packed context for")],
+    budget_tokens: Annotated[int, Field(description="Approximate token budget for packed context", ge=100, le=32000)] = 3000,
+    topic: Annotated[str | None, Field(description="Optional folder/topic filter")] = None,
+    metadata_filter: Annotated[dict[str, Any] | None, Field(description="Optional safe structured metadata filter")] = None,
+    limit: Annotated[int, Field(description="Max candidate hits before packing", ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    """Run hybrid search and pack deduplicated chunks/tables into a strict token budget with trace and citations."""
+    try:
+        cfg, db, embedder = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    try:
+        parsed_filter = parse_metadata_filter(metadata_filter) if metadata_filter is not None else None
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    resolved_topic = _resolve_topic_arg(cfg, topic)
+    q_vec = embedder.embed_query(query)
+    reranker = _get_reranker(cfg)
+    trace = SearchTrace()
+    try:
+        hits = db.search_hybrid(
+            query=query,
+            query_embedding=q_vec,
+            topic=resolved_topic,
+            limit=limit,
+            reranker=reranker,
+            candidate_pool=cfg.reranker_candidate_pool,
+            metadata_filter=parsed_filter,
+            trace=trace,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    packed = pack_context_budget(db, hits, budget_tokens=budget_tokens)
+    risks = [str(h.get("prompt_injection_risk") or "").lower() for h in hits]
+    max_risk = "high" if "high" in risks else "medium" if "medium" in risks else "low" if "low" in risks else ""
+    trace_dict = trace.to_dict()
+    log_stage(
+        cfg.logs_dir,
+        "mcp",
+        "context_pack",
+        "ok",
+        details={"hits": len(hits), "budget_tokens": int(budget_tokens), "used_tokens": int(packed.get("used_tokens") or 0)},
+    )
+    return {
+        "ok": True,
+        "query": query,
+        **packed,
+        "untrusted_content": True,
+        "prompt_injection_risk": max_risk,
+        "security_notice": untrusted_envelope_notice(max_risk),
+        "trace": trace_dict,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def plan_read(
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    question: Annotated[str, Field(min_length=1, description="Question guiding which sections/windows to read first")],
+    max_chunk_tokens: Annotated[int, Field(description="Max approximate tokens per reading window", ge=100, le=16000)] = 2000,
+) -> dict[str, Any]:
+    """Generate a section-aligned reading plan ranked by relevance to a question."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    if not db.document_exists(doc_id):
+        return {"ok": False, "error": f"Document {doc_id} not found"}
+    sections = db.get_document_sections(doc_id)
+    chunks = db.get_document_chunks(doc_id)
+    plan = plan_document_read(doc_id, sections, chunks, question, max_chunk_tokens=max_chunk_tokens)
+    log_stage(cfg.logs_dir, "mcp", "plan_read", "ok", doc_id=doc_id, details={"sections": len(sections), "chunks": len(chunks)})
+    return {"ok": True, **plan}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def read_chunk(
+    doc_id: Annotated[str, Field(description="64-char document ID")],
+    chunk_idx: Annotated[int, Field(description="Chunk index (within page if page_num given, or global ordered index)", ge=0)],
+    page_num: Annotated[int | None, Field(description="Optional 1-based page number to scope chunk_idx", ge=1)] = None,
+) -> dict[str, Any]:
+    """Read a specific chunk (with parent context, bbox citation, and untrusted-content notice)."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    passport = db.get_document_passport(doc_id)
+    if not passport:
+        return {"ok": False, "error": f"Document {doc_id} not found"}
+    chunks = db.get_document_chunks(doc_id)
+    target: dict[str, Any] | None = None
+    if page_num is not None:
+        target = next(
+            (c for c in chunks if int(c.get("page_num") or 0) == int(page_num) and int(c.get("chunk_idx") or 0) == int(chunk_idx)),
+            None,
+        )
+    else:
+        if 0 <= int(chunk_idx) < len(chunks):
+            target = chunks[int(chunk_idx)]
+        else:
+            target = next((c for c in chunks if int(c.get("chunk_idx") or -1) == int(chunk_idx)), None)
+    if target is None:
+        return {"ok": False, "error": f"Chunk {chunk_idx} not found in document {doc_id}"}
+
+    pg = int(target.get("page_num") or 1)
+    bbox = target.get("bbox") or []
+    txt = str(target.get("text") or "")
+    risk = str(passport.get("prompt_injection_risk") or "")
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "page_num": pg,
+        "chunk_idx": int(target.get("chunk_idx") or 0),
+        "header": str(target.get("header") or ""),
+        "section_id": str(target.get("section_id") or ""),
+        "section_path": str(target.get("section_path") or ""),
+        "text": txt,
+        "parent_text": str(target.get("parent_text") or ""),
+        "bbox": bbox,
+        "untrusted_content": True,
+        "prompt_injection_risk": risk,
+        "security_notice": untrusted_envelope_notice(risk),
+        "ev": build_compact_evidence(doc_id=doc_id, page_num=pg, quote=txt[:140], bbox=bbox or None),
+    }
+
+
+@mcp.tool(annotations=_WRITE_DESTRUCTIVE)
+def manage_trash(
+    action: Annotated[Literal["list", "restore", "soft_delete", "purge"], Field(description="Trash action")],
+    doc_ids: Annotated[list[str] | None, Field(description="Document IDs for restore or soft_delete")] = None,
+    retention_days: Annotated[int, Field(description="Retention window for purge", ge=0, le=3650)] = 30,
+    delete_archive_files: Annotated[bool, Field(description="Remove data/archive/ files during purge")] = True,
+    delete_original_files: Annotated[bool, Field(description="Remove data/originals/ files during purge")] = False,
+) -> dict[str, Any]:
+    """List, restore, soft-delete, or purge expired documents in DocVault Trash."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    act = str(action or "list").strip().lower()
+    clean_ids = list(dict.fromkeys(str(d).strip() for d in (doc_ids or []) if str(d).strip()))
+    if act == "list":
+        items = db.list_trashed_documents(limit=200)
+        return {"ok": True, "count": len(items), "items": items}
+    if act == "soft_delete":
+        if not clean_ids:
+            return {"ok": False, "error": "doc_ids is required for soft_delete"}
+        res = db.soft_delete_documents(clean_ids, actor="external_agent")
+        _seal_vault_if_needed(cfg, tool_name="manage_trash")
+        log_stage(cfg.logs_dir, "mcp", "manage_trash", "ok", details={"action": act, "count": len(clean_ids)})
+        return {"ok": True, "action": act, **res}
+    if act == "restore":
+        if not clean_ids:
+            return {"ok": False, "error": "doc_ids is required for restore"}
+        res = db.restore_documents(clean_ids, actor="external_agent")
+        _seal_vault_if_needed(cfg, tool_name="manage_trash")
+        log_stage(cfg.logs_dir, "mcp", "manage_trash", "ok", details={"action": act, "count": len(clean_ids)})
+        return {"ok": True, "action": act, **res}
+    if act == "purge":
+        res = db.purge_expired_trash(
+            retention_days=int(retention_days),
+            cfg=cfg,
+            delete_archive_files=bool(delete_archive_files),
+            delete_original_files=bool(delete_original_files),
+        )
+        _seal_vault_if_needed(cfg, tool_name="manage_trash")
+        log_stage(cfg.logs_dir, "mcp", "manage_trash", "ok", details={"action": act, "retention_days": int(retention_days)})
+        return {"ok": True, "action": act, **res}
+    return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+def _ingest_scan_output(
+    file_path: Path,
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    parser: Any,
+    embedder: Any,
+    *,
+    parent_doc_id: str = "",
+    forced_topic: str | None = None,
+) -> dict[str, Any]:
+    try:
+        return run_ingest_file(
+            file_path,
+            cfg,
+            db,
+            parser,
+            embedder,
+            move_from_inbox=False,
+            parent_doc_id=parent_doc_id,
+            forced_topic=forced_topic,
+            channel="scan_op",
+        )
+    except TypeError as exc:
+        if "channel" not in str(exc):
+            raise
+        return run_ingest_file(
+            file_path,
+            cfg,
+            db,
+            parser,
+            embedder,
+            move_from_inbox=False,
+            parent_doc_id=parent_doc_id,
+            forced_topic=forced_topic,
+        )
+
+
+def _clear_doc_page_screenshots(cfg: HarnessConfig, db: HarnessDB, doc_id: str) -> None:
+    for suffix in (".png", ".png.enc"):
+        for f in cfg.parsed_dir.glob(f"{doc_id}_p*{suffix}"):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+    with db._connect() as conn:
+        conn.execute("UPDATE pages SET screenshot_path = '' WHERE doc_id = ?", (doc_id,))
+        conn.commit()
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def scan_pdf_operation(
+    action: Annotated[Literal["rotate", "split", "merge", "make_searchable"], Field(description="Archive PDF scan operation")],
+    doc_id: Annotated[str, Field(description="Target 64-char document ID (rotate, split, make_searchable)")] = "",
+    doc_ids: Annotated[list[str] | None, Field(description="Ordered 64-char document IDs (merge)")] = None,
+    rotations: Annotated[dict[str, int] | None, Field(description="Map of 1-based page number -> rotation degrees (90/180/270)")] = None,
+    ranges: Annotated[list[list[int]] | None, Field(description="1-based inclusive [start, end] page ranges for split")] = None,
+    auto_blank_split: Annotated[bool, Field(description="Split on blank separator pages")] = False,
+    duplex_interleave: Annotated[bool, Field(description="Interleave front/back PDFs when merging 2 scans")] = False,
+    reverse_back: Annotated[bool, Field(description="Reverse back-side scan order during duplex interleave")] = False,
+) -> dict[str, Any]:
+    """Perform rotate/split/merge/make_searchable strictly on data/archive/ PDFs (NEVER touches data/originals/)."""
+    try:
+        cfg_rt, db_rt, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    _ = db_rt
+    act = str(action or "").strip().lower()
+
+    if act == "rotate":
+        passport = db_rt.get_document_passport(doc_id)
+        if not passport:
+            return {"ok": False, "error": f"Document {doc_id} not found"}
+        arch_abs = _safe_contained_path(passport.get("archive_path"), cfg_rt, cfg_rt.archive_dir)
+        if arch_abs is None or not arch_abs.is_file() or arch_abs.suffix.lower() != ".pdf":
+            return {"ok": False, "error": "Archive PDF file not found"}
+        int_rots: dict[int, int] = {}
+        for k, v in (rotations or {}).items():
+            try:
+                int_rots[int(k)] = int(v)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"Invalid rotation entry: {k}={v}"}
+        with mark_archive_write(arch_abs):
+            res = rotate_pdf_pages(arch_abs, int_rots, out_path=arch_abs)
+        _clear_doc_page_screenshots(cfg_rt, db_rt, doc_id)
+        _seal_vault_if_needed(cfg_rt, tool_name="scan_pdf_operation")
+        log_stage(cfg_rt.logs_dir, "mcp", "scan_ops", "ok", doc_id=doc_id, ext=".pdf", details={"action": act})
+        return {"ok": True, "action": act, "doc_id": doc_id, **res}
+
+    if act == "make_searchable":
+        passport = db_rt.get_document_passport(doc_id)
+        if not passport:
+            return {"ok": False, "error": f"Document {doc_id} not found"}
+        arch_abs = _safe_contained_path(passport.get("archive_path"), cfg_rt, cfg_rt.archive_dir)
+        if arch_abs is None or not arch_abs.is_file() or arch_abs.suffix.lower() != ".pdf":
+            return {"ok": False, "error": "Archive PDF file not found"}
+        page_count = max(1, int(passport.get("page_count") or 1))
+        pages_data = db_rt.read_pages(doc_id, 1, page_count)
+        with tempfile.TemporaryDirectory(prefix="dv_searchable_") as td:
+            dst_tmp = Path(td) / arch_abs.name
+            res = write_searchable_pdf(arch_abs, pages_data, dst_tmp)
+            if dst_tmp.is_file():
+                with mark_archive_write(arch_abs):
+                    dst_tmp.replace(arch_abs)
+        with db_rt._connect() as conn:
+            conn.execute("UPDATE documents SET searchable_pdf_applied = 1 WHERE doc_id = ?", (doc_id,))
+            conn.commit()
+        _seal_vault_if_needed(cfg_rt, tool_name="scan_pdf_operation")
+        log_stage(cfg_rt.logs_dir, "mcp", "scan_ops", "ok", doc_id=doc_id, ext=".pdf", details={"action": act})
+        return {"ok": True, "action": act, "doc_id": doc_id, "searchable_pdf_applied": True, **res}
+
+    if act == "split":
+        passport = db_rt.get_document_passport(doc_id)
+        if not passport:
+            return {"ok": False, "error": f"Document {doc_id} not found"}
+        arch_abs = _safe_contained_path(passport.get("archive_path"), cfg_rt, cfg_rt.archive_dir)
+        if arch_abs is None or not arch_abs.is_file() or arch_abs.suffix.lower() != ".pdf":
+            return {"ok": False, "error": "Archive PDF file not found"}
+        tuple_ranges: list[tuple[int, int]] | None = None
+        if ranges:
+            try:
+                tuple_ranges = [(int(r[0]), int(r[1])) for r in ranges if len(r) >= 2]
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "Invalid split ranges"}
+        cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+        ingested: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="dv_split_") as td:
+            parts = split_pdf_document(
+                arch_abs,
+                Path(td),
+                ranges=tuple_ranges,
+                auto_blank_split=bool(auto_blank_split),
+            )
+            for p_file in parts:
+                ingested.append(
+                    _ingest_scan_output(
+                        p_file,
+                        cfg,
+                        db,
+                        parser,
+                        embedder,
+                        parent_doc_id=doc_id,
+                        forced_topic=str(passport.get("topic") or "") or None,
+                    )
+                )
+        _seal_vault_if_needed(cfg, tool_name="scan_pdf_operation")
+        log_stage(cfg.logs_dir, "mcp", "scan_ops", "ok", doc_id=doc_id, ext=".pdf", details={"action": act, "parts": len(ingested)})
+        return {"ok": True, "action": act, "source_doc_id": doc_id, "parts_count": len(ingested), "results": ingested}
+
+    if act == "merge":
+        clean_ids = [str(d).strip() for d in (doc_ids or []) if str(d).strip()]
+        if len(clean_ids) < 2:
+            return {"ok": False, "error": "At least 2 doc_ids are required for merge"}
+        src_paths: list[Path] = []
+        first_topic: str | None = None
+        for did in clean_ids:
+            p = db_rt.get_document_passport(did)
+            if not p:
+                return {"ok": False, "error": f"Document {did} not found"}
+            arch_abs = _safe_contained_path(p.get("archive_path"), cfg_rt, cfg_rt.archive_dir)
+            if arch_abs is None or not arch_abs.is_file() or arch_abs.suffix.lower() != ".pdf":
+                return {"ok": False, "error": f"Archive PDF not found for {did}"}
+            src_paths.append(arch_abs)
+            if first_topic is None:
+                first_topic = str(p.get("topic") or "") or None
+        cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
+        with tempfile.TemporaryDirectory(prefix="dv_merge_") as td:
+            merged_path = Path(td) / f"merged_{clean_ids[0][:8]}_{len(clean_ids)}docs.pdf"
+            merge_info = merge_pdf_documents(
+                src_paths,
+                merged_path,
+                duplex_interleave=bool(duplex_interleave),
+                reverse_back=bool(reverse_back),
+            )
+            ing_res = _ingest_scan_output(merged_path, cfg, db, parser, embedder, forced_topic=first_topic)
+        _seal_vault_if_needed(cfg, tool_name="scan_pdf_operation")
+        log_stage(cfg.logs_dir, "mcp", "scan_ops", "ok", ext=".pdf", details={"action": act, "inputs": len(clean_ids)})
+        return {"ok": True, "action": act, "merge": merge_info, "result": ing_res}
+
+    return {"ok": False, "error": f"Unknown scan action: {action}"}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_intake_log(
+    limit: Annotated[int, Field(description="Max intake log entries to return", ge=1, le=500)] = 50,
+    status: Annotated[str, Field(description="Optional status filter (ingested, duplicate, skipped, error)")] = "",
+    channel: Annotated[str, Field(description="Optional channel filter (inbox, upload, imap, mobile, watched, scan_op)")] = "",
+) -> dict[str, Any]:
+    """Read privacy-safe intake ledger events across inbox, upload, watched folders, IMAP, and mobile QR."""
+    try:
+        _, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    items = db.list_intake_log(limit=limit, status=status, channel=channel)
+    return {"ok": True, "total": len(items), "items": items}
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def manage_dossiers(
+    action: Annotated[Literal["list", "get", "compile", "save"], Field(description="Dossier action")],
+    entity_key: Annotated[str, Field(description="Normalized entity/counterparty/case key")] = "",
+    title: Annotated[str, Field(description="Dossier title (for compile/save)")] = "",
+    content: Annotated[str, Field(description="Markdown dossier content (for save)")] = "",
+    doc_ids: Annotated[list[str] | None, Field(description="Explicit doc_ids to include (optional)")] = None,
+    topic: Annotated[str, Field(description="Notebook topic for saved dossier")] = "Досье",
+) -> dict[str, Any]:
+    """List, retrieve, compile deterministic context, or save entity dossiers backed by notebooks."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    act = str(action or "list").strip().lower()
+    if act == "list":
+        items = db.list_dossiers(limit=100)
+        return {"ok": True, "count": len(items), "dossiers": items}
+    if act == "get":
+        if not entity_key.strip():
+            return {"ok": False, "error": "entity_key is required"}
+        dos = db.get_dossier(entity_key.strip())
+        if not dos:
+            return {"ok": False, "error": f"Dossier '{entity_key}' not found"}
+        return {"ok": True, "dossier": dos}
+    if act == "compile":
+        if not entity_key.strip() and not doc_ids:
+            return {"ok": False, "error": "entity_key or doc_ids is required"}
+        compiled = compile_dossier_context(db, cfg, entity_key=entity_key.strip(), doc_ids=doc_ids, title=title)
+        return {"ok": True, **compiled}
+    if act == "save":
+        if not entity_key.strip():
+            return {"ok": False, "error": "entity_key is required"}
+        compiled = compile_dossier_context(db, cfg, entity_key=entity_key.strip(), doc_ids=doc_ids, title=title)
+        eff_title = title.strip() or str(compiled["title"])
+        eff_content = content if content.strip() else str(compiled["markdown"])
+        saved = db.upsert_dossier(
+            entity_key=entity_key.strip(),
+            title=eff_title,
+            content=eff_content,
+            topic=topic or "Досье",
+            source_doc_ids=list(compiled["source_doc_ids"]),
+            source_hash=str(compiled["source_hash"]),
+            created_by="external_agent",
+        )
+        _seal_vault_if_needed(cfg, tool_name="manage_dossiers")
+        return {"ok": True, "dossier": saved, "source_hash": compiled["source_hash"], "doc_count": compiled["doc_count"]}
+    return {"ok": False, "error": f"Unknown action: {action}"}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def lint_archive(
+    checks: Annotated[list[str] | None, Field(description="Optional subset of consistency checks to run")] = None,
+    limit: Annotated[int, Field(description="Max findings per check", ge=1, le=500)] = 50,
+) -> dict[str, Any]:
+    """Run deterministic archive consistency checks (amounts, expired contracts, overdue invoices, orphans, stale memories/dossiers, prompt injection)."""
+    try:
+        cfg, db, _ = _get_runtime()
+    except VaultKeyError as exc:
+        return _vault_locked_error(exc)
+    return run_lint_archive(db, cfg, checks=checks, limit=limit)
+
+
 @mcp.resource("docvault://status", mime_type="application/json")
 def resource_status() -> str:
     """Live DocVault archive status, stats, folders count, and localization settings as JSON."""
@@ -2718,6 +3343,12 @@ def resource_status() -> str:
 def resource_folders() -> str:
     """DocVault nested folder tree with localized display names and review counts as JSON."""
     return json.dumps(manage_folders(action="list"), ensure_ascii=False, indent=2)
+
+
+@mcp.resource("docvault://intake-log", mime_type="application/json")
+def resource_intake_log() -> str:
+    """Recent privacy-safe intake ledger entries across all ingestion channels as JSON."""
+    return json.dumps(get_intake_log(limit=50), ensure_ascii=False, indent=2)
 
 
 @mcp.resource("docvault://doc/{doc_id}/passport", mime_type="application/json")
@@ -2765,8 +3396,34 @@ def vlm_ocr_queue(limit: int = 10) -> str:
     )
 
 
+@mcp.prompt()
+def lint_and_compile_dossiers(entity_key: str = "") -> str:
+    """Workflow to lint the archive for inconsistencies and compile/save fresh entity dossiers."""
+    target = f"focus on entity `{entity_key.strip()}`" if entity_key.strip() else "prioritize stale dossiers and high-priority entities"
+    return (
+        f"Run DocVault consistency lint & dossier refresh ({target}):\n"
+        "1. Call `lint_archive(limit=50)` and review `contradicting_amounts`, `expired_active_contracts`, `overdue_invoices`, `orphan_documents`, `stale_memories`, `stale_dossiers`, and `prompt_injection_flagged`.\n"
+        "2. Compile context via `manage_dossiers(action='compile', entity_key='<key>')`.\n"
+        "3. Verify key dates, totals, and contradictions using `read_section()` / `context_pack()` with `ev` citations.\n"
+        "4. Persist the verified dossier via `manage_dossiers(action='save', entity_key='<key>', title='...', content='...')`."
+    )
+
+
+def create_http_mcp_app(path: str = "/") -> Any:
+    """Create a mountable FastMCP Streamable HTTP ASGI app sharing this server's tools, resources, and prompts."""
+    return mcp.http_app(path=path)
+
+
 def main() -> None:
-    mcp.run(show_banner=False)
+    parser = argparse.ArgumentParser(description="DocVault MCP Server")
+    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8766)
+    args = parser.parse_args()
+    if args.transport == "streamable-http":
+        mcp.run(transport="streamable-http", host=args.host, port=int(args.port), show_banner=False)
+    else:
+        mcp.run(show_banner=False)
 
 
 if __name__ == "__main__":

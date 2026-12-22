@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Calendar,
   Check,
@@ -12,13 +13,18 @@ import {
   Eye,
   FileSearch,
   FolderOpen,
+  GitCompare,
+  Layers,
   Loader2,
   Lock,
   MoreHorizontal,
   Network,
   Pencil,
   RefreshCw,
+  RotateCw,
+  Scissors,
   Search,
+  ShieldAlert,
   Sparkles,
   Table2,
   Tag,
@@ -27,16 +33,29 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { apiDownloadFile, apiPost, getActiveLocaleHeader } from '../../api';
+import { apiDownloadFile, apiGet, apiPost, getActiveLocaleHeader } from '../../api';
 import { useI18n } from '../../i18n';
-import type { DocDetail, DocInnerTab, StatusInfo, TagDefinition } from '../../types';
+import type { CompareOcrResult, DocDetail, DocInnerTab, StatusInfo, TagDefinition } from '../../types';
+import { parseBbox, type BBox } from '../../utils/bbox';
 import { formatBytes, readSessionTokenCookie } from '../../utils/upload';
 import { ReviewStatusBadge } from '../ReviewStatusBadge';
 import { SafeMarkdown } from '../SafeMarkdown';
 
 export type DetailSubTab = DocInnerTab | 'preview';
 
-const RENDERABLE_PAGE_EXTS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff', '.bmp', '.gif']);
+const RENDERABLE_PAGE_EXTS = new Set([
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.tif',
+  '.tiff',
+  '.bmp',
+  '.gif',
+  '.heic',
+  '.heif',
+]);
 
 function getFileExt(nameOrPath: string): string {
   const idx = (nameOrPath || '').lastIndexOf('.');
@@ -47,10 +66,11 @@ interface ProtectedPageImageProps {
   src: string;
   alt: string;
   className?: string;
+  highlightBbox?: BBox | null;
   onUnavailable?: () => void;
 }
 
-function ProtectedPageImage({ src, alt, className = '', onUnavailable }: ProtectedPageImageProps) {
+function ProtectedPageImage({ src, alt, className = '', highlightBbox = null, onUnavailable }: ProtectedPageImageProps) {
   const { t } = useI18n();
   const [objectUrl, setObjectUrl] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
@@ -122,7 +142,33 @@ function ProtectedPageImage({ src, alt, className = '', onUnavailable }: Protect
     return null;
   }
 
-  return <img src={objectUrl} alt={alt} className={className} />;
+  return (
+    <div className="relative inline-block max-w-full align-top">
+      <img
+        src={objectUrl}
+        alt={alt}
+        className={className}
+        onError={() => {
+          setFailed(true);
+          onUnavailableRef.current?.();
+        }}
+      />
+      {highlightBbox && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute rounded-sm border-2"
+          style={{
+            left: `${highlightBbox[0] * 100}%`,
+            top: `${highlightBbox[1] * 100}%`,
+            width: `${(highlightBbox[2] - highlightBbox[0]) * 100}%`,
+            height: `${(highlightBbox[3] - highlightBbox[1]) * 100}%`,
+            borderColor: 'var(--accent)',
+            background: 'rgba(37, 99, 235, 0.18)',
+          }}
+        />
+      )}
+    </div>
+  );
 }
 
 interface Props {
@@ -134,10 +180,11 @@ interface Props {
   tagDefs: TagDefinition[];
   innerTab: DetailSubTab;
   focusPageNum: number;
+  focusBbox?: BBox | null;
   showBackButton?: boolean;
   onBackToList?: () => void;
   onChangeInnerTab: (tab: DetailSubTab) => void;
-  onSelectDoc: (docId: string, page?: number) => void;
+  onSelectDoc: (docId: string, page?: number, bbox?: BBox | null) => void;
   onOpenNative: (docId: string, prefer?: 'archive' | 'original') => Promise<void>;
   onReveal: (docId: string, prefer?: 'archive' | 'original') => Promise<void>;
   onOpenMoveModal: (detail: DocDetail) => void;
@@ -146,6 +193,7 @@ interface Props {
   onRequestDelete: (docId: string) => void;
   onSavePageOcr: (docId: string, pageNum: number, markdownText: string, clearVlmFlag: boolean) => Promise<boolean>;
   onReloadDetail: (docId: string) => Promise<void>;
+  onRefreshArchive?: () => Promise<void>;
   onEnsureMarkdownLoaded: (docId: string) => void;
   notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
 }
@@ -159,6 +207,7 @@ export function DocumentPreviewPane({
   tagDefs,
   innerTab,
   focusPageNum,
+  focusBbox = null,
   showBackButton = false,
   onBackToList,
   onChangeInnerTab,
@@ -171,6 +220,7 @@ export function DocumentPreviewPane({
   onRequestDelete,
   onSavePageOcr,
   onReloadDetail,
+  onRefreshArchive,
   onEnsureMarkdownLoaded,
   notify,
 }: Props) {
@@ -184,6 +234,15 @@ export function DocumentPreviewPane({
   const [previewPageNum, setPreviewPageNum] = useState(1);
   const [previewZoomed, setPreviewZoomed] = useState(false);
   const [previewRenderUnavailable, setPreviewRenderUnavailable] = useState(false);
+  const [bboxHighlight, setBboxHighlight] = useState<{ page: number; bbox: BBox } | null>(() =>
+    focusBbox ? { page: Math.max(1, focusPageNum || 1), bbox: focusBbox } : null,
+  );
+  const [renderRev, setRenderRev] = useState(0);
+  const [scanOpBusy, setScanOpBusy] = useState<'rotate' | 'split' | 'searchable' | null>(null);
+  const [compareOcrOpen, setCompareOcrOpen] = useState(false);
+  const [compareOcrLoading, setCompareOcrLoading] = useState(false);
+  const [compareOcrData, setCompareOcrData] = useState<CompareOcrResult | null>(null);
+  const [compareOcrError, setCompareOcrError] = useState('');
 
   const [editingOcrPage, setEditingOcrPage] = useState<number | null>(null);
   const [ocrDraft, setOcrDraft] = useState('');
@@ -200,12 +259,23 @@ export function DocumentPreviewPane({
     setOcrDraft('');
     setOcrDirty(false);
     setPreviewRenderUnavailable(false);
+    setCompareOcrOpen(false);
+    setCompareOcrData(null);
+    setCompareOcrError('');
   }, [detail?.doc_id]);
 
   useEffect(() => {
-    setPreviewPageNum(Math.max(1, focusPageNum || 1));
+    const pg = Math.max(1, focusPageNum || 1);
+    setPreviewPageNum(pg);
     setPreviewRenderUnavailable(false);
-  }, [detail?.doc_id, focusPageNum]);
+    setBboxHighlight(focusBbox ? { page: pg, bbox: focusBbox } : null);
+  }, [detail?.doc_id, focusPageNum, focusBbox]);
+
+  useEffect(() => {
+    setCompareOcrOpen(false);
+    setCompareOcrData(null);
+    setCompareOcrError('');
+  }, [previewPageNum]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -268,12 +338,108 @@ export function DocumentPreviewPane({
   function jumpToPage(pageNum: number) {
     if (!detail) return;
     setPreviewPageNum(pageNum);
+    setBboxHighlight(null);
     onChangeInnerTab('markdown');
-    onSelectDoc(detail.doc_id, pageNum);
+    onSelectDoc(detail.doc_id, pageNum, null);
     window.setTimeout(() => {
       const el = pageRefs.current[pageNum];
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 80);
+  }
+
+  function jumpToPreviewRegion(pageNum: number, rawBbox: unknown) {
+    if (!detail) return;
+    const pg = Math.max(1, pageNum || 1);
+    const parsed = parseBbox(rawBbox);
+    setPreviewRenderUnavailable(false);
+    setPreviewPageNum(pg);
+    setBboxHighlight(parsed ? { page: pg, bbox: parsed } : null);
+    onChangeInnerTab('preview');
+    onSelectDoc(detail.doc_id, pg, parsed);
+  }
+
+  async function handleRotatePage(pageNum: number) {
+    if (!detail || scanOpBusy) return;
+    setScanOpBusy('rotate');
+    try {
+      await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/rotate`, {
+        rotations: { [String(pageNum)]: 90 },
+      });
+      setRenderRev((r) => r + 1);
+      setPreviewRenderUnavailable(false);
+      notify(t('rotatedOk'), 'ok');
+      await onReloadDetail(detail.doc_id);
+      if (markdownLoaded) onEnsureMarkdownLoaded(detail.doc_id);
+      if (onRefreshArchive) await onRefreshArchive();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setScanOpBusy(null);
+    }
+  }
+
+  async function handleSplitPdf() {
+    if (!detail || scanOpBusy) return;
+    setScanOpBusy('split');
+    try {
+      const res = await apiPost<{
+        ok?: boolean;
+        created_doc_ids?: string[];
+        parts?: unknown[];
+        count?: number;
+        split_count?: number;
+      }>(`/api/documents/${encodeURIComponent(detail.doc_id)}/split`, {
+        auto_blank_split: true,
+      });
+      const count =
+        res.created_doc_ids?.length ?? res.parts?.length ?? res.split_count ?? res.count ?? 0;
+      notify(count > 0 ? t('splitPdfOk', { count }) : t('splitPdfNoBlank'), count > 0 ? 'ok' : 'info');
+      await onReloadDetail(detail.doc_id);
+      if (onRefreshArchive) await onRefreshArchive();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setScanOpBusy(null);
+    }
+  }
+
+  async function handleMakeSearchable() {
+    if (!detail || scanOpBusy) return;
+    setScanOpBusy('searchable');
+    try {
+      await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/make-searchable`, {});
+      setRenderRev((r) => r + 1);
+      notify(t('makeSearchableOk'), 'ok');
+      await onReloadDetail(detail.doc_id);
+      if (markdownLoaded) onEnsureMarkdownLoaded(detail.doc_id);
+      if (onRefreshArchive) await onRefreshArchive();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setScanOpBusy(null);
+    }
+  }
+
+  async function handleToggleCompareOcr(pageNum: number) {
+    if (!detail) return;
+    if (compareOcrOpen) {
+      setCompareOcrOpen(false);
+      return;
+    }
+    setCompareOcrOpen(true);
+    setCompareOcrLoading(true);
+    setCompareOcrError('');
+    setCompareOcrData(null);
+    try {
+      const res = await apiGet<CompareOcrResult>(
+        `/api/documents/${encodeURIComponent(detail.doc_id)}/pages/${pageNum}/compare-ocr`,
+      );
+      setCompareOcrData(res);
+    } catch (err) {
+      setCompareOcrError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompareOcrLoading(false);
+    }
   }
 
   async function triggerDownload(url: string, filename?: string) {
@@ -350,10 +516,19 @@ export function DocumentPreviewPane({
   const canRenderPage = Boolean(
     detail && (activePreviewPageObj?.screenshot_url || RENDERABLE_PAGE_EXTS.has(docExt)),
   );
-  const activeRenderUrl = detail
+  const baseRenderUrl = detail
     ? activePreviewPageObj?.screenshot_url ||
       `/api/documents/${encodeURIComponent(detail.doc_id)}/pages/${clampedPreviewPage}/render`
     : '';
+  const activeRenderUrl = baseRenderUrl
+    ? renderRev > 0
+      ? `${baseRenderUrl}${baseRenderUrl.includes('?') ? '&' : '?'}v=${renderRev}`
+      : baseRenderUrl
+    : '';
+  const activeHighlightBbox =
+    bboxHighlight && bboxHighlight.page === clampedPreviewPage ? bboxHighlight.bbox : null;
+  const injectionRisk = (detail?.prompt_injection_risk || '').toLowerCase();
+  const showInjectionWarn = injectionRisk === 'medium' || injectionRisk === 'high';
 
   return (
     <section
@@ -416,6 +591,19 @@ export function DocumentPreviewPane({
                   analysisStatus={detail.analysis_status}
                   qualityTier={detail.quality_tier}
                 />
+                {showInjectionWarn && (
+                  <span
+                    role="alert"
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                    style={{
+                      background: injectionRisk === 'high' ? 'var(--danger-bg)' : 'var(--warn-bg)',
+                      color: injectionRisk === 'high' ? 'var(--danger)' : 'var(--warn)',
+                    }}
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    {t('promptInjectionWarn', { level: injectionRisk })}
+                  </span>
+                )}
                 {detail.locked_fields && detail.locked_fields.length > 0 && (
                   <span
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
@@ -809,6 +997,65 @@ export function DocumentPreviewPane({
                 </div>
               )}
 
+              {detail.sections && detail.sections.length > 0 && (
+                <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                  <div className="mb-2 flex items-center gap-1.5 font-semibold">
+                    <Layers className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                    {t('sectionsHeader', { count: detail.sections.length })}
+                  </div>
+                  <div className="flex max-h-44 flex-col gap-1 overflow-auto">
+                    {detail.sections.slice(0, 40).map((sec, i) => {
+                      const pg = sec.page_num || sec.start_page || 1;
+                      const label = sec.title || sec.heading || sec.section_path || `#${i + 1}`;
+                      return (
+                        <button
+                          key={sec.id ?? sec.section_id ?? i}
+                          type="button"
+                          onClick={() => jumpToPreviewRegion(pg, sec.bbox)}
+                          className="flex items-center justify-between gap-2 rounded px-2 py-1 text-left hover:bg-black/5"
+                          style={{ paddingLeft: `${8 + Math.max(0, (sec.level || 1) - 1) * 12}px` }}
+                        >
+                          <span className="truncate font-medium">{label}</span>
+                          <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--surface-alt)', color: 'var(--accent)' }}>
+                            {t('pagePrefix', { num: pg })}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {detail.exhibits && detail.exhibits.length > 0 && (
+                <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                  <div className="mb-2 flex items-center gap-1.5 font-semibold">
+                    <Eye className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                    {t('exhibitsHeader', { count: detail.exhibits.length })}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {detail.exhibits.slice(0, 32).map((ex, i) => {
+                      const pg = ex.page_num || 1;
+                      const label = ex.label || ex.title || ex.kind || `#${i + 1}`;
+                      return (
+                        <button
+                          key={ex.id ?? ex.exhibit_id ?? i}
+                          type="button"
+                          onClick={() => jumpToPreviewRegion(pg, ex.bbox)}
+                          title={ex.caption || label}
+                          className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium hover:underline"
+                          style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+                        >
+                          <span className="truncate max-w-44">{label}</span>
+                          <span className="text-[10px]" style={{ color: 'var(--accent)' }}>
+                            {t('pagePrefix', { num: pg })}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {(groupedTags.length > 0 || groupedEntities.length > 0) && (
                 <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                   <div className="mb-2.5 flex items-center justify-between">
@@ -1076,6 +1323,77 @@ export function DocumentPreviewPane({
                       {t('vlmNeedsReviewBadge')}
                     </span>
                   )}
+                  {typeof activePreviewPageObj?.ocr_quality_score === 'number' && (
+                    <span
+                      className="rounded px-2 py-0.5 text-[11px] font-medium"
+                      style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                    >
+                      {t('ocrQualityBadge', {
+                        score: Math.round(
+                          activePreviewPageObj.ocr_quality_score <= 1
+                            ? activePreviewPageObj.ocr_quality_score * 100
+                            : activePreviewPageObj.ocr_quality_score,
+                        ),
+                      })}
+                    </span>
+                  )}
+                  {activePreviewPageObj?.ocr_loop_detected && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold"
+                      style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
+                    >
+                      <AlertTriangle className="h-3 w-3" />
+                      {t('ocrLoopWarning')}
+                    </span>
+                  )}
+                  {docExt === '.pdf' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={scanOpBusy !== null}
+                        onClick={() => void handleRotatePage(clampedPreviewPage)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                      >
+                        <RotateCw className={`h-3 w-3 ${scanOpBusy === 'rotate' ? 'animate-spin' : ''}`} />
+                        {t('rotate90Btn')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanOpBusy !== null}
+                        onClick={() => void handleSplitPdf()}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                      >
+                        <Scissors className="h-3 w-3" />
+                        {t('splitPdfBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanOpBusy !== null}
+                        onClick={() => void handleMakeSearchable()}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        {t('makeSearchableBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={compareOcrOpen}
+                        onClick={() => void handleToggleCompareOcr(clampedPreviewPage)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium"
+                        style={{
+                          borderColor: compareOcrOpen ? 'var(--accent)' : 'var(--border)',
+                          background: compareOcrOpen ? 'var(--accent-soft)' : 'var(--surface)',
+                          color: compareOcrOpen ? 'var(--accent)' : 'var(--text)',
+                        }}
+                      >
+                        <GitCompare className="h-3 w-3" />
+                        {t('compareOcrBtn')}
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => setPreviewZoomed((z) => !z)}
@@ -1109,18 +1427,155 @@ export function DocumentPreviewPane({
                 </div>
               </div>
 
+              {((detail.sections && detail.sections.length > 0) || (detail.exhibits && detail.exhibits.length > 0)) && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]"
+                  style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                >
+                  {(detail.sections || []).slice(0, 12).map((sec, i) => {
+                    const pg = sec.page_num || sec.start_page || 1;
+                    const label = sec.title || sec.heading || sec.section_path || `#${i + 1}`;
+                    return (
+                      <button
+                        key={`sec-${sec.id ?? sec.section_id ?? i}`}
+                        type="button"
+                        onClick={() => jumpToPreviewRegion(pg, sec.bbox)}
+                        className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium hover:underline"
+                        style={{ background: 'var(--surface-alt)', color: 'var(--text)' }}
+                      >
+                        <span className="max-w-36 truncate">{label}</span>
+                        <span className="text-[10px]" style={{ color: 'var(--accent)' }}>
+                          p.{pg}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {(detail.exhibits || []).slice(0, 12).map((ex, i) => {
+                    const pg = ex.page_num || 1;
+                    const label = ex.label || ex.title || ex.kind || `#${i + 1}`;
+                    return (
+                      <button
+                        key={`ex-${ex.id ?? ex.exhibit_id ?? i}`}
+                        type="button"
+                        onClick={() => jumpToPreviewRegion(pg, ex.bbox)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-0.5 font-medium hover:underline"
+                        style={{ borderColor: 'var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        <span className="max-w-32 truncate">{label}</span>
+                        <span className="text-[10px]">p.{pg}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {compareOcrOpen && (
+                <div
+                  className="rounded-xl border p-3 text-xs"
+                  style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                >
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 font-semibold">
+                      <GitCompare className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                      <span>{t('compareOcrBtn')}</span>
+                      {compareOcrData && (
+                        <>
+                          <span
+                            className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                            style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                          >
+                            {t('ocrQualityBadge', {
+                              score: Math.round(
+                                compareOcrData.ocr_quality_score <= 1
+                                  ? compareOcrData.ocr_quality_score * 100
+                                  : compareOcrData.ocr_quality_score,
+                              ),
+                            })}
+                          </span>
+                          {compareOcrData.text_source && (
+                            <span
+                              className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                              style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                            >
+                              {compareOcrData.text_source}
+                            </span>
+                          )}
+                          {compareOcrData.ocr_loop_detected && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                              style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
+                            >
+                              <AlertTriangle className="h-3 w-3" />
+                              {t('ocrLoopWarning')}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCompareOcrOpen(false)}
+                      aria-label={t('closeBtnAria')}
+                      className="rounded p-0.5 hover:bg-black/10"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {compareOcrLoading && (
+                    <div className="flex items-center gap-2 py-3" style={{ color: 'var(--text-muted)' }}>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>{t('loadingDocDetail')}</span>
+                    </div>
+                  )}
+                  {compareOcrError && (
+                    <div className="rounded p-2" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
+                      {compareOcrError}
+                    </div>
+                  )}
+                  {compareOcrData && (
+                    <div className="grid gap-3 md:grid-cols-2">
+                      <div>
+                        <div className="mb-1 text-[10px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
+                          {t('compareOcrNative')}
+                        </div>
+                        <pre
+                          className="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg border p-2 font-mono text-[11px]"
+                          style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                        >
+                          {compareOcrData.native_text || t('noTextDetected')}
+                        </pre>
+                      </div>
+                      <div>
+                        <div className="mb-1 text-[10px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
+                          {t('compareOcrExtracted')}
+                        </div>
+                        <pre
+                          className="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg border p-2 font-mono text-[11px]"
+                          style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                        >
+                          {compareOcrData.ocr_text || t('noTextDetected')}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid gap-4 xl:grid-cols-2">
                 <div className="overflow-auto rounded-xl border p-2" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                   {canRenderPage && !previewRenderUnavailable ? (
-                    <ProtectedPageImage
-                      src={activeRenderUrl}
-                      alt={t('pageCardHeader', { num: clampedPreviewPage })}
-                      onUnavailable={() => setPreviewRenderUnavailable(true)}
-                      className={previewZoomed ? 'w-max max-w-none bg-white' : 'mx-auto max-h-[640px] w-full bg-white object-contain'}
-                    />
+                    <div className={previewZoomed ? '' : 'flex justify-center'}>
+                      <ProtectedPageImage
+                        src={activeRenderUrl}
+                        alt={t('pageCardHeader', { num: clampedPreviewPage })}
+                        highlightBbox={activeHighlightBbox}
+                        onUnavailable={() => setPreviewRenderUnavailable(true)}
+                        className={previewZoomed ? 'block w-max max-w-none bg-white' : 'block max-h-[640px] w-auto max-w-full bg-white'}
+                      />
+                    </div>
                   ) : (
                     <div className="flex min-h-56 flex-col items-center justify-center gap-2 p-6 text-center" style={{ color: 'var(--text-muted)' }}>
-                      <p>{t('selectDocEmptyHint')}</p>
+                      <p>{t('previewUnavailableHint')}</p>
                       <button
                         type="button"
                         onClick={() => void onOpenNative(detail.doc_id, 'archive')}
@@ -1278,10 +1733,31 @@ export function DocumentPreviewPane({
                 >
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b pb-2 text-xs" style={{ borderColor: 'var(--border)' }}>
                     <span className="font-semibold">{t('pageCardHeader', { num: p.page_num })}</span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {p.needs_vlm_ocr && (
                         <span className="rounded px-2 py-0.5 text-[11px] font-medium" style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}>
                           {t('vlmNeedsReviewBadge')}
+                        </span>
+                      )}
+                      {typeof p.ocr_quality_score === 'number' && (
+                        <span
+                          className="rounded px-2 py-0.5 text-[11px] font-medium"
+                          style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
+                        >
+                          {t('ocrQualityBadge', {
+                            score: Math.round(
+                              p.ocr_quality_score <= 1 ? p.ocr_quality_score * 100 : p.ocr_quality_score,
+                            ),
+                          })}
+                        </span>
+                      )}
+                      {p.ocr_loop_detected && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold"
+                          style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          {t('ocrLoopWarning')}
                         </span>
                       )}
                       {editingOcrPage !== p.page_num && (

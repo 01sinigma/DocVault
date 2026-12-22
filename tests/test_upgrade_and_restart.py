@@ -99,7 +99,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_embedder: LocalE
         get_model_manager().clear()
 
 
-def test_schema_v4_to_v5_migration_and_downgrade_guard(tmp_path: Path):
+def test_schema_v4_to_v6_migration_and_downgrade_guard(tmp_path: Path):
     cfg_path = tmp_path / "config.toml"
     shutil.copy2(REPO_ROOT / "config.default.toml", cfg_path)
     cfg = HarnessConfig.load(cfg_path)
@@ -193,14 +193,37 @@ def test_schema_v4_to_v5_migration_and_downgrade_guard(tmp_path: Path):
 
     db = HarnessDB(db_path, embedding_dim=384)
     with db._connect() as conn:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 5
-        page_sources = {r["doc_id"]: r["text_source"] for r in conn.execute("SELECT doc_id, text_source FROM pages").fetchall()}
-        assert page_sources == {"doc_a": "parser", "doc_b": "parser"}
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 6
+        page_rows = {
+            r["doc_id"]: dict(r)
+            for r in conn.execute(
+                "SELECT doc_id, text_source, ocr_quality_score, native_text, ocr_loop_detected FROM pages"
+            ).fetchall()
+        }
+        assert page_rows["doc_a"] == {
+            "doc_id": "doc_a",
+            "text_source": "parser",
+            "ocr_quality_score": -1.0,
+            "native_text": "",
+            "ocr_loop_detected": 0,
+        }
+        assert page_rows["doc_b"] == {
+            "doc_id": "doc_b",
+            "text_source": "parser",
+            "ocr_quality_score": -1.0,
+            "native_text": "",
+            "ocr_loop_detected": 0,
+        }
 
         docs = {
             r["doc_id"]: dict(r)
             for r in conn.execute(
-                "SELECT doc_id, parse_version, chunk_version, tag_version, embed_signature FROM documents"
+                """
+                SELECT doc_id, parse_version, chunk_version, tag_version, embed_signature,
+                       deleted_at, sections_json, exhibits_json, prompt_injection_risk,
+                       extraction_profile, searchable_pdf_applied
+                FROM documents
+                """
             ).fetchall()
         }
         assert docs["doc_a"] == {
@@ -209,6 +232,12 @@ def test_schema_v4_to_v5_migration_and_downgrade_guard(tmp_path: Path):
             "chunk_version": 1,
             "tag_version": 1,
             "embed_signature": "",
+            "deleted_at": "",
+            "sections_json": "[]",
+            "exhibits_json": "[]",
+            "prompt_injection_risk": "",
+            "extraction_profile": "",
+            "searchable_pdf_applied": 0,
         }
         assert docs["doc_b"] == {
             "doc_id": "doc_b",
@@ -216,17 +245,202 @@ def test_schema_v4_to_v5_migration_and_downgrade_guard(tmp_path: Path):
             "chunk_version": 0,
             "tag_version": 1,
             "embed_signature": "",
+            "deleted_at": "",
+            "sections_json": "[]",
+            "exhibits_json": "[]",
+            "prompt_injection_risk": "",
+            "extraction_profile": "",
+            "searchable_pdf_applied": 0,
         }
+        chunk_row = dict(
+            conn.execute("SELECT section_id, section_path, bbox_json FROM chunks WHERE doc_id = 'doc_a'").fetchone()
+        )
+        assert chunk_row == {"section_id": "", "section_path": "", "bbox_json": "[]"}
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "intake_log" in tables
 
     plan = compute_upgrade_plan(cfg, db, check_parsed_files=False)
-    assert plan["counts"]["missing_chunks"] == 1
-    assert plan["affected_doc_ids"]["missing_chunks"] == ["doc_b"]
+    # v1 migrated rows are stale relative to v2 pipeline versions (chunk_version 1 & 0 < CHUNK_PIPELINE_VERSION 2)
+    assert plan["counts"]["missing_chunks"] == 2
+    assert set(plan["affected_doc_ids"]["missing_chunks"]) == {"doc_a", "doc_b"}
+    assert set(plan["affected_doc_ids"]["stale_parse"]) == {"doc_a", "doc_b"}
+    assert set(plan["affected_doc_ids"]["stale_tags"]) == {"doc_a", "doc_b"}
 
     future_db = tmp_path / "future_v99.db"
     with sqlite3.connect(str(future_db)) as fconn:
         fconn.execute("PRAGMA user_version = 99;")
     with pytest.raises(RuntimeError, match="newer than DocVault"):
         HarnessDB(future_db, embedding_dim=384)
+
+
+def test_schema_v5_to_v6_migration_preserves_rows_locks_and_vlm_pages(tmp_path: Path):
+    cfg_path = tmp_path / "config.toml"
+    shutil.copy2(REPO_ROOT / "config.default.toml", cfg_path)
+    cfg = HarnessConfig.load(cfg_path)
+    cfg.ensure_directories()
+
+    db_path = tmp_path / "legacy_v5.db"
+    now = "2026-06-01T00:00:00+00:00"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE documents (
+                doc_id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                archive_path TEXT NOT NULL,
+                md_path TEXT NOT NULL,
+                json_path TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                summary TEXT DEFAULT '',
+                outline_json TEXT DEFAULT '[]',
+                page_count INTEGER DEFAULT 0,
+                parser_backend TEXT DEFAULT 'ocria-nano',
+                llm_profile TEXT DEFAULT 'external_agent',
+                quality_tier TEXT DEFAULT 'raw:no_llm',
+                quality_warning TEXT DEFAULT '',
+                status TEXT DEFAULT 'indexed',
+                parent_doc_id TEXT DEFAULT '',
+                superseded_by TEXT DEFAULT '',
+                is_active INTEGER DEFAULT 1,
+                privacy_level TEXT DEFAULT 'standard',
+                original_filename TEXT DEFAULT '',
+                original_path TEXT DEFAULT '',
+                doc_date TEXT DEFAULT '',
+                doc_date_source TEXT DEFAULT 'extracted',
+                visual_hash TEXT DEFAULT '',
+                doc_type TEXT DEFAULT 'document',
+                sender TEXT DEFAULT '',
+                recipient TEXT DEFAULT '',
+                subject TEXT DEFAULT '',
+                email_message_id TEXT DEFAULT '',
+                email_in_reply_to TEXT DEFAULT '',
+                analysis_status TEXT DEFAULT 'raw',
+                analysis_updated_at TEXT DEFAULT '',
+                locked_fields_json TEXT DEFAULT '[]',
+                centroid_blob BLOB,
+                recheck_requested INTEGER DEFAULT 0,
+                recheck_reason TEXT DEFAULT '',
+                parse_version INTEGER DEFAULT 1,
+                chunk_version INTEGER DEFAULT 1,
+                tag_version INTEGER DEFAULT 1,
+                embed_signature TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+                page_num INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                blocks_json TEXT DEFAULT '[]',
+                embedding_blob BLOB,
+                needs_vlm_ocr INTEGER DEFAULT 0,
+                screenshot_path TEXT DEFAULT '',
+                text_source TEXT DEFAULT 'parser',
+                UNIQUE(doc_id, page_num)
+            );
+            CREATE TABLE chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+                page_num INTEGER NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                header TEXT DEFAULT '',
+                text TEXT NOT NULL,
+                parent_text TEXT NOT NULL,
+                embedding_blob BLOB,
+                UNIQUE(doc_id, page_num, chunk_idx)
+            );
+            CREATE TABLE notebooks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                doc_id TEXT DEFAULT '',
+                doc_ids_json TEXT DEFAULT '[]',
+                topic TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO documents (
+                doc_id, filename, source_path, archive_path, md_path, json_path, topic,
+                summary, analysis_status, locked_fields_json, parse_version, chunk_version,
+                tag_version, created_at, updated_at
+            ) VALUES (
+                'doc_v5', 'locked_contract.pdf', 'locked_contract.pdf', 'data/archive/locked_contract.pdf',
+                'data/parsed/doc_v5.md', 'data/parsed/doc_v5.json', 'Contracts/Rent',
+                'Agent-verified lease summary', 'verified_agent', '["topic","summary"]',
+                1, 1, 1, ?, ?
+            )
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO pages (doc_id, page_num, text, text_source)
+            VALUES ('doc_v5', 1, 'VLM verified transcription text', 'vlm_agent')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO chunks (doc_id, page_num, chunk_idx, header, text, parent_text)
+            VALUES ('doc_v5', 1, 0, 'Clause 1', 'VLM verified transcription text', 'VLM verified transcription text')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO notebooks (title, content, doc_ids_json, topic, created_at, updated_at)
+            VALUES ('Lease Note', 'Existing notebook body', '["doc_v5"]', 'Contracts/Rent', ?, ?)
+            """,
+            (now, now),
+        )
+        conn.execute("PRAGMA user_version = 5;")
+        conn.commit()
+
+    db = HarnessDB(db_path, embedding_dim=384)
+    with db._connect() as conn:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 6
+        doc = dict(conn.execute("SELECT * FROM documents WHERE doc_id = 'doc_v5'").fetchone())
+        assert doc["topic"] == "Contracts/Rent"
+        assert doc["summary"] == "Agent-verified lease summary"
+        assert doc["analysis_status"] == "verified_agent"
+        assert json.loads(doc["locked_fields_json"]) == ["topic", "summary"]
+        assert doc["deleted_at"] == ""
+        assert doc["sections_json"] == "[]"
+        assert doc["exhibits_json"] == "[]"
+        assert doc["prompt_injection_risk"] == ""
+        assert doc["extraction_profile"] == ""
+        assert doc["searchable_pdf_applied"] == 0
+
+        page = dict(conn.execute("SELECT * FROM pages WHERE doc_id = 'doc_v5' AND page_num = 1").fetchone())
+        assert page["text"] == "VLM verified transcription text"
+        assert page["text_source"] == "vlm_agent"
+        assert page["ocr_quality_score"] == -1.0
+        assert page["native_text"] == ""
+        assert page["ocr_loop_detected"] == 0
+
+        chunk = dict(conn.execute("SELECT * FROM chunks WHERE doc_id = 'doc_v5'").fetchone())
+        assert chunk["section_id"] == ""
+        assert chunk["section_path"] == ""
+        assert chunk["bbox_json"] == "[]"
+
+        nb = dict(conn.execute("SELECT * FROM notebooks WHERE title = 'Lease Note'").fetchone())
+        assert nb["content"] == "Existing notebook body"
+        assert nb["kind"] == "note"
+        assert nb["entity_key"] == ""
+        assert nb["source_doc_ids_json"] == "[]"
+        assert nb["source_hash"] == ""
+
+        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert {
+            "idx_docs_deleted",
+            "idx_watched_sync_doc_id",
+            "idx_notebooks_kind",
+            "idx_intake_log_created",
+        } <= indexes
 
 
 def test_non_destructive_missing_only_upgrade_preserves_user_and_vlm_data(env):
@@ -587,7 +801,7 @@ def test_per_format_parser_versioning_targets_only_affected_extension(
     doc_txt = ingest_file(f_txt, env.cfg, env.db, env.parser, env.embedder)["doc_id"]
     doc_md = ingest_file(f_md, env.cfg, env.db, env.parser, env.embedder)["doc_id"]
 
-    monkeypatch.setitem(src.parser.PARSE_FORMAT_VERSIONS, ".txt", 2)
+    monkeypatch.setitem(src.parser.PARSE_FORMAT_VERSIONS, ".txt", PARSE_PIPELINE_VERSION + 1)
 
     plan = compute_upgrade_plan(env.cfg, env.db)
     assert plan["counts"]["stale_parse"] == 1
@@ -605,8 +819,8 @@ def test_per_format_parser_versioning_targets_only_affected_extension(
                 (doc_txt, doc_md),
             ).fetchall()
         }
-    assert parse_versions[doc_txt] == 2
-    assert parse_versions[doc_md] == 1
+    assert parse_versions[doc_txt] == PARSE_PIPELINE_VERSION + 1
+    assert parse_versions[doc_md] == PARSE_PIPELINE_VERSION
     assert res["plan_after"]["needs_upgrade"] is False
     assert res["plan_after"]["stale_parse_by_format"] == {}
 

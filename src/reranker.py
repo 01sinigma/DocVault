@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import logging
 import threading
 from pathlib import Path
 from typing import Any
@@ -17,9 +16,9 @@ from .hardware import (
     provider_head,
     verify_fastembed_provider,
 )
+from .logging_utils import log_stage
 from .model_lifecycle import TTLLazyModel
 
-_LOGGER = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -42,11 +41,13 @@ class LocalReranker:
         batch_size: int = 16,
         concurrency: int = 1,
         gpu_oom_fallback: bool = True,
+        logs_dir: Path | None = None,
     ) -> None:
         self.enabled = enabled
         self.backend = (backend or "fastembed").strip().lower()
         self.model_name = model_name
         self.cache_dir = cache_dir
+        self.logs_dir = logs_dir
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.llama_url = llama_url
@@ -319,7 +320,13 @@ class LocalReranker:
             else:
                 scores = self._score_fastembed(query, docs)
         except Exception as exc:
-            _LOGGER.warning("Reranker (%s) failed, falling back to RRF order: %s", self.backend, exc)
+            log_stage(
+                self.logs_dir,
+                "reranker",
+                "rerank",
+                "fallback",
+                details={"backend": self.backend, "reason_code": type(exc).__name__, "candidates": len(candidates)},
+            )
             return candidates[:top_k], False
 
         scored: list[dict[str, Any]] = []

@@ -23,7 +23,7 @@ from .ingest import (
     list_quarantine_files,
     retry_quarantine_file,
 )
-from .logging_utils import log_event
+from .logging_utils import log_event, log_stage
 from .parser import (
     CHUNK_PIPELINE_VERSION,
     PARSE_FORMAT_VERSIONS,
@@ -285,41 +285,47 @@ def _merge_protected_pages(
         seen_page_nums.add(p_num)
         if p_num in protected:
             prot = protected[p_num]
-            merged_pages.append(
-                {
-                    "page_num": p_num,
-                    "text": str(prot.get("text") or ""),
-                    "text_source": str(prot.get("text_source") or "vlm_agent"),
-                    "needs_vlm_ocr": bool(prot.get("needs_vlm_ocr", False)),
-                    "screenshot_path": str(prot.get("screenshot_path") or ""),
-                    "blocks": list(prot.get("blocks") or []),
-                }
-            )
+            item: dict[str, Any] = {
+                "page_num": p_num,
+                "text": str(prot.get("text") or ""),
+                "text_source": str(prot.get("text_source") or "vlm_agent"),
+                "needs_vlm_ocr": bool(prot.get("needs_vlm_ocr", False)),
+                "screenshot_path": str(prot.get("screenshot_path") or ""),
+                "blocks": list(prot.get("blocks") or []),
+            }
+            for meta_key in ("ocr_quality_score", "native_text", "ocr_loop_detected"):
+                if meta_key in prot:
+                    item[meta_key] = prot[meta_key]
+            merged_pages.append(item)
             preserved_count += 1
         else:
-            merged_pages.append(
-                {
-                    "page_num": p_num,
-                    "text": str(p.get("text") or ""),
-                    "text_source": str(p.get("text_source") or "parser"),
-                    "needs_vlm_ocr": bool(p.get("needs_vlm_ocr", False)),
-                    "screenshot_path": str(p.get("screenshot_path") or ""),
-                    "blocks": list(p.get("blocks") or []),
-                }
-            )
+            item = {
+                "page_num": p_num,
+                "text": str(p.get("text") or ""),
+                "text_source": str(p.get("text_source") or "parser"),
+                "needs_vlm_ocr": bool(p.get("needs_vlm_ocr", False)),
+                "screenshot_path": str(p.get("screenshot_path") or ""),
+                "blocks": list(p.get("blocks") or []),
+            }
+            for meta_key in ("ocr_quality_score", "native_text", "ocr_loop_detected"):
+                if meta_key in p:
+                    item[meta_key] = p[meta_key]
+            merged_pages.append(item)
 
     for p_num, prot in protected.items():
         if p_num not in seen_page_nums:
-            merged_pages.append(
-                {
-                    "page_num": p_num,
-                    "text": str(prot.get("text") or ""),
-                    "text_source": str(prot.get("text_source") or "vlm_agent"),
-                    "needs_vlm_ocr": bool(prot.get("needs_vlm_ocr", False)),
-                    "screenshot_path": str(prot.get("screenshot_path") or ""),
-                    "blocks": list(prot.get("blocks") or []),
-                }
-            )
+            item = {
+                "page_num": p_num,
+                "text": str(prot.get("text") or ""),
+                "text_source": str(prot.get("text_source") or "vlm_agent"),
+                "needs_vlm_ocr": bool(prot.get("needs_vlm_ocr", False)),
+                "screenshot_path": str(prot.get("screenshot_path") or ""),
+                "blocks": list(prot.get("blocks") or []),
+            }
+            for meta_key in ("ocr_quality_score", "native_text", "ocr_loop_detected"):
+                if meta_key in prot:
+                    item[meta_key] = prot[meta_key]
+            merged_pages.append(item)
             preserved_count += 1
 
     merged_pages.sort(key=lambda item: int(item["page_num"]))
@@ -846,6 +852,7 @@ def _run_archive_upgrade_locked(
                         if compute_chunks and merged_pages:
                             child_chunks = build_parent_child_chunks(
                                 merged_pages,
+                                sections=parsed.sections,
                                 filename=filename,
                                 doc_type=eff_doc_type,
                                 topic=topic,
@@ -912,6 +919,9 @@ def _run_archive_upgrade_locked(
                                 "chunk_vecs": chunk_vecs,
                                 "merged_outline": merged_outline,
                                 "eff_outline": eff_outline,
+                                "sections": list(parsed.sections or []),
+                                "exhibits": list(parsed.exhibits or []),
+                                "prompt_injection_risk": str(parsed.prompt_injection_risk or ""),
                                 "new_status": new_status,
                                 "truncated": bool(parsed.truncated),
                                 "chunks_ok": chunks_ok,
@@ -1125,17 +1135,39 @@ def _run_archive_upgrade_locked(
                                 update_centroid=True,
                             )
                             with db._connect() as conn:
-                                set_parts = ["page_count = ?", "status = ?"]
-                                params: list[Any] = [len(live_pages), reparse_payload["new_status"]]
+                                set_parts = ["page_count = ?", "status = ?", "exhibits_json = ?", "prompt_injection_risk = ?"]
+                                params: list[Any] = [
+                                    len(live_pages),
+                                    reparse_payload["new_status"],
+                                    json.dumps(reparse_payload.get("exhibits") or [], ensure_ascii=False),
+                                    str(reparse_payload.get("prompt_injection_risk") or ""),
+                                ]
                                 if "outline" not in live_locked:
                                     set_parts.append("outline_json = ?")
                                     params.append(json.dumps(live_merged_outline, ensure_ascii=False))
+                                    set_parts.append("sections_json = ?")
+                                    params.append(json.dumps(reparse_payload.get("sections") or [], ensure_ascii=False))
                                 if reparse_payload["clean_centroid"] is not None and not reembed_idx:
                                     set_parts.append("centroid_blob = ?")
                                     params.append(serialize_f32(reparse_payload["clean_centroid"]))
                                 params.append(doc_id)
                                 conn.execute(f"UPDATE documents SET {', '.join(set_parts)} WHERE doc_id = ?", params)
                                 conn.commit()
+                            log_stage(
+                                cfg.logs_dir,
+                                "upgrade",
+                                "reparse_commit",
+                                "ok",
+                                doc_id=doc_id,
+                                ext=reparse_payload["doc_ext"],
+                                details={
+                                    "pages": len(live_pages),
+                                    "kept_vlm": live_kept_vlm,
+                                    "sections": len(reparse_payload.get("sections") or []),
+                                    "exhibits": len(reparse_payload.get("exhibits") or []),
+                                    "prompt_injection_risk": reparse_payload.get("prompt_injection_risk") or "none",
+                                },
+                            )
                             if live_chunks_ok and reparse_payload["child_chunks"]:
                                 db.add_chunks(
                                     doc_id=doc_id,

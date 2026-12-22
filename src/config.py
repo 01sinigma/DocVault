@@ -553,7 +553,7 @@ class HarnessConfig:
 
     @property
     def semantic_link_threshold(self) -> float:
-        return float(self.raw.get("sorting", {}).get("semantic_link_threshold", 0.86))
+        return float(self.raw.get("sorting", {}).get("semantic_link_threshold", 0.93))
 
     @property
     def semantic_link_top_k(self) -> int:
@@ -609,6 +609,38 @@ class HarnessConfig:
     @property
     def ocr_backend(self) -> str:
         return str(self.raw.get("ocr", {}).get("backend", "ocria-nano"))
+
+    @property
+    def ocr_extract_tables(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("extract_tables", True))
+
+    @property
+    def ocr_extract_entities(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("extract_entities", True))
+
+    @property
+    def apple_vision_enabled(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("apple_vision_enabled", False))
+
+    @property
+    def windows_ocr_enabled(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("windows_ocr_enabled", False))
+
+    @property
+    def preserve_better_native_text(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("preserve_better_native_text", True))
+
+    @property
+    def detect_repetition_loops(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("detect_repetition_loops", True))
+
+    @property
+    def write_searchable_pdf_on_ocr(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("write_searchable_pdf_on_ocr", False))
+
+    @property
+    def extract_pdf_exhibits(self) -> bool:
+        return bool(self.raw.get("ocr", {}).get("extract_pdf_exhibits", True))
 
     @property
     def max_pages(self) -> int:
@@ -816,7 +848,62 @@ class HarnessConfig:
 
     @property
     def github_repo(self) -> str:
-        return str(self.raw.get("server", {}).get("github_repo", "") or "").strip()
+        raw_val = self.raw.get("server", {}).get("github_repo", "01sinigma/DocVault")
+        return str("" if raw_val is None else raw_val).strip()
+
+    @property
+    def mcp_http_enabled(self) -> bool:
+        return bool(self.raw.get("mcp", {}).get("http_enabled", True))
+
+    @property
+    def mcp_http_path(self) -> str:
+        raw_path = str(self.raw.get("mcp", {}).get("http_path", "/mcp") or "/mcp").strip()
+        return raw_path if raw_path.startswith("/") else f"/{raw_path}"
+
+    @property
+    def mcp_http_require_token(self) -> bool:
+        return bool(self.raw.get("mcp", {}).get("http_require_token", False))
+
+    @property
+    def mcp_http_token_env(self) -> str:
+        return str(self.raw.get("mcp", {}).get("http_token_env", "DOCVAULT_MCP_HTTP_TOKEN") or "DOCVAULT_MCP_HTTP_TOKEN").strip()
+
+    @property
+    def mcp_strict_taxonomy(self) -> bool:
+        return bool(self.raw.get("mcp", {}).get("strict_taxonomy", True))
+
+    @property
+    def trash_enabled(self) -> bool:
+        return bool(self.raw.get("trash", {}).get("enabled", True))
+
+    @property
+    def trash_retention_days(self) -> int:
+        try:
+            return max(1, int(self.raw.get("trash", {}).get("retention_days", 30)))
+        except Exception:
+            return 30
+
+    @property
+    def imap_enabled(self) -> bool:
+        return bool(self.raw.get("imap", {}).get("enabled", False))
+
+    @property
+    def imap_accounts(self) -> list[dict[str, Any]]:
+        raw_accts = self.raw.get("imap", {}).get("accounts", [])
+        if not isinstance(raw_accts, list):
+            return []
+        return [dict(item) for item in raw_accts if isinstance(item, dict)]
+
+    @property
+    def mobile_qr_upload_ttl_sec(self) -> int:
+        try:
+            return max(60, min(86400, int(self.raw.get("mobile", {}).get("qr_upload_ttl_sec", 600))))
+        except Exception:
+            return 600
+
+    @property
+    def logging_strict_privacy_redaction(self) -> bool:
+        return bool(self.raw.get("logging", {}).get("strict_privacy_redaction", True))
 
     @property
     def embedding_model_name(self) -> str:

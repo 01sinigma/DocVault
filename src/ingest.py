@@ -44,7 +44,8 @@ from .crypto_vault import (
 )
 from .db import HarnessDB
 from .embedder import LocalEmbedder
-from .logging_utils import log_event
+from .intake_channels import extract_reference_numbers, match_extraction_profile
+from .logging_utils import log_event, log_stage, opaque_file_ref
 from .parser import (
     CHUNK_PIPELINE_VERSION,
     SUPPORTED_EXTENSIONS,
@@ -226,16 +227,114 @@ def _safe_topic_folder(archive_dir: Path, topic: str, *, max_depth: int = 4) -> 
     return target
 
 
-def extract_best_doc_date_with_source(entities: list[dict[str, Any]], fallback_path: Path) -> tuple[str, str]:
-    """Extract normalized YYYY-MM-DD document date with provenance ('content' vs 'mtime_fallback')."""
+_BIRTHDATE_CUE_RE = re.compile(
+    r"(?i)\b(?:birthdate|birth_date|date\s+of\s+birth|dob|geboren|geburtsdatum)\b|дата\s+рождения",
+)
+_HEADER_DATE_CUE_RE = re.compile(
+    r"(?i)(?:\b(?:published|date|datum|issued|stand|issn|copyright)\b|\(c\)|дата)"
+)
+_HEADER_MONTH_NAMES: dict[str, int] = {
+    "january": 1, "jan": 1, "januar": 1, "январь": 1, "января": 1, "janvier": 1, "enero": 1,
+    "february": 2, "feb": 2, "februar": 2, "февраль": 2, "февраля": 2, "février": 2, "fevrier": 2, "febrero": 2,
+    "march": 3, "mar": 3, "märz": 3, "maerz": 3, "март": 3, "марта": 3, "mars": 3, "marzo": 3,
+    "april": 4, "apr": 4, "апрель": 4, "апреля": 4, "avril": 4, "abril": 4,
+    "may": 5, "mai": 5, "май": 5, "мая": 5, "mayo": 5,
+    "june": 6, "jun": 6, "juni": 6, "июнь": 6, "июня": 6, "juin": 6, "junio": 6,
+    "july": 7, "jul": 7, "juli": 7, "июль": 7, "июля": 7, "juillet": 7, "julio": 7,
+    "august": 8, "aug": 8, "август": 8, "августа": 8, "août": 8, "aout": 8, "agosto": 8,
+    "september": 9, "sep": 9, "sept": 9, "сентябрь": 9, "сентября": 9, "septembre": 9, "septiembre": 9,
+    "october": 10, "oct": 10, "oktober": 10, "октябрь": 10, "октября": 10, "octobre": 10, "octubre": 10,
+    "november": 11, "nov": 11, "ноябрь": 11, "ноября": 11, "novembre": 11, "noviembre": 11,
+    "december": 12, "dec": 12, "dezember": 12, "декабрь": 12, "декабря": 12, "décembre": 12, "decembre": 12, "diciembre": 12,
+}
+_HEADER_MONTH_YEAR_RE = re.compile(
+    r"(?i)\b("
+    + "|".join(sorted((re.escape(k) for k in _HEADER_MONTH_NAMES), key=len, reverse=True))
+    + r")\.?[ \t]+((?:19|20)\d{2})\b"
+)
+
+
+def _normalize_date_entity(ent: dict[str, Any]) -> str:
+    norm = str(ent.get("normalized_value") or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm):
+        return norm
+    m = re.match(r"^(\d{2})[./-](\d{2})[./-](\d{4})$", str(ent.get("value") or "").strip())
+    if m:
+        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    return ""
+
+
+def _is_birthdate_entity(ent: dict[str, Any], text_lines: list[str]) -> bool:
+    ctx = str(ent.get("context") or ent.get("snippet") or "")
+    if ctx and _BIRTHDATE_CUE_RE.search(ctx):
+        return True
+    raw_val = str(ent.get("value") or "").strip()
+    norm_val = str(ent.get("normalized_value") or "").strip()
+    probes = [p for p in (raw_val, norm_val) if len(p) >= 6]
+    if not probes or not text_lines:
+        return False
+    for line in text_lines:
+        if any(p in line for p in probes) and _BIRTHDATE_CUE_RE.search(line):
+            return True
+    return False
+
+
+def _extract_header_month_year(first_pages_text: str) -> str:
+    if not first_pages_text:
+        return ""
+    page1 = first_pages_text.split("\f", 1)[0][:1500]
+    if not _HEADER_DATE_CUE_RE.search(page1):
+        return ""
+    m = _HEADER_MONTH_YEAR_RE.search(page1)
+    if not m:
+        return ""
+    month = _HEADER_MONTH_NAMES.get(m.group(1).casefold())
+    year = int(m.group(2))
+    if month and 1900 <= year <= 2100:
+        return f"{year:04d}-{month:02d}-01"
+    return ""
+
+
+def extract_best_doc_date_with_source(
+    entities: list[dict[str, Any]],
+    fallback_path: Path,
+    *,
+    first_pages_text: str = "",
+) -> tuple[str, str]:
+    """Extract normalized YYYY-MM-DD document date preferring page-1 dates and headers over body/birth dates."""
+    text_lines = [ln for ln in first_pages_text.splitlines() if ln.strip()] if first_pages_text else []
+    candidates: list[tuple[int, str]] = []
     for ent in entities:
-        if ent.get("entity_type") == "date":
-            norm = str(ent.get("normalized_value") or "").strip()
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm):
-                return norm, "content"
-            m = re.match(r"^(\d{2})[./-](\d{2})[./-](\d{4})$", str(ent.get("value") or "").strip())
-            if m:
-                return f"{m.group(3)}-{m.group(2)}-{m.group(1)}", "content"
+        if ent.get("entity_type") != "date":
+            continue
+        norm = _normalize_date_entity(ent)
+        if not norm:
+            continue
+        if _is_birthdate_entity(ent, text_lines):
+            continue
+        pg = int(ent.get("page_num") or 1)
+        candidates.append((pg, norm))
+
+    # 1. Full date on page 1
+    for pg, norm in candidates:
+        if pg == 1:
+            return norm, "content"
+
+    # 2. Explicit Month Year in page-1 header window (e.g. RFC "Published: ... January 2025")
+    hdr_date = _extract_header_month_year(first_pages_text)
+    if hdr_date:
+        return hdr_date, "content"
+
+    # 3. Full date on pages 2-3
+    for pg, norm in candidates:
+        if 2 <= pg <= 3:
+            return norm, "content"
+
+    # 4. Earliest-page remaining full date
+    if candidates:
+        candidates.sort(key=lambda pair: pair[0])
+        return candidates[0][1], "content"
+
     try:
         ts = fallback_path.stat().st_mtime
         return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d"), "mtime_fallback"
@@ -887,6 +986,47 @@ def _cleanup_source_after_move(orig_path: Path, cfg: HarnessConfig, db: HarnessD
             pass
 
 
+def _record_intake_ledger(
+    cfg: HarnessConfig,
+    db: Any,
+    *,
+    channel: str,
+    status: str,
+    file_name: str,
+    ext: str = "",
+    doc_id: str = "",
+    reason_code: str = "",
+    details: dict[str, Any] | None = None,
+) -> None:
+    fref = opaque_file_ref(file_name)
+    fn = getattr(db, "record_intake_event", None)
+    ledger_status = "ok"
+    if callable(fn):
+        try:
+            fn(
+                channel,
+                status,
+                fref,
+                ext=ext,
+                doc_id=doc_id,
+                reason_code=reason_code,
+                details=details or {},
+            )
+        except Exception:
+            ledger_status = "fallback"
+    else:
+        ledger_status = "skipped"
+    log_stage(
+        cfg.logs_dir,
+        "ingest",
+        "intake_ledger",
+        ledger_status,
+        doc_id=doc_id,
+        ext=ext,
+        details={"channel": str(channel or "inbox"), "outcome": status, "reason_code": reason_code},
+    )
+
+
 def ingest_file(
     file_path: Path,
     cfg: HarnessConfig,
@@ -902,20 +1042,25 @@ def ingest_file(
     privacy_level: str = "standard",  # Deprecated no-op kept for signature compatibility
     defer_obsidian_export: bool = False,
     precomputed_sha256: str | None = None,
+    channel: str = "inbox",
     _recursion_depth: int = 0,
 ) -> dict[str, Any]:
     """Ingest a single file with parallel Stage-1 compute and serialized Stage-2 vault commit."""
     global _ACTIVE_INGEST_COUNT
     del privacy_level
+    eff_channel = str(channel or "inbox").strip() or "inbox"
+    ext = file_path.suffix.lower()
     if _recursion_depth > _MAX_RECURSION_DEPTH:
-        log_event(cfg.logs_dir, "ingest", "recursion_depth_exceeded", {"filename": file_path.name, "depth": _recursion_depth}, level="WARNING")
+        _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="max_recursion_depth")
         return {"status": "skipped", "reason": "max_recursion_depth", "path": str(file_path)}
     if not file_path.exists() or not file_path.is_file():
+        _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="not_found")
         return {"status": "skipped", "reason": "not_found", "path": str(file_path)}
     if file_path.is_symlink():
+        _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="symlink_blocked")
         return {"status": "blocked", "reason": "symlink_blocked", "path": str(file_path)}
-    ext = file_path.suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
+        _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="unsupported_ext")
         return {"status": "skipped", "reason": f"unsupported_ext:{ext}", "path": str(file_path)}
 
     with _INFLIGHT_COND:
@@ -926,9 +1071,10 @@ def ingest_file(
         try:
             fsize = file_path.stat().st_size
         except OSError as exc:
-            log_event(cfg.logs_dir, "ingest", "file_stat_failed", {"filename": file_path.name, "error": str(exc)}, level="WARNING")
+            _record_intake_ledger(cfg, db, channel=eff_channel, status="error", file_name=file_path.name, ext=ext, reason_code=type(exc).__name__)
             return {"status": "skipped", "reason": _safe_exc_summary(exc), "path": str(file_path)}
         if fsize == 0:
+            _record_intake_ledger(cfg, db, channel=eff_channel, status="error", file_name=file_path.name, ext=ext, reason_code="empty_file")
             with _INGEST_THREAD_LOCK:
                 res_q = _quarantine_file(file_path, cfg, db, "Пустой файл (0 байт)", move_from_inbox=move_from_inbox)
                 if move_from_inbox:
@@ -987,29 +1133,82 @@ def ingest_file(
                     with mark_archive_write(dup_dest):
                         shutil.move(str(file_path), str(dup_dest))
                     _cleanup_source_after_move(file_path, cfg, db=db)
-            log_event(cfg.logs_dir, "ingest", "duplicate_skipped", {"doc_id": doc_id[:12], "filename": file_path.name})
+            _record_intake_ledger(cfg, db, channel=eff_channel, status="duplicate", file_name=file_path.name, ext=ext, doc_id=doc_id, reason_code="duplicate_sha256")
             return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
 
         plan = get_compute_plan(cfg)
         guard = get_resource_guard()
         guard.wait_for_ram_headroom(plan.min_free_ram_mb)
 
-        log_event(
-            cfg.logs_dir,
-            "ingest",
-            "ingest_started",
-            {"doc_id": doc_id[:12], "filename": file_path.name, "ext": ext, "forced_topic": forced_topic or ""},
-        )
+        log_stage(cfg.logs_dir, "ingest", "parse", "ok", doc_id=doc_id, ext=ext, details={"phase": "start"})
+        t_parse = time.monotonic()
         try:
             with guard.large_file_gate(fsize, plan.large_file_mb, plan.large_file_concurrency):
                 parsed = parser.parse(file_path, password=password)
         except Exception as exc:
-            log_event(cfg.logs_dir, "ingest", "parse_failed", {"doc_id": doc_id[:12], "filename": file_path.name, "error": str(exc)}, level="WARNING")
+            parse_ms = round((time.monotonic() - t_parse) * 1000.0, 2)
+            log_stage(cfg.logs_dir, "ingest", "parse", "error", doc_id=doc_id, ext=ext, duration_ms=parse_ms, details={"reason_code": type(exc).__name__})
+            _record_intake_ledger(cfg, db, channel=eff_channel, status="error", file_name=file_path.name, ext=ext, doc_id=doc_id, reason_code=type(exc).__name__)
             with _INGEST_THREAD_LOCK:
                 res_q = _quarantine_file(file_path, cfg, db, _safe_exc_summary(exc), move_from_inbox=move_from_inbox)
                 if move_from_inbox:
                     _cleanup_source_after_move(file_path, cfg, db=db)
                 return res_q
+        parse_ms = round((time.monotonic() - t_parse) * 1000.0, 2)
+        log_stage(
+            cfg.logs_dir,
+            "ingest",
+            "parse",
+            "ok",
+            doc_id=doc_id,
+            ext=ext,
+            duration_ms=parse_ms,
+            details={"pages": parsed.page_count, "tables": len(parsed.tables), "entities": len(parsed.entities)},
+        )
+        ocr_scores = [float(p["ocr_quality_score"]) for p in parsed.pages if p.get("ocr_quality_score") is not None]
+        loop_pages = sum(1 for p in parsed.pages if p.get("ocr_loop_detected"))
+        if ocr_scores or loop_pages:
+            log_stage(
+                cfg.logs_dir,
+                "ingest",
+                "ocr_quality",
+                "fallback" if loop_pages else "ok",
+                doc_id=doc_id,
+                ext=ext,
+                details={
+                    "scored_pages": len(ocr_scores),
+                    "avg_score": round(sum(ocr_scores) / len(ocr_scores), 2) if ocr_scores else 0.0,
+                    "loop_pages": loop_pages,
+                },
+            )
+        log_stage(
+            cfg.logs_dir,
+            "ingest",
+            "section_tree",
+            "ok",
+            doc_id=doc_id,
+            ext=ext,
+            details={"sections": len(parsed.sections), "outline": len(parsed.outline)},
+        )
+        if ext == ".pdf":
+            log_stage(
+                cfg.logs_dir,
+                "ingest",
+                "exhibit_extract",
+                "ok" if cfg.extract_pdf_exhibits else "skipped",
+                doc_id=doc_id,
+                ext=ext,
+                details={"exhibits": len(parsed.exhibits)},
+            )
+        log_stage(
+            cfg.logs_dir,
+            "ingest",
+            "prompt_injection_scan",
+            "fallback" if parsed.prompt_injection_risk else "ok",
+            doc_id=doc_id,
+            ext=ext,
+            details={"risk": parsed.prompt_injection_risk or "none", "signals": len(parsed.prompt_injection_signals)},
+        )
 
         vault_pass = cfg.resolve_master_key() if cfg.encrypt_vault else ""
 
@@ -1131,7 +1330,11 @@ def ingest_file(
         if yaml_date:
             doc_date = yaml_date
         else:
-            doc_date, doc_date_source = extract_best_doc_date_with_source(parsed.entities, file_path)
+            doc_date, doc_date_source = extract_best_doc_date_with_source(
+                parsed.entities,
+                file_path,
+                first_pages_text="\f".join(page_texts[:3]),
+            )
 
         counterparty = parsed.sender or next(
             (e["value"] for e in parsed.entities if e.get("entity_type") in {"email", "inn", "iban"}),
@@ -1147,8 +1350,10 @@ def ingest_file(
         )
 
         # Compute embeddings in ONE unified ONNX call (page vecs + child chunks + clean text for semantic centroid)
+        t_chunk = time.monotonic()
         child_chunks = build_parent_child_chunks(
             parsed.pages,
+            sections=parsed.sections,
             filename=orig_name,
             doc_type=parsed.doc_type,
             topic=resolved_topic,
@@ -1158,6 +1363,24 @@ def ingest_file(
             max_chars=cfg.chunk_max_chars,
             overlap_chars=cfg.chunk_overlap_chars,
         )
+        log_stage(
+            cfg.logs_dir,
+            "ingest",
+            "section_chunk",
+            "ok",
+            doc_id=doc_id,
+            ext=ext,
+            duration_ms=(time.monotonic() - t_chunk) * 1000.0,
+            details={"chunks": len(child_chunks)},
+        )
+        extraction_profile = match_extraction_profile(
+            topic=resolved_topic,
+            doc_type=parsed.doc_type,
+            text="\n\n".join(page_texts[:5]),
+        )
+        all_refs: list[dict[str, Any]] = []
+        for p in parsed.pages:
+            all_refs.extend(extract_reference_numbers(str(p.get("text") or ""), int(p.get("page_num", 1) or 1)))
         clean_samples = [t[:2000] for t in page_texts[:5] if t.strip()]
         batch_texts = (
             [f"{chunk_header}\n{t}" for t in page_texts]
@@ -1204,6 +1427,7 @@ def ingest_file(
                         with mark_archive_write(dup_dest):
                             shutil.move(str(file_path), str(dup_dest))
                         _cleanup_source_after_move(file_path, cfg, db=db)
+                    _record_intake_ledger(cfg, db, channel=eff_channel, status="duplicate", file_name=file_path.name, ext=ext, doc_id=doc_id, reason_code="duplicate_sha256")
                     return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
 
                 resolved_topic = cfg.ensure_topic_registered(resolved_topic, sync_root_only=True)
@@ -1245,6 +1469,60 @@ def ingest_file(
                         _atomic_copy_to(file_path, archived_path)
                     created_archive = archived_path
                 final_filename = archived_path.name
+
+                searchable_pdf_applied = 0
+                if (
+                    cfg.write_searchable_pdf_on_ocr
+                    and ext == ".pdf"
+                    and any(
+                        p.get("ocr_quality_score", -1) >= 0 and not str(p.get("native_text") or "").strip()
+                        for p in parsed.pages
+                    )
+                ):
+                    t_pdfa = time.monotonic()
+                    try:
+                        from .scan_ops import write_searchable_pdf
+
+                        with mark_archive_write(archived_path):
+                            wb_res = write_searchable_pdf(archived_path, parsed.pages, archived_path)
+                        if wb_res.get("ok"):
+                            searchable_pdf_applied = 1
+                            log_stage(
+                                cfg.logs_dir,
+                                "ingest",
+                                "pdfa_writeback",
+                                "ok",
+                                doc_id=doc_id,
+                                ext=ext,
+                                duration_ms=(time.monotonic() - t_pdfa) * 1000.0,
+                                details={
+                                    "backend": str(wb_res.get("backend") or ""),
+                                    "pages_layered": int(wb_res.get("pages_layered") or 0),
+                                    "verified_chars": int(wb_res.get("verified_chars") or 0),
+                                },
+                            )
+                        else:
+                            log_stage(
+                                cfg.logs_dir,
+                                "ingest",
+                                "pdfa_writeback",
+                                "fallback",
+                                doc_id=doc_id,
+                                ext=ext,
+                                duration_ms=(time.monotonic() - t_pdfa) * 1000.0,
+                                details={"reason_code": "no_verified_chars"},
+                            )
+                    except Exception as exc:
+                        log_stage(
+                            cfg.logs_dir,
+                            "ingest",
+                            "pdfa_writeback",
+                            "fallback",
+                            doc_id=doc_id,
+                            ext=ext,
+                            duration_ms=(time.monotonic() - t_pdfa) * 1000.0,
+                            details={"reason_code": type(exc).__name__},
+                        )
 
                 cfg.parsed_dir.mkdir(parents=True, exist_ok=True)
                 md_path = cfg.parsed_dir / f"{doc_id}.md"
@@ -1299,6 +1577,11 @@ def ingest_file(
                             chunk_version=CHUNK_PIPELINE_VERSION if (child_chunks and chunk_embeddings) or not any(t.strip() for t in page_texts) else 0,
                             tag_version=TAG_RULES_VERSION,
                             embed_signature=cfg.embed_signature,
+                            sections=parsed.sections,
+                            exhibits=parsed.exhibits,
+                            prompt_injection_risk=parsed.prompt_injection_risk,
+                            extraction_profile=extraction_profile,
+                            searchable_pdf_applied=searchable_pdf_applied,
                         )
                         add_pages_kwargs: dict[str, Any] = {
                             "doc_id": doc_id,
@@ -1334,6 +1617,19 @@ def ingest_file(
                                     base_entities=ents_by_page.get(p_num, []),
                                 )
                             )
+                        for ref in all_refs:
+                            dynamic_tags.append(
+                                {
+                                    "page_num": int(ref.get("page_num", 1) or 1),
+                                    "table_idx": 0,
+                                    "row_idx": 0,
+                                    "tag_type": str(ref.get("ref_type") or "ref_no"),
+                                    "value": str(ref.get("value") or ""),
+                                    "normalized_value": str(ref.get("normalized_value") or ""),
+                                    "source": "ref_extractor",
+                                    "confidence": 0.95,
+                                }
+                            )
                         tag_sync = db.sync_extracted_tags(doc_id, dynamic_tags)
                         new_relations += tag_sync["new_relations"]
 
@@ -1363,6 +1659,22 @@ def ingest_file(
                                 pass
 
                         new_relations += db.link_wikilinks(doc_id, parsed.wikilinks)
+                        ref_rels = 0
+                        if all_refs and hasattr(db, "link_exact_reference_relations"):
+                            try:
+                                ref_rels = int(db.link_exact_reference_relations(doc_id, all_refs) or 0)
+                                new_relations += ref_rels
+                            except Exception:
+                                ref_rels = 0
+                        log_stage(
+                            cfg.logs_dir,
+                            "ingest",
+                            "ref_link",
+                            "ok" if all_refs else "skipped",
+                            doc_id=doc_id,
+                            ext=ext,
+                            details={"refs_found": len(all_refs), "relations_added": ref_rels},
+                        )
                         new_relations += db.link_email_threads(
                             doc_id,
                             message_id=email_msg_id,
@@ -1465,15 +1777,25 @@ def ingest_file(
                     orig_inbox_path.unlink(missing_ok=True)
                     _cleanup_source_after_move(orig_inbox_path, cfg, db=db)
 
-            log_event(
+            _record_intake_ledger(
+                cfg,
+                db,
+                channel=eff_channel,
+                status="ingested",
+                file_name=orig_name,
+                ext=ext,
+                doc_id=doc_id,
+                details={"pages": parsed.page_count, "chunks": len(child_chunks), "vlm_pages": vlm_pages},
+            )
+            log_stage(
                 cfg.logs_dir,
                 "ingest",
-                "ingest_completed",
-                {
-                    "doc_id": doc_id[:12],
-                    "filename": final_filename,
-                    "topic": resolved_topic,
-                    "topic_source": topic_source,
+                "commit",
+                "ok",
+                doc_id=doc_id,
+                ext=ext,
+                duration_ms=duration_ms,
+                details={
                     "pages": parsed.page_count,
                     "truncated": parsed.truncated,
                     "tables": len(parsed.tables),
@@ -1481,7 +1803,7 @@ def ingest_file(
                     "tags_added": tag_sync["added"],
                     "new_relations": new_relations,
                     "needs_vlm_pages": vlm_pages,
-                    "duration_ms": duration_ms,
+                    "searchable_pdf_applied": searchable_pdf_applied,
                 },
             )
 
@@ -1513,6 +1835,7 @@ def ingest_file(
                                 parent_doc_id=doc_id,
                                 forced_topic=resolved_topic,
                                 defer_obsidian_export=True,
+                                channel="email_attachment",
                                 _recursion_depth=_recursion_depth + 1,
                             )
                         )

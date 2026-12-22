@@ -531,6 +531,7 @@ def test_rules_mcp_configs_and_tool_inventory(env):
         "batch_get_passports",
         "batch_update_document_analysis",
         "compare_documents",
+        "context_pack",
         "export_obsidian_vault",
         "find_by_date",
         "find_exact",
@@ -540,26 +541,34 @@ def test_rules_mcp_configs_and_tool_inventory(env):
         "get_document_tables",
         "get_graph_context",
         "get_harness_status",
+        "get_intake_log",
         "get_page_image",
         "get_review_queue",
         "get_upgrade_plan",
         "ingest_file_now",
+        "lint_archive",
         "list_documents",
         "list_quarantine",
+        "manage_dossiers",
         "manage_events",
         "manage_folders",
         "manage_memory",
         "manage_notebooks",
         "manage_todos",
+        "manage_trash",
         "mark_document_superseded",
         "memory_save",
         "memory_search",
         "open_web_ui",
+        "plan_read",
+        "read_chunk",
+        "read_section",
         "request_recheck",
         "review_document_tags",
         "review_graph_relations",
         "run_archive_upgrade",
         "scan_inboxes_now",
+        "scan_pdf_operation",
         "search_documents",
         "update_document_analysis",
         "update_page_markdown",
@@ -567,13 +576,22 @@ def test_rules_mcp_configs_and_tool_inventory(env):
     assert tool_names == expected_tools
 
     resources = asyncio.run(mcp_server.mcp.list_resources())
-    assert {str(r.uri) for r in resources} == {"docvault://status", "docvault://folders"}
+    assert {str(r.uri) for r in resources} == {
+        "docvault://status",
+        "docvault://folders",
+        "docvault://intake-log",
+    }
 
     templates = asyncio.run(mcp_server.mcp.list_resource_templates())
     assert {str(t.uri_template) for t in templates} == {"docvault://doc/{doc_id}/passport"}
 
     prompts = asyncio.run(mcp_server.mcp.list_prompts())
-    assert {p.name for p in prompts} == {"triage_inbox", "audit_graph", "vlm_ocr_queue"}
+    assert {p.name for p in prompts} == {
+        "triage_inbox",
+        "audit_graph",
+        "vlm_ocr_queue",
+        "lint_and_compile_dossiers",
+    }
 
     out_dir = harness_setup.generate_mcp_configs(env.cfg)
     agy_cfg = json.loads((out_dir / "antigravity_mcp.json").read_text(encoding="utf-8"))
@@ -1110,7 +1128,7 @@ def test_multi_inbox_autosort_intl_tags_and_obsidian_export(env):
     log_file = env.cfg.logs_dir / "harness.log"
     assert log_file.is_file()
     log_text = log_file.read_text(encoding="utf-8")
-    assert "ingest_completed" in log_text and "obsidian_export_completed" in log_text
+    assert "stage:commit" in log_text and "obsidian_export_completed" in log_text
     r_logs = client.get("/api/logs", params={"file": "harness.log", "limit": 50})
     assert r_logs.status_code == 200 and len(r_logs.json()["lines"]) >= 3
     r_int = client.get("/api/integrity")
@@ -1793,11 +1811,11 @@ def test_migrations_multilayer_graph_todos_notebooks_downloads_and_legacy_docs(e
     import io
     import zipfile as _zf
 
-    # 1. Verify PRAGMA user_version == 5 & folders/todos/notebooks tables exist
+    # 1. Verify PRAGMA user_version == 6 & folders/todos/notebooks/intake_log tables exist
     with env.db._connect() as conn:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 5
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 6
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {"todo_items", "notebooks", "folders"} <= tables
+        assert {"todo_items", "notebooks", "folders", "intake_log"} <= tables
 
     # 2. Parse synthetic .odt + legacy .doc
     odt_path = env.tmp_path / "contract_partner.odt"
@@ -2371,6 +2389,7 @@ def test_bulk_actions_watched_folders_and_vault_reset(env):
         json={
             "doc_ids": [d2],
             "action": "delete",
+            "permanent": True,
             "delete_archive_files": True,
             "delete_original_files": False,
         },

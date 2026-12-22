@@ -10,12 +10,18 @@ import html
 import io
 import math
 import os
+import posixpath
 import re
+import subprocess
+import sys
+import tempfile
 import threading
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, is_dataclass
 from email import policy
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -26,14 +32,29 @@ except ImportError:  # pragma: no cover - Python <3.11 fallback
 
 import yaml
 
+from .doc_structure import (
+    _coerce_norm_bbox,
+    build_section_tree,
+    build_structured_chunks,
+    extract_pdf_exhibits,
+)
 from .hardware import get_resource_guard
+from .logging_utils import log_stage
 from .model_lifecycle import TTLLazyModel
+from .ocr_quality import (
+    choose_best_page_text,
+    detect_ocr_repetition_loop,
+    extract_pdf_native_text_and_blocks,
+    run_apple_vision_ocr,
+    text_quality_score,
+)
+from .security_guard import scan_prompt_injection
 
 _PDFIUM_LOCK = threading.Lock()
 
-PARSE_PIPELINE_VERSION = 1
-CHUNK_PIPELINE_VERSION = 1
-TAG_RULES_VERSION = 1
+PARSE_PIPELINE_VERSION = 2
+CHUNK_PIPELINE_VERSION = 2
+TAG_RULES_VERSION = 2
 
 
 def decode_text_bytes(raw: bytes) -> str:
@@ -104,12 +125,19 @@ SUPPORTED_EXTENSIONS = {
     ".tif",
     ".webp",
     ".bmp",
+    ".heic",
+    ".heif",
     ".txt",
     ".md",
     ".csv",
+    ".html",
+    ".htm",
+    ".epub",
     ".docx",
     ".doc",
     ".odt",
+    ".pptx",
+    ".odp",
     ".xlsx",
     ".xls",
     ".rtf",
@@ -133,7 +161,7 @@ def get_parse_version_for_ext(ext_or_name: str) -> int:
     return max(int(PARSE_PIPELINE_VERSION), int(PARSE_FORMAT_VERSIONS.get(ext, PARSE_PIPELINE_VERSION)))
 
 
-VISUAL_OCR_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp"}
+VISUAL_OCR_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp", ".heic", ".heif"}
 _MAX_SHEET_ROWS = 5000
 _MAX_SHEET_COLS = 100
 _MAX_EMAIL_ATTACHMENTS = 50
@@ -296,6 +324,10 @@ class ParsedDocument:
     wikilinks: list[str] = field(default_factory=list)
     yaml_meta: dict[str, Any] = field(default_factory=dict)
     quality_warning: str = ""
+    sections: list[dict[str, Any]] = field(default_factory=list)
+    exhibits: list[dict[str, Any]] = field(default_factory=list)
+    prompt_injection_risk: str = ""
+    prompt_injection_signals: list[str] = field(default_factory=list)
 
 
 _MOJIBAKE_RE = re.compile(r"(?:Ã[\x80-\xbf]|Ð[\x80-\xbf]|Ñ[\x80-\xbf]){2,}")
@@ -1509,6 +1541,8 @@ def extract_dynamic_tags_from_page_and_tables(
                         break
                 if table_added >= 100:
                     break
+            if table_added >= 100:
+                break
 
     return results
 
@@ -1621,6 +1655,129 @@ def _append_capped_email_attachment(
     return total_bytes + size
 
 
+class _CleanHTMLMarkdownParser(HTMLParser):
+    """Lightweight stdlib HTML -> Markdown converter stripping scripts, styles, nav, noscript, and svg."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "nav", "noscript", "svg"})
+    _HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4}
+    _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "header", "footer", "blockquote", "pre"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self._cur_heading_lvl = 0
+        self._in_li = False
+        self._in_table = False
+        self._in_cell = False
+        self._cur_row: list[str] = []
+        self._cur_cell: list[str] = []
+        self._table_rows: list[list[str]] = []
+        self._out: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        _ = attrs
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "br":
+            if self._in_cell:
+                self._cur_cell.append(" ")
+            else:
+                self._out.append("\n")
+        elif t in self._HEADING_TAGS:
+            self._cur_heading_lvl = self._HEADING_TAGS[t]
+            self._out.append(f"\n\n{'#' * self._cur_heading_lvl} ")
+        elif t == "li":
+            self._in_li = True
+            self._out.append("\n- ")
+        elif t == "table":
+            self._in_table = True
+            self._table_rows = []
+            self._cur_row = []
+        elif t == "tr" and self._in_table:
+            self._cur_row = []
+        elif t in {"th", "td"} and self._in_table:
+            self._in_cell = True
+            self._cur_cell = []
+        elif t in self._BLOCK_TAGS:
+            self._out.append("\n\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "title":
+            self._in_title = False
+        elif t in self._HEADING_TAGS:
+            self._cur_heading_lvl = 0
+            self._out.append("\n\n")
+        elif t == "li":
+            self._in_li = False
+            self._out.append("\n")
+        elif t in {"th", "td"} and self._in_table:
+            self._in_cell = False
+            cell_txt = " ".join("".join(self._cur_cell).split())
+            self._cur_row.append(cell_txt)
+            self._cur_cell = []
+        elif t == "tr" and self._in_table:
+            if any(c for c in self._cur_row):
+                self._table_rows.append(self._cur_row)
+            self._cur_row = []
+        elif t == "table" and self._in_table:
+            self._in_table = False
+            md_tbl = _rows_to_markdown_table(self._table_rows)
+            if md_tbl:
+                self._out.append(f"\n\n{md_tbl}\n\n")
+            self._table_rows = []
+        elif t in self._BLOCK_TAGS:
+            self._out.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self._title_parts.append(data)
+            return
+        if self._in_cell:
+            self._cur_cell.append(data)
+            return
+        self._out.append(data)
+
+    def get_result(self) -> tuple[str, str]:
+        title = " ".join("".join(self._title_parts).split()).strip()
+        raw = "".join(self._out)
+        lines: list[str] = []
+        blank_run = 0
+        for ln in raw.splitlines():
+            clean = " ".join(ln.split()) if not ln.lstrip().startswith("|") else ln.strip()
+            if not clean:
+                blank_run += 1
+                if blank_run <= 1 and lines:
+                    lines.append("")
+            else:
+                blank_run = 0
+                lines.append(clean)
+        return "\n".join(lines).strip(), title
+
+
+def _html_to_markdown(raw_html: str) -> tuple[str, str]:
+    conv = _CleanHTMLMarkdownParser()
+    conv.feed(raw_html or "")
+    conv.close()
+    return conv.get_result()
+
+
 class DocumentParser:
     """Local CPU document parser using LiteParse (OCRia-nano) plus native Office/EML parsers."""
 
@@ -1634,6 +1791,11 @@ class DocumentParser:
         num_workers: int | None = None,
         pool_size: int | None = None,
         parse_timeout: float | None = None,
+        apple_vision_enabled: bool = False,
+        preserve_better_native_text: bool = True,
+        detect_repetition_loops: bool = True,
+        extract_pdf_exhibits_enabled: bool = True,
+        logs_dir: Path | None = None,
     ) -> None:
         self.backend = backend
         self.cache_dir = cache_dir
@@ -1643,6 +1805,11 @@ class DocumentParser:
         self.pool_size = int(pool_size) if (pool_size is not None and int(pool_size) > 0) else None
         self._pool_supported: bool = self.pool_size is not None and self.pool_size >= 2
         self.parse_timeout = float(parse_timeout) if (parse_timeout is not None and float(parse_timeout) > 0) else None
+        self.apple_vision_enabled = bool(apple_vision_enabled)
+        self.preserve_better_native_text = bool(preserve_better_native_text)
+        self.detect_repetition_loops = bool(detect_repetition_loops)
+        self.extract_pdf_exhibits_enabled = bool(extract_pdf_exhibits_enabled)
+        self.logs_dir = logs_dir
         self._lazy_parser = TTLLazyModel(
             name=f"ocr:{backend}",
             loader=self._load_liteparse,
@@ -1650,14 +1817,18 @@ class DocumentParser:
             on_unload=lambda inst: inst.close() if hasattr(inst, "close") else None,
         )
 
+    def _effective_liteparse_backend(self) -> str:
+        return "ocria-nano" if str(self.backend or "").strip().lower() == "apple-vision" else self.backend
+
     def _load_liteparse(self) -> Any:
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
         from liteparse import LiteParse
 
+        lp_backend = self._effective_liteparse_backend()
         kwargs: dict[str, Any] = {
-            "ocr_backend": self.backend,
+            "ocr_backend": lp_backend,
             "ocr_enabled": True,
             "max_pages": self.max_pages,
             "output_format": "markdown",
@@ -1684,7 +1855,7 @@ class DocumentParser:
                 try:
                     return LiteParse(**kwargs)
                 except TypeError:
-                    return LiteParse(ocr_backend=self.backend)
+                    return LiteParse(ocr_backend=lp_backend)
 
     def unload(self) -> bool:
         return self._lazy_parser.unload_if_idle(force=True)
@@ -1875,8 +2046,50 @@ class DocumentParser:
             doc_type = "calendar"
             ics_md, parsed_events = self._parse_ics(file_path)
             chunks = self._split_text_pages(ics_md, chars_per_page=3500)
+            if len(chunks) > self.max_pages:
+                chunks = chunks[: self.max_pages]
+                truncated = True
             for idx, txt in enumerate(chunks, start=1):
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+
+        elif ext in {".html", ".htm"}:
+            doc_type = "webpage"
+            html_md, html_title = self._parse_html(file_path)
+            if html_title:
+                subject = html_title
+                yaml_meta["title"] = html_title
+            chunks = self._split_text_pages(html_md, chars_per_page=3500)
+            if len(chunks) > self.max_pages:
+                chunks = chunks[: self.max_pages]
+                truncated = True
+            for idx, txt in enumerate(chunks, start=1):
+                pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+
+        elif ext == ".epub":
+            doc_type = "ebook"
+            pages, truncated, epub_meta = self._parse_epub(file_path)
+            if epub_meta:
+                yaml_meta.update(epub_meta)
+                if epub_meta.get("title"):
+                    subject = str(epub_meta["title"])
+                if epub_meta.get("creator"):
+                    sender = str(epub_meta["creator"])
+
+        elif ext == ".pptx":
+            doc_type = "presentation"
+            pages, truncated = self._parse_pptx(file_path)
+            if truncated:
+                quality_warning = f"Презентация PPTX обрезана по лимиту ({self.max_pages} слайдов)."
+
+        elif ext == ".odp":
+            doc_type = "presentation"
+            pages, truncated = self._parse_odp(file_path)
+            if truncated:
+                quality_warning = f"Презентация ODP обрезана по лимиту ({self.max_pages} слайдов)."
+
+        elif ext in {".heic", ".heif"}:
+            doc_type = "image"
+            pages, quality_warning = self._parse_heic(file_path)
 
         elif ext == ".rtf":
             raw_text = self._parse_rtf(file_path)
@@ -1955,67 +2168,199 @@ class DocumentParser:
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
 
         else:
-            parallel_out: tuple[list[dict[str, Any]], bool] | None = None
-            if not password and ext == ".pdf":
-                parallel_out = self._parse_pdf_parallel_chunks(file_path)
-            if parallel_out is not None:
-                pages, truncated = parallel_out
-            else:
-                temp_pw_parser = None
+            use_vision = self.apple_vision_enabled or str(self.backend or "").strip().lower() == "apple-vision"
+            if ext != ".pdf" and ext in VISUAL_OCR_EXTENSIONS and use_vision:
                 try:
-                    if password:
-                        if self.cache_dir is not None:
-                            self.cache_dir.mkdir(parents=True, exist_ok=True)
-                            os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
-                        from liteparse import LiteParse
+                    vres = run_apple_vision_ocr(
+                        file_path.read_bytes(),
+                        cache_dir=self.cache_dir,
+                        logs_dir=self.logs_dir,
+                    )
+                    if vres.get("ok"):
+                        v_text = str(vres.get("text") or "")
+                        v_blocks = list(vres.get("blocks") or [])
+                        v_score = text_quality_score(v_text)
+                        v_loop, _ = detect_ocr_repetition_loop(v_text)
+                        pages = [
+                            {
+                                "page_num": 1,
+                                "text": v_text,
+                                "blocks": v_blocks,
+                                "native_text": "",
+                                "ocr_quality_score": v_score,
+                                "ocr_loop_detected": bool(v_loop),
+                                "needs_vlm_ocr": bool(v_loop)
+                                or _needs_vlm_ocr(v_text, True, self.min_chars_per_page, blocks=v_blocks),
+                            }
+                        ]
+                        if ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}:
+                            doc_type = "image"
+                except Exception:
+                    pages = []
 
-                        pw_kwargs: dict[str, Any] = {
-                            "ocr_backend": self.backend,
-                            "ocr_enabled": True,
-                            "max_pages": self.max_pages,
-                            "output_format": "markdown",
-                            "extract_blocks": True,
-                            "quiet": True,
-                            "password": password,
-                        }
-                        if self.num_workers is not None:
-                            pw_kwargs["num_workers"] = self.num_workers
-                        try:
-                            temp_pw_parser = LiteParse(**pw_kwargs)
-                        except TypeError:
-                            pw_kwargs.pop("num_workers", None)
-                            temp_pw_parser = LiteParse(**pw_kwargs)
-                        res = temp_pw_parser.parse(file_path)
-                    else:
-                        with self._lazy_parser.acquire() as parser:
-                            res = parser.parse(file_path)
-                except Exception as exc:
-                    if _is_parse_timeout_error(exc):
-                        get_resource_guard().record_parse_timeout()
-                        raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
-                    raise
-                finally:
-                    if temp_pw_parser is not None:
-                        if hasattr(temp_pw_parser, "close"):
+            if not pages:
+                parallel_out: tuple[list[dict[str, Any]], bool] | None = None
+                if not password and ext == ".pdf":
+                    parallel_out = self._parse_pdf_parallel_chunks(file_path)
+                if parallel_out is not None:
+                    pages, truncated = parallel_out
+                else:
+                    temp_pw_parser = None
+                    try:
+                        if password:
+                            if self.cache_dir is not None:
+                                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                                os.environ["LITEPARSE_MODEL_DIR"] = str(self.cache_dir)
+                            from liteparse import LiteParse
+
+                            pw_kwargs: dict[str, Any] = {
+                                "ocr_backend": self._effective_liteparse_backend(),
+                                "ocr_enabled": True,
+                                "max_pages": self.max_pages,
+                                "output_format": "markdown",
+                                "extract_blocks": True,
+                                "quiet": True,
+                                "password": password,
+                            }
+                            if self.num_workers is not None:
+                                pw_kwargs["num_workers"] = self.num_workers
                             try:
-                                temp_pw_parser.close()
-                            except Exception:
-                                pass
-                        del temp_pw_parser
-                raw_pages = getattr(res, "pages", None)
-                total_pages = int(getattr(res, "total_pages", 0) or 0)
-                if total_pages > self.max_pages:
-                    truncated = True
-                elif raw_pages is not None and len(raw_pages) > self.max_pages:
-                    truncated = True
-                elif raw_pages is None:
-                    full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
-                    split_pages = _PAGE_SPLIT_RE.split(full_text)
-                    if len(split_pages) == self.max_pages + 1 and not split_pages[-1].strip():
-                        split_pages = split_pages[:-1]
-                    if len(split_pages) > self.max_pages:
+                                temp_pw_parser = LiteParse(**pw_kwargs)
+                            except TypeError:
+                                pw_kwargs.pop("num_workers", None)
+                                temp_pw_parser = LiteParse(**pw_kwargs)
+                            res = temp_pw_parser.parse(file_path)
+                        else:
+                            with self._lazy_parser.acquire() as parser:
+                                res = parser.parse(file_path)
+                    except Exception as exc:
+                        if _is_parse_timeout_error(exc):
+                            get_resource_guard().record_parse_timeout()
+                            raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
+                        raise
+                    finally:
+                        if temp_pw_parser is not None:
+                            if hasattr(temp_pw_parser, "close"):
+                                try:
+                                    temp_pw_parser.close()
+                                except Exception:
+                                    pass
+                            del temp_pw_parser
+                    raw_pages = getattr(res, "pages", None)
+                    total_pages = int(getattr(res, "total_pages", 0) or 0)
+                    if total_pages > self.max_pages:
                         truncated = True
-                pages = self._extract_liteparse_pages(res, offset=0, is_visual=is_visual) or []
+                    elif raw_pages is not None and len(raw_pages) > self.max_pages:
+                        truncated = True
+                    elif raw_pages is None:
+                        full_text = str(getattr(res, "markdown", None) or getattr(res, "text", None) or "")
+                        split_pages = _PAGE_SPLIT_RE.split(full_text)
+                        if len(split_pages) == self.max_pages + 1 and not split_pages[-1].strip():
+                            split_pages = split_pages[:-1]
+                        if len(split_pages) > self.max_pages:
+                            truncated = True
+                    pages = self._extract_liteparse_pages(res, offset=0, is_visual=is_visual) or []
+
+                if ext != ".pdf" and ext in VISUAL_OCR_EXTENSIONS:
+                    doc_type = "image"
+                    for p in pages:
+                        p_txt = str(p.get("text") or "")
+                        p["native_text"] = ""
+                        p["ocr_quality_score"] = text_quality_score(p_txt)
+                        p_loop, _ = detect_ocr_repetition_loop(p_txt)
+                        p["ocr_loop_detected"] = bool(p_loop)
+                        if p_loop:
+                            p["needs_vlm_ocr"] = True
+
+            if ext == ".pdf" and pages:
+                p_nums = [int(p["page_num"]) for p in pages]
+                try:
+                    native_map = extract_pdf_native_text_and_blocks(
+                        file_path,
+                        p_nums,
+                        password=password or "",
+                        pdfium_lock=_PDFIUM_LOCK,
+                    )
+                except Exception:
+                    native_map = {}
+
+                vision_map: dict[int, dict[str, Any]] = {}
+                if use_vision:
+                    cand_pages = [
+                        int(p["page_num"])
+                        for p in pages
+                        if len(str((native_map.get(int(p["page_num"])) or {}).get("text") or "").strip())
+                        < self.min_chars_per_page
+                        or bool(p.get("needs_vlm_ocr"))
+                    ]
+                    if cand_pages:
+                        try:
+                            imgs_by_p, blank_map = render_pdf_pages_to_bytes(
+                                file_path,
+                                cand_pages,
+                                password=password or "",
+                            )
+                            for cp in cand_pages:
+                                if blank_map.get(cp) or cp not in imgs_by_p:
+                                    continue
+                                vr = run_apple_vision_ocr(
+                                    imgs_by_p[cp],
+                                    cache_dir=self.cache_dir,
+                                    logs_dir=self.logs_dir,
+                                )
+                                if vr.get("ok"):
+                                    vision_map[cp] = vr
+                        except Exception:
+                            vision_map = {}
+
+                for p in pages:
+                    p_num = int(p["page_num"])
+                    nat_entry = native_map.get(p_num) or {}
+                    nat_text = str(nat_entry.get("text") or "")
+                    nat_blocks = list(nat_entry.get("blocks") or [])
+                    ocr_text = str(p.get("text") or "")
+                    ocr_blocks = list(p.get("blocks") or [])
+                    if p_num in vision_map:
+                        ocr_text = str(vision_map[p_num].get("text") or "")
+                        ocr_blocks = list(vision_map[p_num].get("blocks") or [])
+                    best = choose_best_page_text(
+                        nat_text,
+                        ocr_text,
+                        preserve_better_native=self.preserve_better_native_text,
+                        detect_loops=self.detect_repetition_loops,
+                        min_chars=self.min_chars_per_page,
+                    )
+                    p["native_text"] = nat_text
+                    p["ocr_quality_score"] = best["quality_score"]
+                    p["ocr_loop_detected"] = bool(best["ocr_loop_detected"])
+                    if best["source"] in {"native_fallback_on_loop", "native_preferred"}:
+                        p["text"] = best["text"]
+                        if nat_blocks and (
+                            not ocr_blocks
+                            or not any(isinstance(b, dict) and float(b.get("font_size") or 0.0) > 0 for b in ocr_blocks)
+                        ):
+                            p["blocks"] = nat_blocks
+                    else:
+                        if p_num in vision_map:
+                            p["text"] = ocr_text
+                            p["blocks"] = ocr_blocks
+                        elif not ocr_blocks and nat_blocks and best["native_score"] >= 45.0:
+                            p["blocks"] = nat_blocks
+                    if best["needs_vlm_ocr_override"] is not None:
+                        p["needs_vlm_ocr"] = bool(best["needs_vlm_ocr_override"])
+                    pw = float(nat_entry.get("width") or 0.0)
+                    ph = float(nat_entry.get("height") or 0.0)
+                    if pw > 0.0 and ph > 0.0:
+                        p["page_width"] = pw
+                        p["page_height"] = ph
+                        norm_blocks: list[dict[str, Any]] = []
+                        for blk in p.get("blocks") or []:
+                            if isinstance(blk, dict) and blk.get("bbox") is not None:
+                                nbb = _coerce_norm_bbox(blk.get("bbox"), pw, ph)
+                                norm_blocks.append({**blk, "bbox": nbb} if nbb else blk)
+                            else:
+                                norm_blocks.append(blk)
+                        p["blocks"] = norm_blocks
 
         all_tables: list[dict[str, Any]] = []
         all_entities: list[dict[str, Any]] = []
@@ -2028,7 +2373,41 @@ class DocumentParser:
             all_entities.extend(extract_entities(p_text, p_num))
             md_parts.append(f"<!-- Page {p_num} -->\n{p_text}")
 
-        outline = _extract_outline(pages)
+        full_markdown = "\n\n".join(md_parts)
+        try:
+            sections, enhanced_outline = build_section_tree(
+                pages,
+                pdf_path=(file_path if ext == ".pdf" else None),
+                password=password or "",
+                pdfium_lock=_PDFIUM_LOCK,
+            )
+        except Exception:
+            sections, enhanced_outline = [], []
+        outline = enhanced_outline or _extract_outline(pages)
+
+        exhibits: list[dict[str, Any]] = []
+        if ext == ".pdf" and self.extract_pdf_exhibits_enabled:
+            try:
+                exhibits = extract_pdf_exhibits(
+                    file_path,
+                    max_pages=min(self.max_pages, 50),
+                    password=password or "",
+                    pdfium_lock=_PDFIUM_LOCK,
+                )
+            except Exception:
+                exhibits = []
+
+        pi_scan = scan_prompt_injection(full_markdown)
+        if pi_scan.get("risk"):
+            log_stage(
+                self.logs_dir,
+                "parser",
+                "prompt_injection_scan",
+                "fallback",
+                ext=ext,
+                details={"risk": pi_scan["risk"], "signal_count": len(pi_scan.get("signals") or [])},
+            )
+
         return ParsedDocument(
             filename=file_path.name,
             page_count=len(pages),
@@ -2036,7 +2415,7 @@ class DocumentParser:
             tables=all_tables,
             entities=all_entities,
             outline=outline,
-            full_markdown="\n\n".join(md_parts),
+            full_markdown=full_markdown,
             truncated=truncated,
             attachments=attachments,
             doc_type=doc_type,
@@ -2047,6 +2426,10 @@ class DocumentParser:
             wikilinks=wikilinks,
             yaml_meta=yaml_meta,
             quality_warning=quality_warning,
+            sections=sections,
+            exhibits=exhibits,
+            prompt_injection_risk=str(pi_scan.get("risk") or ""),
+            prompt_injection_signals=list(pi_scan.get("signals") or []),
         )
 
     @staticmethod
@@ -2065,6 +2448,420 @@ class DocumentParser:
             if any(row_vals):
                 rows.append(row_vals)
         return _rows_to_markdown_table(rows)
+
+    @staticmethod
+    def _parse_html(file_path: Path) -> tuple[str, str]:
+        raw_html = decode_text_bytes(file_path.read_bytes())
+        return _html_to_markdown(raw_html)
+
+    def _parse_heic(self, file_path: Path) -> tuple[list[dict[str, Any]], str]:
+        """Convert HEIC/HEIF to temp PNG (pillow_heif or macOS sips) and run Apple Vision or LiteParse."""
+        with tempfile.TemporaryDirectory(prefix="docvault_heic_") as td:
+            tmp_png = Path(td) / "converted.png"
+            converted = False
+            try:
+                import pillow_heif  # type: ignore[import-not-found]
+                from PIL import Image
+
+                pillow_heif.register_heif_opener()
+                with Image.open(file_path) as img:
+                    img.convert("RGB").save(tmp_png, format="PNG")
+                converted = tmp_png.is_file()
+            except Exception:
+                converted = False
+
+            if not converted and sys.platform == "darwin":
+                sips = Path("/usr/bin/sips")
+                if sips.is_file():
+                    proc = subprocess.run(
+                        [str(sips), "-s", "format", "png", str(file_path), "--out", str(tmp_png)],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    converted = proc.returncode == 0 and tmp_png.is_file()
+
+            if not converted:
+                raise RuntimeError("HEIC/HEIF conversion requires pillow_heif or macOS /usr/bin/sips")
+
+            use_vision = self.apple_vision_enabled or str(self.backend or "").strip().lower() == "apple-vision"
+            if use_vision:
+                vres = run_apple_vision_ocr(
+                    tmp_png.read_bytes(),
+                    cache_dir=self.cache_dir,
+                    logs_dir=self.logs_dir,
+                )
+                if vres.get("ok"):
+                    v_text = str(vres.get("text") or "")
+                    v_blocks = list(vres.get("blocks") or [])
+                    v_score = text_quality_score(v_text)
+                    v_loop, _ = detect_ocr_repetition_loop(v_text)
+                    return (
+                        [
+                            {
+                                "page_num": 1,
+                                "text": v_text,
+                                "blocks": v_blocks,
+                                "native_text": "",
+                                "ocr_quality_score": v_score,
+                                "ocr_loop_detected": bool(v_loop),
+                                "needs_vlm_ocr": bool(v_loop)
+                                or _needs_vlm_ocr(v_text, True, self.min_chars_per_page, blocks=v_blocks),
+                            }
+                        ],
+                        "",
+                    )
+
+            with self._lazy_parser.acquire() as parser:
+                res = parser.parse(tmp_png)
+            extracted = self._extract_liteparse_pages(res, offset=0, is_visual=True) or []
+            for p in extracted:
+                p_txt = str(p.get("text") or "")
+                p["native_text"] = ""
+                p["ocr_quality_score"] = text_quality_score(p_txt)
+                p_loop, _ = detect_ocr_repetition_loop(p_txt)
+                p["ocr_loop_detected"] = bool(p_loop)
+                if p_loop:
+                    p["needs_vlm_ocr"] = True
+            return extracted, ""
+
+    def _parse_pptx(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
+        """Parse OOXML PowerPoint (.pptx) slides, tables, and speaker notes via ZIP + lxml."""
+        from lxml import etree
+
+        _validate_ooxml_zip(file_path)
+        max_xml_bytes = 32 * 1024 * 1024
+        xml_parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True)
+
+        def _lt(tag: Any) -> str:
+            t = str(tag)
+            return t.split("}", 1)[1] if "}" in t else t
+
+        def _read_xml(zf: zipfile.ZipFile, name: str) -> Any | None:
+            try:
+                info = zf.getinfo(name)
+            except KeyError:
+                return None
+            if info.file_size > max_xml_bytes:
+                raise ValueError(f"PPTX XML entry exceeds 32 MB limit ({info.file_size} bytes)")
+            with zf.open(info, "r") as fh:
+                data = fh.read(max_xml_bytes + 1)
+            if len(data) > max_xml_bytes:
+                raise ValueError("PPTX XML entry exceeds 32 MB limit")
+            return etree.fromstring(data, parser=xml_parser)
+
+        slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+        pages: list[dict[str, Any]] = []
+        truncated = False
+        with zipfile.ZipFile(file_path, "r") as zf:
+            names = set(zf.namelist())
+            slides: list[tuple[int, str]] = []
+            for nm in names:
+                m = slide_re.match(nm)
+                if m:
+                    slides.append((int(m.group(1)), nm))
+            slides.sort(key=lambda item: item[0])
+            if len(slides) > self.max_pages:
+                slides = slides[: self.max_pages]
+                truncated = True
+
+            for out_idx, (slide_num, slide_name) in enumerate(slides, start=1):
+                root = _read_xml(zf, slide_name)
+                if root is None:
+                    continue
+                md_blocks: list[str] = []
+                for el in root.iter():
+                    lt = _lt(el.tag)
+                    if lt == "sp":
+                        is_title = False
+                        for ph in el.iter():
+                            if _lt(ph.tag) == "ph":
+                                ph_type = str(ph.attrib.get("type") or "").lower()
+                                if ph_type in {"title", "ctrtitle", "subtitle"}:
+                                    is_title = ph_type != "subtitle"
+                                break
+                        paras: list[str] = []
+                        for p_el in el.iter():
+                            if _lt(p_el.tag) == "p":
+                                p_txt = "".join(t.text or "" for t in p_el.iter() if _lt(t.tag) == "t").strip()
+                                if p_txt:
+                                    paras.append(p_txt)
+                        if paras:
+                            if is_title:
+                                md_blocks.append(f"# {paras[0]}")
+                                for rest in paras[1:]:
+                                    md_blocks.append(rest)
+                            else:
+                                for p_txt in paras:
+                                    md_blocks.append(p_txt)
+                    elif lt == "tbl":
+                        rows: list[list[str]] = []
+                        for tr in el:
+                            if _lt(tr.tag) != "tr":
+                                continue
+                            row_cells: list[str] = []
+                            for tc in tr:
+                                if _lt(tc.tag) != "tc":
+                                    continue
+                                cell_txt = " ".join(
+                                    "".join(t.text or "" for t in tc.iter() if _lt(t.tag) == "t").split()
+                                ).strip()
+                                row_cells.append(cell_txt)
+                            if any(row_cells):
+                                rows.append(row_cells)
+                        md_tbl = _rows_to_markdown_table(rows)
+                        if md_tbl:
+                            md_blocks.append(md_tbl)
+
+                notes_path = ""
+                rels_name = f"ppt/slides/_rels/slide{slide_num}.xml.rels"
+                if rels_name in names:
+                    rels_root = _read_xml(zf, rels_name)
+                    if rels_root is not None:
+                        for rel in rels_root.iter():
+                            if _lt(rel.tag) != "Relationship":
+                                continue
+                            r_type = str(rel.attrib.get("Type") or "")
+                            target = str(rel.attrib.get("Target") or "")
+                            if "notesSlide" in r_type and target:
+                                norm_t = posixpath.normpath(posixpath.join("ppt/slides", target))
+                                if norm_t.startswith("ppt/") and norm_t in names:
+                                    notes_path = norm_t
+                                    break
+                if not notes_path:
+                    cand = f"ppt/notesSlides/notesSlide{slide_num}.xml"
+                    if cand in names:
+                        notes_path = cand
+                if notes_path:
+                    n_root = _read_xml(zf, notes_path)
+                    if n_root is not None:
+                        note_paras: list[str] = []
+                        for sp in n_root.iter():
+                            if _lt(sp.tag) != "sp":
+                                continue
+                            skip_ph = False
+                            for ph in sp.iter():
+                                if _lt(ph.tag) == "ph" and str(ph.attrib.get("type") or "").lower() in {"sldnum", "hdr", "ftr", "dt"}:
+                                    skip_ph = True
+                                    break
+                            if skip_ph:
+                                continue
+                            for p_el in sp.iter():
+                                if _lt(p_el.tag) == "p":
+                                    nt = "".join(t.text or "" for t in p_el.iter() if _lt(t.tag) == "t").strip()
+                                    if nt:
+                                        note_paras.append(nt)
+                        if note_paras:
+                            md_blocks.append("### Notes\n" + "\n".join(note_paras))
+
+                pages.append(
+                    {
+                        "page_num": out_idx,
+                        "text": "\n\n".join(md_blocks).strip(),
+                        "blocks": [],
+                        "needs_vlm_ocr": False,
+                    }
+                )
+        return pages, truncated
+
+    def _parse_odp(self, file_path: Path) -> tuple[list[dict[str, Any]], bool]:
+        """Parse OpenDocument Presentation (.odp) slides, tables, and notes via ZIP + lxml."""
+        from lxml import etree
+
+        _validate_ooxml_zip(file_path)
+        max_xml_bytes = 32 * 1024 * 1024
+        max_col_repeat = 64
+        xml_parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True)
+
+        def _lt(tag: Any) -> str:
+            t = str(tag)
+            return t.split("}", 1)[1] if "}" in t else t
+
+        with zipfile.ZipFile(file_path, "r") as zf:
+            try:
+                info = zf.getinfo("content.xml")
+            except KeyError as exc:
+                raise ValueError(f"Invalid ODP archive (missing content.xml): {file_path.name}") from exc
+            if info.file_size > max_xml_bytes:
+                raise ValueError(f"ODP content.xml exceeds 32 MB limit ({info.file_size} bytes)")
+            with zf.open(info, "r") as fh:
+                data = fh.read(max_xml_bytes + 1)
+            if len(data) > max_xml_bytes:
+                raise ValueError("ODP content.xml exceeds 32 MB limit")
+            root = etree.fromstring(data, parser=xml_parser)
+
+        draw_pages = [el for el in root.iter() if _lt(el.tag) == "page"]
+        truncated = len(draw_pages) > self.max_pages
+        draw_pages = draw_pages[: self.max_pages]
+
+        def _collect_odp_node(node: Any, out: list[str]) -> None:
+            for child in node:
+                lt = _lt(child.tag)
+                if lt in {"frame", "text-box", "group"}:
+                    _collect_odp_node(child, out)
+                elif lt == "h":
+                    txt = " ".join("".join(child.itertext()).split()).strip()
+                    if txt:
+                        out.append(f"# {txt}")
+                elif lt == "p":
+                    txt = " ".join("".join(child.itertext()).split()).strip()
+                    if txt:
+                        out.append(txt)
+                elif lt == "list":
+                    for item in child:
+                        it_txt = " ".join("".join(item.itertext()).split()).strip()
+                        if it_txt:
+                            out.append(f"- {it_txt}")
+                elif lt == "table":
+                    rows: list[list[str]] = []
+                    for tr in child:
+                        if _lt(tr.tag) != "table-row":
+                            continue
+                        row_cells: list[str] = []
+                        for tc in tr:
+                            if _lt(tc.tag) != "table-cell":
+                                continue
+                            rep_raw = next(
+                                (v for k, v in tc.attrib.items() if _lt(k) == "number-columns-repeated"),
+                                "1",
+                            )
+                            try:
+                                rep = min(max_col_repeat, max(1, int(rep_raw)))
+                            except ValueError:
+                                rep = 1
+                            c_txt = " ".join("".join(tc.itertext()).split()).strip()
+                            row_cells.extend([c_txt] * rep)
+                        while row_cells and row_cells[-1] == "":
+                            row_cells.pop()
+                        if row_cells:
+                            rows.append(row_cells)
+                    md_tbl = _rows_to_markdown_table(rows)
+                    if md_tbl:
+                        out.append(md_tbl)
+                elif lt == "notes":
+                    n_blocks: list[str] = []
+                    _collect_odp_node(child, n_blocks)
+                    if n_blocks:
+                        out.append("### Notes\n" + "\n".join(n_blocks))
+
+        pages: list[dict[str, Any]] = []
+        for idx, dp in enumerate(draw_pages, start=1):
+            blocks: list[str] = []
+            _collect_odp_node(dp, blocks)
+            pages.append(
+                {
+                    "page_num": idx,
+                    "text": "\n\n".join(blocks).strip(),
+                    "blocks": [],
+                    "needs_vlm_ocr": False,
+                }
+            )
+        return pages, truncated
+
+    def _parse_epub(self, file_path: Path) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+        """Parse EPUB chapters in OPF spine order using stdlib zipfile + lxml + HTML-to-Markdown."""
+        from lxml import etree
+
+        _validate_ooxml_zip(file_path)
+        max_xml_bytes = 32 * 1024 * 1024
+        xml_parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True)
+
+        def _lt(tag: Any) -> str:
+            t = str(tag)
+            return t.split("}", 1)[1] if "}" in t else t
+
+        def _read_entry(zf: zipfile.ZipFile, name: str) -> bytes | None:
+            try:
+                info = zf.getinfo(name)
+            except KeyError:
+                return None
+            if info.file_size > max_xml_bytes:
+                raise ValueError(f"EPUB entry exceeds 32 MB limit ({info.file_size} bytes)")
+            with zf.open(info, "r") as fh:
+                data = fh.read(max_xml_bytes + 1)
+            if len(data) > max_xml_bytes:
+                raise ValueError("EPUB entry exceeds 32 MB limit")
+            return data
+
+        meta: dict[str, Any] = {}
+        pages: list[dict[str, Any]] = []
+        truncated = False
+        with zipfile.ZipFile(file_path, "r") as zf:
+            cont_bytes = _read_entry(zf, "META-INF/container.xml")
+            if not cont_bytes:
+                raise ValueError("Invalid EPUB archive (missing META-INF/container.xml)")
+            cont_root = etree.fromstring(cont_bytes, parser=xml_parser)
+            opf_path = ""
+            for el in cont_root.iter():
+                if _lt(el.tag) == "rootfile" and el.attrib.get("full-path"):
+                    opf_path = str(el.attrib["full-path"]).strip()
+                    break
+            if not opf_path:
+                raise ValueError("Invalid EPUB archive (missing OPF rootfile)")
+            opf_bytes = _read_entry(zf, opf_path)
+            if not opf_bytes:
+                raise ValueError("Invalid EPUB archive (missing OPF document)")
+            opf_root = etree.fromstring(opf_bytes, parser=xml_parser)
+            opf_dir = posixpath.dirname(opf_path)
+
+            manifest: dict[str, tuple[str, str]] = {}
+            spine_ids: list[str] = []
+            creators: list[str] = []
+            for el in opf_root.iter():
+                lt = _lt(el.tag)
+                if lt == "title" and not meta.get("title"):
+                    t_txt = " ".join("".join(el.itertext()).split()).strip()
+                    if t_txt:
+                        meta["title"] = t_txt
+                elif lt == "creator":
+                    c_txt = " ".join("".join(el.itertext()).split()).strip()
+                    if c_txt:
+                        creators.append(c_txt)
+                elif lt == "item":
+                    iid = str(el.attrib.get("id") or "").strip()
+                    href = str(el.attrib.get("href") or "").strip()
+                    mtype = str(el.attrib.get("media-type") or "").strip().lower()
+                    if iid and href:
+                        manifest[iid] = (href, mtype)
+                elif lt == "itemref":
+                    idref = str(el.attrib.get("idref") or "").strip()
+                    if idref:
+                        spine_ids.append(idref)
+            if creators:
+                meta["creator"] = ", ".join(creators[:5])
+
+            for idref in spine_ids:
+                entry = manifest.get(idref)
+                if not entry:
+                    continue
+                href, mtype = entry
+                if mtype and "html" not in mtype and "xml" not in mtype:
+                    continue
+                joined = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else posixpath.normpath(href)
+                if joined.startswith("../") or joined == ".." or joined.startswith("/"):
+                    continue
+                ch_bytes = _read_entry(zf, joined)
+                if not ch_bytes:
+                    continue
+                ch_md, _ch_title = _html_to_markdown(decode_text_bytes(ch_bytes))
+                if not ch_md.strip():
+                    continue
+                for ch_slice in self._split_text_pages(ch_md, chars_per_page=3500):
+                    if len(pages) >= self.max_pages:
+                        truncated = True
+                        break
+                    pages.append(
+                        {
+                            "page_num": len(pages) + 1,
+                            "text": ch_slice,
+                            "blocks": [],
+                            "needs_vlm_ocr": False,
+                        }
+                    )
+                if truncated:
+                    break
+        return pages, truncated, meta
 
     @classmethod
     def _parse_docx(cls, file_path: Path) -> str:
@@ -2873,6 +3670,7 @@ def build_chunk_header(
 def build_parent_child_chunks(
     pages: list[dict[str, Any]],
     *,
+    sections: list[dict[str, Any]] | None = None,
     filename: str,
     doc_type: str = "document",
     topic: str = "",
@@ -2882,65 +3680,16 @@ def build_parent_child_chunks(
     max_chars: int = 1400,
     overlap_chars: int = 200,
 ) -> list[dict[str, Any]]:
-    """Split pages into overlapping child chunks paired with full parent page context and header."""
-    header = build_chunk_header(
+    """Split pages into structure-aware chunks keeping tables intact and attaching section/bbox metadata."""
+    return build_structured_chunks(
+        pages,
+        sections=sections,
         filename=filename,
         doc_type=doc_type,
         topic=topic,
         doc_date=doc_date,
         counterparty=counterparty,
         subject=subject,
+        max_chars=max_chars,
+        overlap_chars=overlap_chars,
     )
-    chunks: list[dict[str, Any]] = []
-    step = max(200, int(max_chars) - max(0, int(overlap_chars)))
-    for p in pages:
-        p_num = int(p.get("page_num", 1))
-        raw_page = str(p.get("text") or "").strip()
-        if not raw_page:
-            chunks.append(
-                {
-                    "page_num": p_num,
-                    "chunk_idx": 1,
-                    "header": header,
-                    "text": "(пустая страница)",
-                    "parent_text": "(пустая страница)",
-                    "embed_text": f"{header}\n(пустая страница)",
-                }
-            )
-            continue
-        if len(raw_page) <= max_chars:
-            chunks.append(
-                {
-                    "page_num": p_num,
-                    "chunk_idx": 1,
-                    "header": header,
-                    "text": raw_page,
-                    "parent_text": raw_page[:4000],
-                    "embed_text": f"{header}\n{raw_page}",
-                }
-            )
-            continue
-        pos = 0
-        c_idx = 1
-        while pos < len(raw_page):
-            end_pos = min(len(raw_page), pos + max_chars)
-            slice_txt = raw_page[pos:end_pos].strip()
-            if slice_txt:
-                p_start = max(0, pos - 600)
-                p_end = min(len(raw_page), end_pos + 600)
-                parent_text = raw_page[p_start:p_end].strip()
-                chunks.append(
-                    {
-                        "page_num": p_num,
-                        "chunk_idx": c_idx,
-                        "header": header,
-                        "text": slice_txt,
-                        "parent_text": parent_text,
-                        "embed_text": f"{header}\n{slice_txt}",
-                    }
-                )
-                c_idx += 1
-            if end_pos >= len(raw_page):
-                break
-            pos += step
-    return chunks

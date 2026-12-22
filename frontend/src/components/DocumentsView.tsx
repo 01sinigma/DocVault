@@ -2,16 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Columns2,
+  Copy,
   FileArchive,
   FilePlus2,
   FolderPlus,
   Loader2,
+  QrCode,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { apiDownloadZip, apiGet, apiOpenNative, apiPatch, apiPost, apiRevealInOs } from '../api';
+import { apiDelete, apiDownloadZip, apiGet, apiOpenNative, apiPatch, apiPost, apiRevealInOs } from '../api';
 import { useI18n } from '../i18n';
 import type {
   DocDetail,
@@ -19,10 +22,12 @@ import type {
   DocItem,
   DocPage,
   FolderNode,
+  MobileUploadSession,
   QuarantineItem,
   StatusInfo,
   TagDefinition,
 } from '../types';
+import type { BBox } from '../utils/bbox';
 import { collectFileList, SUPPORTED_FORMAT_GROUPS, type RawUploadItem } from '../utils/upload';
 import { DocumentListRow } from './documents/DocumentListRow';
 import { DocumentPreviewPane, type DetailSubTab } from './documents/DocumentPreviewPane';
@@ -57,10 +62,11 @@ interface Props {
   supportedExtensions: string[];
   selectedDocId: string;
   focusPageNum: number;
-  initialInnerTab?: DocInnerTab;
+  focusBbox?: BBox | null;
+  initialInnerTab?: DocInnerTab | 'preview';
   activeFolderPath: string;
   onSelectFolder: (path: string) => void;
-  onSelectDoc: (docId: string, page?: number) => void;
+  onSelectDoc: (docId: string, page?: number, bbox?: BBox | null) => void;
   onOpenUpload: (initial?: RawUploadItem[]) => void;
   onRefresh: () => Promise<void>;
   notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
@@ -78,6 +84,7 @@ export function DocumentsView({
   supportedExtensions,
   selectedDocId,
   focusPageNum,
+  focusBbox = null,
   initialInnerTab = 'overview',
   activeFolderPath,
   onSelectFolder,
@@ -131,8 +138,23 @@ export function DocumentsView({
   const [bulkMoveModalOpen, setBulkMoveModalOpen] = useState(false);
   const [deleteModalIds, setDeleteModalIds] = useState<string[] | null>(null);
   const [deleteOriginals, setDeleteOriginals] = useState(false);
+  const [deletePermanent, setDeletePermanent] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
   const [quarantineBusy, setQuarantineBusy] = useState(false);
+
+  const [trashMode, setTrashMode] = useState(false);
+  const [trashItems, setTrashItems] = useState<DocItem[]>([]);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [trashSelectedIds, setTrashSelectedIds] = useState<string[]>([]);
+  const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
+  const [purgeOriginals, setPurgeOriginals] = useState(false);
+
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [qrSession, setQrSession] = useState<MobileUploadSession | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrTtlSec, setQrTtlSec] = useState(900);
+  const [qrNowMs, setQrNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 1024px)');
@@ -227,9 +249,129 @@ export function DocumentsView({
   }, [docs, activeFolderPath, hideSuperseded, needsVlmOnly, reviewFilter, searchQ, sortBy, topicLabel]);
 
   const effectiveDocId = useMemo(() => {
-    if (selectedDocId && docs.some((d) => d.doc_id === selectedDocId)) return selectedDocId;
+    if (selectedDocId) return selectedDocId;
     return filteredDocs[0]?.doc_id || docs[0]?.doc_id || '';
   }, [selectedDocId, docs, filteredDocs]);
+
+  async function loadTrash() {
+    setTrashLoading(true);
+    try {
+      const res = await apiGet<DocItem[] | { items: DocItem[] }>('/api/trash');
+      const items = Array.isArray(res) ? res : res?.items || [];
+      setTrashItems(items);
+      const valid = new Set(items.map((it) => it.doc_id));
+      setTrashSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setTrashLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (trashMode) {
+      void loadTrash();
+    }
+  }, [trashMode]);
+
+  useEffect(() => {
+    if (!qrModalOpen) return;
+    setQrNowMs(Date.now());
+    const id = globalThis.setInterval(() => setQrNowMs(Date.now()), 1000);
+    return () => globalThis.clearInterval(id);
+  }, [qrModalOpen]);
+
+  async function openQrModal() {
+    setQrModalOpen(true);
+    setQrLoading(true);
+    try {
+      const res = await apiGet<MobileUploadSession | { active?: boolean; session?: MobileUploadSession | null } | null>(
+        '/api/mobile-upload/session',
+      );
+      if (res && typeof res === 'object' && 'qr_svg' in res && res.qr_svg) {
+        setQrSession(res);
+      } else if (res && typeof res === 'object' && 'session' in res && res.session?.qr_svg) {
+        setQrSession(res.session);
+      } else {
+        setQrSession(null);
+      }
+    } catch {
+      setQrSession(null);
+    } finally {
+      setQrLoading(false);
+    }
+  }
+
+  async function handleCreateQrSession() {
+    if (qrLoading) return;
+    setQrLoading(true);
+    try {
+      const res = await apiPost<MobileUploadSession>('/api/mobile-upload/session', {
+        target_topic: activeFolderPath || undefined,
+        ttl_sec: qrTtlSec,
+      });
+      setQrSession(res?.qr_svg ? res : null);
+      setQrNowMs(Date.now());
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setQrLoading(false);
+    }
+  }
+
+  async function handleRevokeQrSession() {
+    if (qrLoading) return;
+    setQrLoading(true);
+    try {
+      await apiDelete('/api/mobile-upload/session');
+      setQrSession(null);
+      notify(t('mobileQrRevokedOk'), 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setQrLoading(false);
+    }
+  }
+
+  async function handleRestoreTrash(docIds: string[]) {
+    if (docIds.length === 0 || trashBusy) return;
+    setTrashBusy(true);
+    try {
+      const res = await apiPost<{ restored_count?: number; count?: number }>('/api/trash/restore', {
+        doc_ids: docIds,
+      });
+      const cnt = res.restored_count ?? res.count ?? docIds.length;
+      notify(t('trashRestoredOk', { count: cnt }), 'ok');
+      setTrashSelectedIds((prev) => prev.filter((id) => !docIds.includes(id)));
+      await loadTrash();
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
+  async function handlePurgeTrash() {
+    if (trashBusy) return;
+    setTrashBusy(true);
+    try {
+      const res = await apiPost<{ purged_count?: number; deleted_count?: number; count?: number }>('/api/trash/purge', {
+        delete_archive_files: true,
+        delete_original_files: purgeOriginals,
+      });
+      const cnt = res.purged_count ?? res.deleted_count ?? res.count ?? 0;
+      setPurgeConfirmOpen(false);
+      setPurgeOriginals(false);
+      notify(t('trashPurgedOk', { count: cnt }), 'ok');
+      await loadTrash();
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setTrashBusy(false);
+    }
+  }
 
   async function loadMarkdownOnDemand(docId: string) {
     if (!docId) return;
@@ -305,7 +447,9 @@ export function DocumentsView({
   }, [effectiveDocId]);
 
   useEffect(() => {
-    if (focusPageNum > 1) {
+    if (initialInnerTab === 'preview') {
+      setInnerTab('preview');
+    } else if (focusPageNum > 1) {
       setInnerTab('markdown');
     } else if (initialInnerTab) {
       setInnerTab(initialInnerTab);
@@ -505,22 +649,36 @@ export function DocumentsView({
     const idsToDelete = deleteModalIds;
     setBulkBusy(true);
     try {
-      const res = await apiPost<{ deleted_count: number }>('/api/documents/bulk-action', {
-        doc_ids: idsToDelete,
-        action: 'delete',
-        delete_archive_files: true,
-        delete_original_files: deleteOriginals,
-      });
+      const res = await apiPost<{ deleted_count?: number; trashed_count?: number; soft_deleted?: boolean }>(
+        '/api/documents/bulk-action',
+        {
+          doc_ids: idsToDelete,
+          action: 'delete',
+          delete_archive_files: true,
+          delete_original_files: deleteOriginals,
+          permanent: deletePermanent,
+        },
+      );
       const idSet = new Set(idsToDelete);
+      const wasPermanent = deletePermanent || (typeof res.deleted_count === 'number' && !res.trashed_count && !res.soft_deleted);
       setDeleteModalIds(null);
       setDeleteOriginals(false);
+      setDeletePermanent(false);
       setSelectedIds((prev) => prev.filter((id) => !idSet.has(id)));
       if (detail && idSet.has(detail.doc_id)) {
         setDetail(null);
         setShowDetailPane(false);
       }
-      notify(t('bulkDeletedOk', { count: res.deleted_count ?? 0 }), 'ok');
+      if (selectedDocId && idSet.has(selectedDocId)) {
+        onSelectDoc('', 1, null);
+      }
+      if (wasPermanent) {
+        notify(t('bulkDeletedOk', { count: res.deleted_count ?? idsToDelete.length }), 'ok');
+      } else {
+        notify(t('bulkMovedToTrashOk', { count: res.trashed_count ?? res.deleted_count ?? idsToDelete.length }), 'ok');
+      }
       await onRefresh();
+      if (trashMode) await loadTrash();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
@@ -532,6 +690,11 @@ export function DocumentsView({
   const showListPane = isDualSplitActive || !showDetailPane;
   const showPreviewPane = isDualSplitActive || showDetailPane;
   const gridColsClass = isDualSplitActive ? 'lg:grid-cols-[240px_360px_1fr]' : 'lg:grid-cols-[240px_1fr]';
+  const trashCount = status?.stats?.trashed_docs ?? status?.trash_count ?? trashItems.length;
+  const qrExpiresMs = qrSession?.expires_at ? Date.parse(qrSession.expires_at) : 0;
+  const qrRemainingSec = qrExpiresMs > 0 ? Math.max(0, Math.floor((qrExpiresMs - qrNowMs) / 1000)) : 0;
+  const qrExpired = Boolean(qrSession && qrExpiresMs > 0 && qrRemainingSec <= 0);
+  const qrCountdown = `${Math.floor(qrRemainingSec / 60)}:${String(qrRemainingSec % 60).padStart(2, '0')}`;
 
   return (
     <div className="space-y-4">
@@ -610,6 +773,15 @@ export function DocumentsView({
             >
               <FolderPlus className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
               {t('selectFolderBtn')}
+            </button>
+            <button
+              type="button"
+              onClick={() => void openQrModal()}
+              className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+            >
+              <QrCode className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+              {t('mobileQrBtn')}
             </button>
           </div>
         </div>
@@ -778,6 +950,28 @@ export function DocumentsView({
                     <FileArchive className="h-3 w-3" />
                     ZIP ({filteredDocs.length})
                   </button>
+                  <button
+                    type="button"
+                    aria-pressed={trashMode}
+                    onClick={() => setTrashMode((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium"
+                    style={{
+                      borderColor: trashMode ? 'var(--danger)' : 'var(--border)',
+                      background: trashMode ? 'var(--danger-bg)' : 'var(--surface-alt)',
+                      color: trashMode ? 'var(--danger)' : 'var(--text)',
+                    }}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>{t('trashBtn')}</span>
+                    {trashCount > 0 && (
+                      <span
+                        className="rounded-full px-1.5 text-[10px] font-bold"
+                        style={{ background: 'var(--surface)', color: 'var(--danger)' }}
+                      >
+                        {trashCount}
+                      </span>
+                    )}
+                  </button>
                 </div>
               </div>
 
@@ -882,6 +1076,94 @@ export function DocumentsView({
               )}
             </div>
 
+            {trashMode ? (
+              <div className="flex flex-1 flex-col">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-[11px]"
+                  style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                >
+                  <span className="font-semibold" style={{ color: 'var(--danger)' }}>
+                    {t('trashHeader', { count: trashItems.length })}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {trashSelectedIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={trashBusy}
+                        onClick={() => void handleRestoreTrash(trashSelectedIds)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-0.5 font-medium disabled:opacity-40"
+                        style={{ borderColor: 'var(--ok)', background: 'var(--ok-bg)', color: 'var(--ok)' }}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {t('trashRestoreBtn')} ({trashSelectedIds.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={trashBusy || trashItems.length === 0}
+                      onClick={() => {
+                        setPurgeOriginals(false);
+                        setPurgeConfirmOpen(true);
+                      }}
+                      className="rounded border px-2 py-0.5 font-medium disabled:opacity-40"
+                      style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--danger)' }}
+                    >
+                      {t('trashPurgeBtn')}
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-[620px] flex-1 divide-y overflow-auto" style={{ borderColor: 'var(--border)' }}>
+                  {trashLoading && (
+                    <div className="flex items-center justify-center p-6 text-xs" style={{ color: 'var(--text-muted)' }}>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" style={{ color: 'var(--accent)' }} />
+                      {t('loadingDocDetail')}
+                    </div>
+                  )}
+                  {!trashLoading &&
+                    trashItems.map((item) => {
+                      const checked = trashSelectedIds.includes(item.doc_id);
+                      return (
+                        <div key={item.doc_id} className="flex items-start gap-2 px-3 py-2.5 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setTrashSelectedIds((prev) =>
+                                prev.includes(item.doc_id)
+                                  ? prev.filter((x) => x !== item.doc_id)
+                                  : [...prev, item.doc_id],
+                              )
+                            }
+                            className="mt-0.5"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium">{item.filename}</div>
+                            <div className="mt-0.5 flex flex-wrap gap-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                              <span>{topicLabel(item.original_topic || item.topic)}</span>
+                              {item.deleted_at && <span>· {item.deleted_at.slice(0, 16).replace('T', ' ')}</span>}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={trashBusy}
+                            onClick={() => void handleRestoreTrash([item.doc_id])}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                            style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--ok)' }}
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            {t('trashRestoreBtn')}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  {!trashLoading && trashItems.length === 0 && (
+                    <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      {t('trashEmpty')}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
             <div className="max-h-[680px] flex-1 divide-y overflow-auto" style={{ borderColor: 'var(--border)' }}>
               {filteredDocs.map((d) => (
                 <DocumentListRow
@@ -891,7 +1173,7 @@ export function DocumentsView({
                   checked={selectedIds.includes(d.doc_id)}
                   topicDisplay={topicLabel(d.topic)}
                   onSelect={(docId) => {
-                    onSelectDoc(docId, 1);
+                    onSelectDoc(docId, 1, null);
                     setShowDetailPane(true);
                   }}
                   onToggleCheck={toggleDocSelected}
@@ -924,8 +1206,9 @@ export function DocumentsView({
                 </div>
               )}
             </div>
+            )}
 
-            {hasMoreDocs && onLoadMoreDocs && (
+            {!trashMode && hasMoreDocs && onLoadMoreDocs && (
               <div className="border-t p-2.5 text-center" style={{ borderColor: 'var(--border)' }}>
                 <button
                   type="button"
@@ -963,11 +1246,12 @@ export function DocumentsView({
             tagDefs={tagDefs}
             innerTab={innerTab}
             focusPageNum={focusPageNum}
+            focusBbox={focusBbox}
             showBackButton={!isDualSplitActive && showDetailPane}
             onBackToList={() => setShowDetailPane(false)}
             onChangeInnerTab={setInnerTab}
-            onSelectDoc={(docId, pg = 1) => {
-              onSelectDoc(docId, pg);
+            onSelectDoc={(docId, pg = 1, bbox = null) => {
+              onSelectDoc(docId, pg, bbox);
               setShowDetailPane(true);
             }}
             onOpenNative={handleOpenNative}
@@ -985,10 +1269,12 @@ export function DocumentsView({
             onRequestRecheck={handleRequestRecheck}
             onRequestDelete={(docId) => {
               setDeleteOriginals(false);
+              setDeletePermanent(false);
               setDeleteModalIds([docId]);
             }}
             onSavePageOcr={handleSavePageOcr}
             onReloadDetail={loadDetail}
+            onRefreshArchive={onRefresh}
             onEnsureMarkdownLoaded={(docId) => void loadMarkdownOnDemand(docId)}
             notify={notify}
           />
@@ -1144,6 +1430,14 @@ export function DocumentsView({
             <label className="flex cursor-pointer items-center gap-2 text-xs">
               <input
                 type="checkbox"
+                checked={deletePermanent}
+                onChange={(e) => setDeletePermanent(e.target.checked)}
+              />
+              {t('deletePermanentOption')}
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <input
+                type="checkbox"
                 checked={deleteOriginals}
                 onChange={(e) => setDeleteOriginals(e.target.checked)}
               />
@@ -1155,6 +1449,7 @@ export function DocumentsView({
                 onClick={() => {
                   setDeleteModalIds(null);
                   setDeleteOriginals(false);
+                  setDeletePermanent(false);
                 }}
                 className="rounded-lg border px-3 py-1.5"
                 style={{ borderColor: 'var(--border)' }}
@@ -1167,11 +1462,170 @@ export function DocumentsView({
                 className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
                 style={{ background: 'var(--danger)' }}
               >
-                {t('bulkDeleteConfirmBtn', { count: deleteModalIds.length })}
+                {deletePermanent
+                  ? t('bulkDeleteConfirmBtn', { count: deleteModalIds.length })
+                  : `${t('trashBtn')} (${deleteModalIds.length})`}
               </button>
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* Purge Expired Trash Confirmation Modal */}
+      <Modal
+        open={purgeConfirmOpen}
+        onClose={() => {
+          setPurgeConfirmOpen(false);
+          setPurgeOriginals(false);
+        }}
+        title={t('trashPurgeConfirmTitle')}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-3 p-4 text-xs sm:p-5">
+          <p className="leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            {t('trashPurgeConfirmDesc')}
+          </p>
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={purgeOriginals}
+              onChange={(e) => setPurgeOriginals(e.target.checked)}
+            />
+            {t('bulkDeleteIncludeOriginals')}
+          </label>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPurgeConfirmOpen(false);
+                setPurgeOriginals(false);
+              }}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            <button
+              type="button"
+              disabled={trashBusy}
+              onClick={() => void handlePurgeTrash()}
+              className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+              style={{ background: 'var(--danger)' }}
+            >
+              {t('trashPurgeBtn')}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Mobile LAN QR Upload Modal */}
+      <Modal
+        open={qrModalOpen}
+        onClose={() => setQrModalOpen(false)}
+        title={t('mobileQrTitle')}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4 p-4 text-xs sm:p-5">
+          <p className="leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            {t('mobileQrDesc')}
+          </p>
+
+          {qrLoading && (
+            <div className="flex items-center justify-center py-6" style={{ color: 'var(--text-muted)' }}>
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" style={{ color: 'var(--accent)' }} />
+              {t('loadingDocDetail')}
+            </div>
+          )}
+
+          {!qrLoading && qrSession && (
+            <div className="flex flex-col items-center gap-3">
+              <img
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSession.qr_svg)}`}
+                alt={t('mobileQrTitle')}
+                className="h-52 w-52 rounded-xl border bg-white p-2"
+                style={{ borderColor: 'var(--border)' }}
+              />
+              <div className="flex w-full items-center gap-1.5 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                <code className="min-w-0 flex-1 truncate text-[11px]">{qrSession.url}</code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(qrSession.url).then(
+                      () => notify(t('copiedToast', { label: 'URL' }), 'ok'),
+                      (err) => notify(err instanceof Error ? err.message : String(err), 'err'),
+                    );
+                  }}
+                  aria-label={t('copyBtn')}
+                  className="shrink-0 rounded p-1 hover:bg-black/10"
+                >
+                  <Copy className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                <span
+                  className="rounded px-2 py-0.5 font-medium"
+                  style={{
+                    background: qrExpired ? 'var(--danger-bg)' : 'var(--ok-bg)',
+                    color: qrExpired ? 'var(--danger)' : 'var(--ok)',
+                  }}
+                >
+                  {qrExpired ? t('mobileQrExpired') : t('mobileQrExpiresIn', { time: qrCountdown })}
+                </span>
+                {typeof qrSession.max_files === 'number' && qrSession.max_files > 0 && (
+                  <span className="rounded px-2 py-0.5" style={{ background: 'var(--surface-alt)' }}>
+                    {t('mobileQrUploadsCount', { used: qrSession.used_count ?? 0, max: qrSession.max_files })}
+                  </span>
+                )}
+              </div>
+              <div className="flex w-full justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void handleCreateQrSession()}
+                  className="rounded-lg border px-3 py-1.5 font-medium"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                >
+                  {t('mobileQrCreateBtn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRevokeQrSession()}
+                  className="rounded-lg px-3 py-1.5 font-medium text-white"
+                  style={{ background: 'var(--danger)' }}
+                >
+                  {t('mobileQrRevokeBtn')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!qrLoading && !qrSession && (
+            <div className="space-y-3">
+              <label className="flex items-center justify-between gap-2">
+                <span style={{ color: 'var(--text-muted)' }}>{t('mobileQrTtlLabel')}</span>
+                <select
+                  value={qrTtlSec}
+                  onChange={(e) => setQrTtlSec(Number(e.target.value))}
+                  className="rounded-md border px-2 py-1"
+                  style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+                >
+                  <option value={300}>5 min</option>
+                  <option value={900}>15 min</option>
+                  <option value={1800}>30 min</option>
+                  <option value={3600}>60 min</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleCreateQrSession()}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-4 py-2 font-medium text-white"
+                style={{ background: 'var(--accent-solid)' }}
+              >
+                <QrCode className="h-4 w-4" />
+                {t('mobileQrCreateBtn')}
+              </button>
+            </div>
+          )}
+        </div>
       </Modal>
     </div>
   );

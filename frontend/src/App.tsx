@@ -32,6 +32,7 @@ import {
   SUPPORTED_FORMAT_GROUPS,
   type RawUploadItem,
 } from './utils/upload';
+import { formatBboxParam, parseBbox, type BBox } from './utils/bbox';
 import type {
   DocInnerTab,
   DocItem,
@@ -81,20 +82,25 @@ function getInitialLocationState(): {
   tab: TabId;
   docId: string;
   pageNum: number;
-  innerTab: DocInnerTab;
+  innerTab: DocInnerTab | 'preview';
+  bbox: BBox | null;
 } {
   if (typeof window === 'undefined') {
-    return { tab: 'docs', docId: '', pageNum: 1, innerTab: 'overview' };
+    return { tab: 'docs', docId: '', pageNum: 1, innerTab: 'overview', bbox: null };
   }
   const params = new URLSearchParams(window.location.search);
   const docParam = params.get('doc') || '';
   const pageRaw = Number(params.get('page') || '1');
   const pageNum = !Number.isNaN(pageRaw) && pageRaw > 0 ? pageRaw : 1;
+  const bbox = parseBbox(params.get('bbox'));
+  const innerTab: DocInnerTab | 'preview' =
+    docParam && bbox ? 'preview' : docParam && pageNum > 1 ? 'markdown' : 'overview';
   return {
     tab: 'docs',
     docId: docParam,
     pageNum,
-    innerTab: docParam && pageNum > 1 ? 'markdown' : 'overview',
+    innerTab,
+    bbox,
   };
 }
 
@@ -134,7 +140,8 @@ export function App() {
 
   const [selectedDocId, setSelectedDocId] = useState<string>(initialLoc.docId);
   const [focusPageNum, setFocusPageNum] = useState<number>(initialLoc.pageNum);
-  const [docInitialTab, setDocInitialTab] = useState<DocInnerTab>(initialLoc.innerTab);
+  const [focusBbox, setFocusBbox] = useState<BBox | null>(initialLoc.bbox);
+  const [docInitialTab, setDocInitialTab] = useState<DocInnerTab | 'preview'>(initialLoc.innerTab);
   const [activeFolderPath, setActiveFolderPath] = useState<string>('');
 
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -188,6 +195,29 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('docvault_theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (selectedDocId) {
+      url.searchParams.set('doc', selectedDocId);
+      url.searchParams.set('page', String(Math.max(1, focusPageNum || 1)));
+      if (focusBbox) {
+        url.searchParams.set('bbox', formatBboxParam(focusBbox));
+      } else {
+        url.searchParams.delete('bbox');
+      }
+    } else {
+      url.searchParams.delete('doc');
+      url.searchParams.delete('page');
+      url.searchParams.delete('bbox');
+    }
+    const nextRel = `${url.pathname}${url.search}${url.hash}`;
+    const curRel = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextRel !== curRel) {
+      window.history.replaceState(null, '', nextRel);
+    }
+  }, [selectedDocId, focusPageNum, focusBbox]);
 
   const notify = useCallback((msg: string, kind: 'info' | 'ok' | 'err' = 'info') => {
     setToast({ msg, kind });
@@ -300,10 +330,11 @@ export function App() {
   );
 
   const handleOpenDoc = useCallback(
-    (docId: string, page = 1, targetInnerTab: DocInnerTab = page > 1 ? 'markdown' : 'overview') => {
+    (docId: string, page = 1, targetInnerTab: DocInnerTab | 'preview' = page > 1 ? 'markdown' : 'overview', bbox: BBox | null = null) => {
       setSelectedDocId(docId);
       setFocusPageNum(page);
-      setDocInitialTab(targetInnerTab);
+      setFocusBbox(bbox);
+      setDocInitialTab(bbox ? 'preview' : targetInnerTab);
       setTab('docs');
     },
     [],
@@ -359,6 +390,11 @@ export function App() {
         'quick_note',
         'archive_upgrade',
         'update_check',
+        'trash',
+        'imap_sync',
+        'mobile_upload',
+        'scan_op',
+        'dossier',
       ]);
       const forceDocs = docKinds.has(String(data.kind || ''));
       if (debounceRefreshRef.current !== null) {
@@ -921,13 +957,15 @@ export function App() {
               supportedExtensions={supportedExtensions}
               selectedDocId={selectedDocId}
               focusPageNum={focusPageNum}
+              focusBbox={focusBbox}
               initialInnerTab={docInitialTab}
               activeFolderPath={activeFolderPath}
               onSelectFolder={setActiveFolderPath}
-              onSelectDoc={(id, pg = 1) => {
+              onSelectDoc={(id, pg = 1, bbox = null) => {
                 setSelectedDocId(id);
                 setFocusPageNum(pg);
-                setDocInitialTab(pg > 1 ? 'markdown' : 'overview');
+                setFocusBbox(bbox);
+                setDocInitialTab(bbox ? 'preview' : pg > 1 ? 'markdown' : 'overview');
               }}
               onOpenUpload={(initial = []) => openUploadWithItems(initial)}
               onRefresh={() => refreshData('docs', true)}
@@ -1037,6 +1075,7 @@ export function App() {
               if (lastDocId) {
                 setSelectedDocId(lastDocId);
                 setFocusPageNum(1);
+                setFocusBbox(null);
                 setDocInitialTab('overview');
                 setTab('docs');
               }
