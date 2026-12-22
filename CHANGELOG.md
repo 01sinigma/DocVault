@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.1] — 2026-12-22
+
+### Fixed
+- **Windows CI, SQLite Serialization & IPC Hardening (`src/crypto_vault.py`, `src/vault_ipc.py`, `tests/test_audit_p0_p1.py`, `tests/test_audit_p2_p3.py`):** materialized page 1 on fresh in-memory SQLite connections so `conn.serialize()` succeeds on SQLite `<3.46` (Windows Python 3.11.9); hardened `_ensure_private_dir()` on Windows to raise `PermissionError` on symlinks and non-directory files; made POSIX-only test guards (`fcntl`, `0o600`, `bash -n`, symlinks, `os.getuid()`, `AF_UNIX`, `Path.as_posix()`) cross-platform cleanly.
+- **Security & CodeQL Hardening (48 → 0 open alerts):** replaced polynomial-backtracking markdown heading/table-separator regexes in `src/doc_structure.py` with linear O(n) `_parse_md_heading()` and `_is_table_sep()` (`0` ReDoS warnings); added `_safe_child_path()` containment across HTTP upload/note/merge/backup endpoints in `src/web_ui.py` (`0` `py/path-injection` alerts); replaced raw exception text with exception type names and allowlisted HTTP upgrade/restore responses in `src/db.py`, `src/upgrade_engine.py`, and `src/web_ui.py` (`0` `py/stack-trace-exposure` alerts).
+- **Dependency Audit (`.github/workflows/security.yml`):** ignored unreachable `CVE-2026-137940` (`PIL.ImageMath`, unused by DocVault, no patched Pillow release on PyPI yet).
+
 ## [1.4.0] — 2026-12-22
 
 ### Added
