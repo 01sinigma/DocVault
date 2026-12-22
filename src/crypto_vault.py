@@ -593,6 +593,11 @@ def _open_memory_sqlite(raw_bytes: bytes | None = None) -> sqlite3.Connection:
                 buf[19] = 1
                 raw_bytes = bytes(buf)
             conn.deserialize(raw_bytes)
+        else:
+            # Materialize page 1 so conn.serialize() works on SQLite <3.46 (e.g. Windows Python 3.11.9).
+            conn.execute("CREATE TABLE _dv_init(x INTEGER);")
+            conn.execute("DROP TABLE _dv_init;")
+            conn.commit()
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
     except Exception:

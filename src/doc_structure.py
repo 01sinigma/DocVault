@@ -14,7 +14,6 @@ from .evidence import build_compact_evidence
 
 _FALLBACK_PDFIUM_LOCK = threading.Lock()
 
-_MD_HEADING_RE = re.compile(r"^(#{1,4})[ \t]+([^\r\n]+)$")
 _NUM_HEADING_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,3})*)\.?\s+([A-ZА-ЯЁÄÖÜ].+)$")
 _KEYWORD_HEADING_RE = re.compile(
     r"^(Article|Section|Chapter|Part|Item|Раздел|Статья|Глава|Пункт|Abschnitt|Artikel|Kapitel)\s+[\w.]+",
@@ -22,6 +21,21 @@ _KEYWORD_HEADING_RE = re.compile(
 )
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?;\n])\s+")
+
+
+def _parse_md_heading(line: str) -> tuple[int, str] | None:
+    if not line or not line.startswith("#") or "\r" in line or "\n" in line:
+        return None
+    hashes = 0
+    n = len(line)
+    while hashes < n and hashes < 5 and line[hashes] == "#":
+        hashes += 1
+    if hashes == 0 or hashes > 4 or hashes >= n or line[hashes] not in (" ", "\t"):
+        return None
+    rest = line[hashes:].strip(" \t").rstrip("#").rstrip(" \t")
+    if not rest:
+        return None
+    return hashes, rest
 
 
 def _is_table_sep(line: str) -> bool:
@@ -223,12 +237,12 @@ def _match_heading_line(line: str) -> tuple[int, str] | None:
     stripped = line.strip()
     if not stripped or stripped.startswith("|") or _is_table_sep(stripped):
         return None
-    m_md = _MD_HEADING_RE.match(stripped)
-    if m_md:
-        raw_md_title = m_md.group(2).rstrip(" \t").rstrip("#").rstrip(" \t")
+    md_hit = _parse_md_heading(stripped)
+    if md_hit is not None:
+        lvl_md, raw_md_title = md_hit
         title = _clean_heading_title(raw_md_title)
         if len(title) >= 2:
-            return len(m_md.group(1)), title
+            return lvl_md, title
     if len(stripped) > 140 or len(stripped) < 3:
         return None
     m_kw = _KEYWORD_HEADING_RE.match(stripped)
@@ -621,7 +635,7 @@ def _split_page_into_units(
                 break
             if p_lines:
                 c_title = _clean_heading_title(cur_s)
-                if (page_num, c_title.casefold()) in section_lookup or _MD_HEADING_RE.match(cur_s):
+                if (page_num, c_title.casefold()) in section_lookup or _parse_md_heading(cur_s) is not None:
                     break
             p_lines.append(cur.rstrip())
             i += 1
