@@ -37,6 +37,10 @@ def _ipc_dir(cfg: Any) -> Path:
 
 def _ensure_private_dir(path: Path) -> None:
     if os.name == "nt":
+        if path.is_symlink():
+            raise PermissionError(f"IPC directory must not be a symlink: {path}")
+        if path.exists() and not path.is_dir():
+            raise PermissionError(f"IPC path is not a directory: {path}")
         path.mkdir(parents=True, exist_ok=True)
         return
     if path.is_symlink():

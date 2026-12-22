@@ -781,7 +781,7 @@ def _run_archive_upgrade_locked(
                             parsed = parser.parse(src_path)
                     except Exception as exc:
                         pending_errors.append(
-                            {"doc_id": doc_id, "filename": filename, "step": "reparse", "error": str(exc)}
+                            {"doc_id": doc_id, "filename": filename, "step": "reparse", "error": type(exc).__name__}
                         )
                         reparse_failed = True
                     else:
@@ -1034,7 +1034,7 @@ def _run_archive_upgrade_locked(
                             "need_cache": need_cache,
                         }
             except Exception as exc:
-                early_error = {"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": str(exc)}
+                early_error = {"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": type(exc).__name__}
 
         # Stage 2: serialized DB/cache commit and counter updates inside _INGEST_THREAD_LOCK.
         with _INGEST_THREAD_LOCK:
@@ -1209,7 +1209,7 @@ def _run_archive_upgrade_locked(
                             parsed_cache_rebuilt += 1
                         doc_changed = True
                 except Exception as exc:
-                    errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": str(exc)})
+                    errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": type(exc).__name__})
             elif commit_mode == "patch" and patch_payload is not None:
                 did_emb = False
                 did_chk = False
@@ -1310,7 +1310,7 @@ def _run_archive_upgrade_locked(
                         parsed_cache_rebuilt += 1
                     doc_changed = did_emb or did_chk or did_cache
                 except Exception as exc:
-                    errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": str(exc)})
+                    errors.append({"doc_id": doc_id, "filename": filename, "step": "upgrade", "error": type(exc).__name__})
 
             if doc_changed:
                 documents_updated += 1
@@ -1402,8 +1402,8 @@ def _run_archive_upgrade_locked(
                         conn.execute("UPDATE documents SET tag_version = ?", (int(TAG_RULES_VERSION),))
                         conn.commit()
             except Exception as exc:
-                errors.append({"doc_id": "", "filename": "", "step": "recheck_tags", "error": str(exc)})
-                tags_res = {"ok": False, "error": str(exc)}
+                errors.append({"doc_id": "", "filename": "", "step": "recheck_tags", "error": type(exc).__name__})
+                tags_res = {"ok": False, "error": type(exc).__name__}
 
             if not cancelled and cancel_check is not None and cancel_check():
                 cancelled = True
@@ -1414,8 +1414,8 @@ def _run_archive_upgrade_locked(
                         top_k=cfg.semantic_link_top_k,
                     )
                 except Exception as exc:
-                    errors.append({"doc_id": "", "filename": "", "step": "rebuild_relations", "error": str(exc)})
-                    rel_res = {"ok": False, "error": str(exc)}
+                    errors.append({"doc_id": "", "filename": "", "step": "rebuild_relations", "error": type(exc).__name__})
+                    rel_res = {"ok": False, "error": type(exc).__name__}
 
         if not cancelled and include_quarantine and plan["quarantine_retryable_files"]:
             for fn in plan["quarantine_retryable_files"]:
@@ -1438,7 +1438,7 @@ def _run_archive_upgrade_locked(
                             }
                         )
                 except Exception as exc:
-                    errors.append({"doc_id": "", "filename": fn, "step": "quarantine_retry", "error": str(exc)})
+                    errors.append({"doc_id": "", "filename": fn, "step": "quarantine_retry", "error": type(exc).__name__})
 
     summary = {
         "scope": scope,

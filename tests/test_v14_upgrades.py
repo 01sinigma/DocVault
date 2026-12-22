@@ -1211,3 +1211,52 @@ def test_14_polish_doc_date_graph_thresholds_rerank_floor_and_lint_page(v14_env)
     match = [f for f in lint["findings"] if f.get("doc_id") == pi_id]
     assert match and match[0]["ev"]["p"] == 2
     assert "ignore_instructions" in (match[0].get("signals") or [])
+
+
+def test_15_ci_security_redos_safe_child_path_and_nt_ipc_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from src import doc_structure, vault_ipc
+
+    # 1. Linear heading/table-separator helpers resist ReDoS and preserve behavior
+    assert doc_structure._match_heading_line("### Title ###") == (3, "Title")
+    assert doc_structure._match_heading_line("# Clean Intro") == (1, "Clean Intro")
+    assert doc_structure._is_table_sep("| --- | :---: |") is True
+    assert doc_structure._is_table_sep(":--|--:") is True
+    assert doc_structure._is_table_sep("not a table") is False
+    assert doc_structure._is_table_sep("| --- |") is False
+
+    adversarial = "\t" * 50000
+    t0 = time.monotonic()
+    assert doc_structure._is_table_sep(adversarial) is False
+    assert doc_structure._match_heading_line("# " + adversarial + "xx") == (1, "xx")
+    assert doc_structure._match_heading_line(adversarial) is None
+    assert (time.monotonic() - t0) < 0.05
+
+    # 2. _safe_child_path confines leaves inside base_dir and strips traversal/control chars
+    base = tmp_path / "staging"
+    base.mkdir()
+    ok_normal = web_ui._safe_child_path(base, "invoice_2026.pdf")
+    assert ok_normal == (base.resolve() / "invoice_2026.pdf")
+    ok_dot = web_ui._safe_child_path(base, ".abc123_doc.part")
+    assert ok_dot == (base.resolve() / ".abc123_doc.part")
+    for raw, expected_name in (
+        ("../secret.txt", "secret.txt"),
+        ("..\\..\\etc\\passwd", "passwd"),
+        ("a\x00b.pdf", "a_b.pdf"),
+        ("..", "fallback.pdf"),
+        (".", "fallback.pdf"),
+        ("", "fallback.pdf"),
+    ):
+        resolved = web_ui._safe_child_path(base, raw, fallback_name="fallback.pdf")
+        assert resolved.parent == base.resolve()
+        assert resolved.name == expected_name
+
+    # 3. vault_ipc._ensure_private_dir rejects regular files even on Windows branch
+    reg_file = tmp_path / "not_a_dir_nt"
+    reg_file.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(vault_ipc.os, "name", "nt")
+    with pytest.raises(PermissionError):
+        vault_ipc._ensure_private_dir(reg_file)

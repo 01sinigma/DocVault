@@ -14,15 +14,34 @@ from .evidence import build_compact_evidence
 
 _FALLBACK_PDFIUM_LOCK = threading.Lock()
 
-_MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*#*\s*$")
+_MD_HEADING_RE = re.compile(r"^(#{1,4})[ \t]+([^\r\n]+)$")
 _NUM_HEADING_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,3})*)\.?\s+([A-ZА-ЯЁÄÖÜ].+)$")
 _KEYWORD_HEADING_RE = re.compile(
     r"^(Article|Section|Chapter|Part|Item|Раздел|Статья|Глава|Пункт|Abschnitt|Artikel|Kapitel)\s+[\w.]+",
     re.IGNORECASE,
 )
-_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?;\n])\s+")
+
+
+def _is_table_sep(line: str) -> bool:
+    s = line.strip()
+    if not s or "-" not in s:
+        return False
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    cells = [c.strip() for c in s.split("|")]
+    if len(cells) < 2:
+        return False
+    for c in cells:
+        if not c:
+            return False
+        core = c.strip(":")
+        if len(core) < 2 or any(ch != "-" for ch in core):
+            return False
+    return True
 
 
 def _resolve_pdfium_lock(pdfium_lock: threading.Lock | None) -> threading.Lock:
@@ -202,11 +221,12 @@ def _extract_font_headings(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _match_heading_line(line: str) -> tuple[int, str] | None:
     stripped = line.strip()
-    if not stripped or stripped.startswith("|") or _TABLE_SEP_RE.match(stripped):
+    if not stripped or stripped.startswith("|") or _is_table_sep(stripped):
         return None
     m_md = _MD_HEADING_RE.match(stripped)
     if m_md:
-        title = _clean_heading_title(m_md.group(2))
+        raw_md_title = m_md.group(2).rstrip(" \t").rstrip("#").rstrip(" \t")
+        title = _clean_heading_title(raw_md_title)
         if len(title) >= 2:
             return len(m_md.group(1)), title
     if len(stripped) > 140 or len(stripped) < 3:
@@ -428,7 +448,7 @@ def _is_table_line(line: str) -> bool:
     s = line.strip()
     if not s:
         return False
-    if _TABLE_SEP_RE.match(s):
+    if _is_table_sep(s):
         return True
     return s.startswith("|") and s.count("|") >= 2
 
@@ -439,7 +459,7 @@ def _split_oversized_table(table_lines: list[str], table_limit: int) -> list[str
         return [full]
     header_prefix: list[str] = []
     body_start = 0
-    if len(table_lines) >= 2 and _TABLE_SEP_RE.match(table_lines[1].strip()):
+    if len(table_lines) >= 2 and _is_table_sep(table_lines[1].strip()):
         header_prefix = table_lines[:2]
         body_start = 2
     parts: list[str] = []
@@ -562,7 +582,7 @@ def _split_page_into_units(
 
         # Atomic Markdown table block (never split mid-row).
         if _is_table_line(stripped) or (
-            "|" in stripped and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1].strip())
+            "|" in stripped and i + 1 < n and _is_table_sep(lines[i + 1].strip())
         ):
             t_lines: list[str] = []
             while i < n and lines[i].strip() and (_is_table_line(lines[i]) or "|" in lines[i]):
@@ -596,7 +616,7 @@ def _split_page_into_units(
             if not cur_s:
                 break
             if _is_table_line(cur_s) or (
-                "|" in cur_s and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1].strip())
+                "|" in cur_s and i + 1 < n and _is_table_sep(lines[i + 1].strip())
             ):
                 break
             if p_lines:
@@ -826,7 +846,7 @@ def _looks_like_table_text(text: str) -> bool:
     if len(lines) < 2:
         return False
     pipe_lines = sum(1 for ln in lines if ln.startswith("|") or ln.count("|") >= 2)
-    return pipe_lines >= 2 and any(_TABLE_SEP_RE.match(ln) for ln in lines)
+    return pipe_lines >= 2 and any(_is_table_sep(ln) for ln in lines)
 
 
 def pack_context_budget(

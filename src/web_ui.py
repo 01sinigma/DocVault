@@ -749,6 +749,19 @@ def _req_locale(request: Request | None = None, cfg: HarnessConfig | None = None
     return resolve_locale(preferred=q_lang, accept_language=acc, cfg=cfg)
 
 
+def _safe_child_path(base_dir: Path, raw_name: str, *, fallback_name: str = "file") -> Path:
+    """Resolve a single sanitized child filename strictly inside base_dir."""
+    base_norm = os.path.normpath(os.path.realpath(str(base_dir)))
+    leaf = os.path.basename(str(raw_name or "").replace("\\", "/")).strip()
+    leaf = re.sub(r"[\x00-\x1f/\\]+", "_", leaf)
+    if not leaf or leaf in {".", ".."}:
+        leaf = fallback_name
+    candidate = os.path.normpath(os.path.join(base_norm, leaf))
+    if not candidate.startswith(base_norm + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return Path(candidate)
+
+
 def _safe_parsed_path(cfg: HarnessConfig, raw_path: Any, fallback_name: str = "") -> Path | None:
     raw = str(raw_path or "").strip()
     if raw:
@@ -1148,13 +1161,18 @@ def api_restore_backup(req: RestoreBackupRequest, request: Request) -> dict[str,
     cfg, db, _ = _runtime()
     loc = _req_locale(request, cfg)
     passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
-    res = db.restore_backup(cfg.backups_dir / Path(req.backup_name).name, cfg=cfg, passphrase=passphrase)
+    backup_file = _safe_child_path(cfg.backups_dir, req.backup_name, fallback_name="invalid.db")
+    res = db.restore_backup(backup_file, cfg=cfg, passphrase=passphrase)
     if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("error", i18n_t("backup_restore_failed", loc)))
+        raise HTTPException(status_code=400, detail=str(res.get("error") or i18n_t("backup_restore_failed", loc)))
     get_model_manager().invalidate_db()
-    log_event(cfg.logs_dir, "web_ui", "backup_restored", {"backup": Path(req.backup_name).name})
+    log_event(cfg.logs_dir, "web_ui", "backup_restored", {"backup": backup_file.name})
     event_bus.publish_sync("state_changed", {"kind": "backup_restored"})
-    return res
+    return {
+        "ok": True,
+        "restored_from": str(res.get("restored_from") or ""),
+        "schema_version": int(res.get("schema_version") or 0),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1256,7 +1274,7 @@ async def api_upload(
     if cfg_rt.encrypt_vault:
         refresh_active_vault_session(cfg_rt)
 
-    safe_name = Path(file.filename or "upload.pdf").name
+    safe_name = os.path.basename(str(file.filename or "upload.pdf").replace("\\", "/")).strip() or "upload.pdf"
     ext = Path(safe_name).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
@@ -1270,7 +1288,7 @@ async def api_upload(
         )
     staging_dir = cfg_rt.inbox_dir / ".uploading"
     staging_dir.mkdir(parents=True, exist_ok=True)
-    part_file = staging_dir / f".{uuid.uuid4().hex[:10]}_{safe_name}.part"
+    part_file = _safe_child_path(staging_dir, f".{uuid.uuid4().hex[:10]}_{safe_name}.part", fallback_name="upload.part")
 
     forced_topic: str | None = topic.strip() or None
     if relative_path and "/" in relative_path.replace("\\", "/"):
@@ -1282,7 +1300,6 @@ async def api_upload(
             forced_topic = norm_t
 
     clean_staging = staging_dir / uuid.uuid4().hex[:8]
-    clean_src = clean_staging / safe_name
     hasher = hashlib.sha256()
     total_bytes = 0
     try:
@@ -1297,6 +1314,7 @@ async def api_upload(
                 hasher.update(chunk)
                 out.write(chunk)
         clean_staging.mkdir(parents=True, exist_ok=True)
+        clean_src = _safe_child_path(clean_staging, safe_name, fallback_name="upload.pdf")
         part_file.replace(clean_src)
     except Exception:
         part_file.unlink(missing_ok=True)
@@ -2983,7 +3001,7 @@ def api_quick_note(req: QuickNoteRequest) -> dict[str, Any]:
     safe_stem = re.sub(r"[^\w\-]+", "_", (req.title or "note").strip(), flags=re.UNICODE).strip("_")[:60] or "note"
     md_body = f"# {req.title}\n\nТип: {req.note_type}\n\n{req.content.strip()}\n"
     with tempfile.TemporaryDirectory(prefix="pdh_note_") as td:
-        note_path = Path(td) / f"{safe_stem}.md"
+        note_path = _safe_child_path(Path(td), f"{safe_stem}.md", fallback_name="note.md")
         note_path.write_text(md_body, encoding="utf-8")
         res = ingest_file(
             note_path,
@@ -3253,7 +3271,42 @@ def api_system_upgrade_archive(
 
     out = _run_upgrade()
     event_bus.publish_sync("state_changed", {"kind": "archive_upgrade", "scope": req.scope})
-    return out
+    safe_errors = [
+        {
+            "doc_id": str(e.get("doc_id") or ""),
+            "filename": str(e.get("filename") or ""),
+            "step": str(e.get("step") or ""),
+            "error": re.sub(r"[^A-Za-z0-9_.-]+", "_", str(e.get("error") or "error"))[:64],
+        }
+        for e in (out.get("errors") or [])
+        if isinstance(e, dict)
+    ]
+    if not out.get("ok"):
+        return {
+            "ok": False,
+            "busy": bool(out.get("busy")),
+            "error": re.sub(r"[^A-Za-z0-9_.-]+", "_", str(out.get("error") or "upgrade_failed"))[:64],
+            "scope": str(out.get("scope") or req.scope),
+            "cancelled": bool(out.get("cancelled")),
+        }
+    return {
+        "ok": True,
+        "scope": str(out.get("scope") or req.scope),
+        "cancelled": bool(out.get("cancelled")),
+        "documents_total": int(out.get("documents_total") or 0),
+        "documents_updated": int(out.get("documents_updated") or 0),
+        "reparsed": int(out.get("reparsed") or 0),
+        "embeddings_updated": int(out.get("embeddings_updated") or 0),
+        "chunks_updated": int(out.get("chunks_updated") or 0),
+        "parsed_cache_rebuilt": int(out.get("parsed_cache_rebuilt") or 0),
+        "preserved_vlm_pages": int(out.get("preserved_vlm_pages") or 0),
+        "quarantine_retried": int(out.get("quarantine_retried") or 0),
+        "quarantine_succeeded": int(out.get("quarantine_succeeded") or 0),
+        "tags": out.get("tags") if isinstance(out.get("tags"), dict) else {},
+        "relations": out.get("relations") if isinstance(out.get("relations"), dict) else {},
+        "errors": safe_errors,
+        "plan_after": out.get("plan_after") if isinstance(out.get("plan_after"), dict) else {},
+    }
 
 
 @app.get("/api/system/upgrade-history")
@@ -3883,7 +3936,8 @@ def api_documents_merge(req: MergePdfRequest) -> dict[str, Any]:
             first_topic = str(passport.get("topic") or "") or None
     cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
     with tempfile.TemporaryDirectory(prefix="dv_merge_") as td:
-        merged_path = Path(td) / f"merged_{clean_ids[0][:8]}_{len(clean_ids)}docs.pdf"
+        safe_prefix = re.sub(r"[^a-fA-F0-9_-]", "", clean_ids[0][:8]) or "doc"
+        merged_path = _safe_child_path(Path(td), f"merged_{safe_prefix}_{len(clean_ids)}docs.pdf", fallback_name="merged.pdf")
         merge_info = merge_pdf_documents(
             src_paths,
             merged_path,
@@ -4067,7 +4121,7 @@ async def mobile_upload_submit(token: str, file: UploadFile = File(...)) -> dict
     sess = mobile_upload_manager.validate_token(token)
     if sess is None:
         raise HTTPException(status_code=403, detail="Invalid or expired mobile upload session")
-    safe_name = Path(file.filename or "scan.jpg").name
+    safe_name = os.path.basename(str(file.filename or "scan.jpg").replace("\\", "/")).strip() or "scan.jpg"
     ext = Path(safe_name).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Unsupported extension: {ext}")
@@ -4078,7 +4132,7 @@ async def mobile_upload_submit(token: str, file: UploadFile = File(...)) -> dict
     _require_unlocked(cfg_rt)
     cfg, db, parser, embedder = get_shared_pipeline(cfg_rt)
     with tempfile.TemporaryDirectory(prefix="dv_mobile_") as td:
-        tmp_path = Path(td) / safe_name
+        tmp_path = _safe_child_path(Path(td), safe_name, fallback_name="scan.jpg")
         total = 0
         with tmp_path.open("wb") as out:
             while True:

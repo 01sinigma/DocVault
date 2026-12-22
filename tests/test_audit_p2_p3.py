@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import email.message
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import os
@@ -642,8 +645,9 @@ def test_vault_session_rollback_on_base_exception(tmp_path: Path) -> None:
         session.cleanup()
 
 
+@pytest.mark.skipif(os.name == "nt" or fcntl is None, reason="POSIX fcntl file lock test")
 def test_vault_file_lock_posix_timeout(tmp_path: Path) -> None:
-    assert os.name != "nt"
+    assert os.name != "nt" and fcntl is not None
     lock_path = tmp_path / "busy.lock"
     with lock_path.open("a+b") as holder:
         fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -953,17 +957,24 @@ def test_run_cmd_text_windows_cwd_hijack_guard(tmp_path: Path, monkeypatch: pyte
 def test_register_mcp_in_file_private_mode(tmp_path: Path) -> None:
     new_json = tmp_path / "new_mcp.json"
     setup_cli.register_mcp_in_file(new_json, {"command": "python", "args": ["-m", "src.mcp_server"]})
-    assert stat.S_IMODE(new_json.stat().st_mode) == 0o600
+    assert new_json.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(new_json.stat().st_mode) == 0o600
 
     existing_json = tmp_path / "existing_mcp.json"
     existing_json.write_text('{"mcpServers":{}}\n', encoding="utf-8")
-    os.chmod(existing_json, 0o600)
+    if os.name != "nt":
+        os.chmod(existing_json, 0o600)
     setup_cli.register_mcp_in_file(existing_json, {"command": "python", "args": ["-m", "src.mcp_server"]})
-    assert stat.S_IMODE(existing_json.stat().st_mode) == 0o600
+    assert existing_json.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(existing_json.stat().st_mode) == 0o600
 
     new_toml = tmp_path / "codex_config.toml"
     setup_cli.register_mcp_in_file(new_toml, {"command": "python", "args": ["-m", "src.mcp_server"]})
-    assert stat.S_IMODE(new_toml.stat().st_mode) == 0o600
+    assert new_toml.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(new_toml.stat().st_mode) == 0o600
 
 
 def test_setup_cli_install_gpu_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -985,8 +996,9 @@ def test_setup_cli_install_gpu_exit_codes(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_install_sh_syntax_and_offline_guard() -> None:
     install_sh = REPO_ROOT / "install.sh"
-    proc = subprocess.run(["bash", "-n", str(install_sh)], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
+    if os.name != "nt" and shutil.which("bash"):
+        proc = subprocess.run(["bash", "-n", str(install_sh)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
 
     text = install_sh.read_text(encoding="utf-8")
     offline_pos = text.index('if [ "$OFFLINE_MODE" -eq 1 ]; then')
@@ -1142,36 +1154,43 @@ def test_path_traversal_and_symlink_containment(env) -> None:
     outside_arch.write_text("secret", encoding="utf-8")
 
     sym_md = env.cfg.parsed_dir / "sym.md"
-    sym_md.symlink_to(outside_md)
     sym_enc = env.cfg.parsed_dir / "sym2.md.enc"
-    sym_enc.symlink_to(outside_md)
     sym_png = env.cfg.parsed_dir / "sym.png"
-    sym_png.symlink_to(outside_png)
     sym_arch = env.cfg.archive_dir / "sym.txt"
-    sym_arch.symlink_to(outside_arch)
+    try:
+        sym_md.symlink_to(outside_md)
+        sym_enc.symlink_to(outside_md)
+        sym_png.symlink_to(outside_png)
+        sym_arch.symlink_to(outside_arch)
+        symlinks_ok = True
+    except OSError:
+        symlinks_ok = False
 
     assert web_ui._safe_parsed_path(env.cfg, "../outside.md") is None
     assert web_ui._safe_parsed_path(env.cfg, str(outside_md)) is None
-    assert web_ui._safe_parsed_path(env.cfg, str(sym_md)) is None
-    assert web_ui._safe_parsed_path(env.cfg, str(env.cfg.parsed_dir / "sym2.md")) is None
+    if symlinks_ok:
+        assert web_ui._safe_parsed_path(env.cfg, str(sym_md)) is None
+        assert web_ui._safe_parsed_path(env.cfg, str(env.cfg.parsed_dir / "sym2.md")) is None
 
     dummy_req = SimpleNamespace(headers={})
-    for bad_png in (outside_png, sym_png):
+    bad_pngs = (outside_png, sym_png) if symlinks_ok else (outside_png,)
+    for bad_png in bad_pngs:
         with pytest.raises(HTTPException) as exc_info:
             web_ui._serve_protected_png(dummy_req, env.cfg, bad_png)  # type: ignore[arg-type]
         assert exc_info.value.status_code == 404
 
     assert mcp_server._safe_contained_path("../outside.txt", env.cfg, env.cfg.archive_dir) is None
-    assert mcp_server._safe_contained_path(str(sym_arch), env.cfg, env.cfg.archive_dir) is None
-    assert (
-        mcp_server._safe_contained_path(
-            str(env.cfg.parsed_dir / "sym2.md"),
-            env.cfg,
-            env.cfg.parsed_dir,
-            check_enc_symlink=True,
+    if symlinks_ok:
+        assert mcp_server._safe_contained_path(str(sym_arch), env.cfg, env.cfg.archive_dir) is None
+        assert (
+            mcp_server._safe_contained_path(
+                str(env.cfg.parsed_dir / "sym2.md"),
+                env.cfg,
+                env.cfg.parsed_dir,
+                check_enc_symlink=True,
+            )
+            is None
         )
-        is None
-    )
     valid_path = env.cfg.parsed_dir / "ok.md"
     assert mcp_server._safe_contained_path(str(valid_path), env.cfg, env.cfg.parsed_dir) == valid_path.resolve()
 

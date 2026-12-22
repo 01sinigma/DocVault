@@ -598,9 +598,13 @@ def test_p0_6_fingerprint_calibration_cache_and_compute_plan_rules(tmp_path: Pat
     # Symlink rejected
     real_target = tmp_path / "real_cal.json"
     real_target.write_text(json.dumps(cal_valid), encoding="utf-8")
-    cal_path.symlink_to(real_target)
-    assert load_cached_calibration(cfg, hw=hw_base) is None
-    cal_path.unlink()
+    try:
+        cal_path.symlink_to(real_target)
+    except OSError:
+        pass
+    else:
+        assert load_cached_calibration(cfg, hw=hw_base) is None
+        cal_path.unlink()
 
     # Provider mismatch ignored
     cfg.raw["performance"]["device"] = "auto"
@@ -765,6 +769,7 @@ def test_p0_11_calibration_persist_oserror_returns_persisted_false(env, monkeypa
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX private dir uid/mode checks")
 def test_p0_8_ensure_private_dir_rejects_symlink_uid_and_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "real_dir"
     target.mkdir()
@@ -802,6 +807,7 @@ def test_p0_8_ensure_private_dir_rejects_regular_file(tmp_path: Path) -> None:
         vault_ipc._ensure_private_dir(reg_file)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="AF_UNIX peer uid check is POSIX-only")
 def test_p0_8_socket_call_aborts_before_send_on_peer_uid_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ipc_dir = tmp_path / ".ipc"
     ipc_dir.mkdir()
@@ -850,8 +856,8 @@ def test_p0_9_linux_cgroup_memory_and_cpu_quota_clamps(monkeypatch: pytest.Monke
         "/sys/fs/cgroup/memory.current": str(1024 * 1024 * 1024),
         "/sys/fs/cgroup/cpu.max": "250000 100000",
     }
-    monkeypatch.setattr(Path, "is_file", lambda self: str(self) in v2_files)
-    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: v2_files[str(self)])
+    monkeypatch.setattr(Path, "is_file", lambda self: self.as_posix() in v2_files)
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: v2_files[self.as_posix()])
 
     assert hardware._clamp_linux_cgroup_memory_mb(16384, 12000) == (4096, 3072)
     assert hardware._apply_linux_cpu_quota(16) == 3
@@ -862,8 +868,8 @@ def test_p0_9_linux_cgroup_memory_and_cpu_quota_clamps(monkeypatch: pytest.Monke
         "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "200000",
         "/sys/fs/cgroup/cpu/cpu.cfs_period_us": "100000",
     }
-    monkeypatch.setattr(Path, "is_file", lambda self: str(self) in v1_files)
-    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: v1_files[str(self)])
+    monkeypatch.setattr(Path, "is_file", lambda self: self.as_posix() in v1_files)
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: v1_files[self.as_posix()])
 
     assert hardware._clamp_linux_cgroup_memory_mb(16384, 12000) == (2048, 1536)
     assert hardware._apply_linux_cpu_quota(16) == 2

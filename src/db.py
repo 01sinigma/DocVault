@@ -4145,7 +4145,7 @@ class HarnessDB:
             if uv > SCHEMA_VERSION:
                 return {"ok": False, "error": f"Бэкап имеет схему v{uv} > v{SCHEMA_VERSION}."}
         except (sqlite3.Error, ValueError, OSError) as exc:
-            return {"ok": False, "error": f"Повреждённый файл SQLite: {exc}"}
+            return {"ok": False, "error": f"Повреждённый файл SQLite ({type(exc).__name__})."}
         finally:
             if chk_conn is not None:
                 chk_conn.close()
