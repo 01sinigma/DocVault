@@ -101,7 +101,7 @@ def _locate_source_file(
     original_path: Any,
     archive_path: Any,
 ) -> Path | None:
-    for raw in (original_path, archive_path):
+    for raw in (archive_path, original_path):
         resolved = _resolve_safe_path(root_res, raw, cfg_root=cfg_root, reject_symlink=True)
         if resolved is not None and resolved.is_file():
             return resolved

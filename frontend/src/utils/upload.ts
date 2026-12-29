@@ -1,25 +1,40 @@
-import { getActiveLocaleHeader, VaultLockedError } from '../api';
+import { getActiveLocaleHeader, getSessionToken, VaultLockedError } from '../api';
 import type { TranslationKey } from '../i18n';
 import type { RejectedUploadFile } from '../types';
 
 export const DEFAULT_SUPPORTED_EXTENSIONS = [
+  '.aac',
   '.bmp',
   '.csv',
   '.doc',
   '.docx',
   '.eml',
+  '.epub',
+  '.flac',
+  '.heic',
+  '.heif',
+  '.htm',
+  '.html',
   '.ics',
   '.jpeg',
   '.jpg',
+  '.m4a',
   '.md',
+  '.mp3',
   '.msg',
+  '.odp',
   '.odt',
+  '.ogg',
+  '.opus',
   '.pdf',
   '.png',
+  '.pptx',
   '.rtf',
   '.tif',
   '.tiff',
   '.txt',
+  '.wav',
+  '.webm',
   '.webp',
   '.xls',
   '.xlsx',
@@ -27,10 +42,11 @@ export const DEFAULT_SUPPORTED_EXTENSIONS = [
 ];
 
 export const SUPPORTED_FORMAT_GROUPS: Array<{ labelKey: TranslationKey; exts: string[] }> = [
-  { labelKey: 'fmtGroupDocs', exts: ['.pdf', '.docx', '.doc', '.odt', '.rtf', '.txt', '.md'] },
+  { labelKey: 'fmtGroupDocs', exts: ['.pdf', '.docx', '.doc', '.odt', '.pptx', '.odp', '.rtf', '.txt', '.md', '.html', '.epub'] },
   { labelKey: 'fmtGroupTables', exts: ['.xlsx', '.xls', '.csv'] },
   { labelKey: 'fmtGroupMail', exts: ['.eml', '.msg', '.ics'] },
-  { labelKey: 'fmtGroupScans', exts: ['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff', '.bmp'] },
+  { labelKey: 'fmtGroupScans', exts: ['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff', '.bmp', '.heic', '.heif'] },
+  { labelKey: 'fmtGroupAudio', exts: ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.flac', '.aac', '.webm'] },
   { labelKey: 'fmtGroupArchives', exts: ['.zip'] },
 ];
 
@@ -198,9 +214,7 @@ export interface StagedUploadResponse {
 }
 
 export function readSessionTokenCookie(): string {
-  if (typeof document === 'undefined') return '';
-  const match = document.cookie.match(/(?:^|;\s*)dv_token=([^;]+)/);
-  return match ? decodeURIComponent(match[1]) : '';
+  return getSessionToken();
 }
 
 export async function computeSha256Hex(file: File): Promise<string> {

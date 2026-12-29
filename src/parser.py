@@ -23,7 +23,7 @@ from email import policy
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import re._parser as _re_parser
@@ -46,15 +46,16 @@ from .ocr_quality import (
     detect_ocr_repetition_loop,
     extract_pdf_native_text_and_blocks,
     run_apple_vision_ocr,
+    run_apple_vision_ocr_frames,
     text_quality_score,
 )
 from .security_guard import scan_prompt_injection
 
 _PDFIUM_LOCK = threading.Lock()
 
-PARSE_PIPELINE_VERSION = 2
-CHUNK_PIPELINE_VERSION = 2
-TAG_RULES_VERSION = 2
+PARSE_PIPELINE_VERSION = 3
+CHUNK_PIPELINE_VERSION = 3
+TAG_RULES_VERSION = 3
 
 
 def decode_text_bytes(raw: bytes) -> str:
@@ -144,6 +145,14 @@ SUPPORTED_EXTENSIONS = {
     ".eml",
     ".msg",
     ".ics",
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".ogg",
+    ".opus",
+    ".flac",
+    ".aac",
+    ".webm",
     ".zip",
 }
 
@@ -228,71 +237,128 @@ _MONTH_MAP: dict[str, int] = {
 }
 _MONTH_WORDS = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
 DATE_RE = re.compile(
-    rf"(?:\b(?:\d{{2}}(?:\.\d{{2}}\.|/\d{{2}}/|-\d{{2}}-)\d{{4}}|\d{{4}}(?:-\d{{2}}-|/\d{{2}}/|\.\d{{2}}\.)\d{{2}}"
-    rf"|«?\d{{1,2}}»?\s*\.?\s*(?:de\s+|del\s+)?(?:{_MONTH_WORDS})\s+(?:de\s+|del\s+)?\d{{4}}"
-    rf"|(?:{_MONTH_WORDS})\s+\d{{1,2}},?\s+\d{{4}})\b"
-    rf"|\d{{4}}\s*年\s*\d{{1,2}}\s*月\s*\d{{1,2}}\s*日"
-    rf"|\d{{4}}\s*년\s*\d{{1,2}}\s*월\s*\d{{1,2}}\s*일)",
+    rf"(?:(?<!\d)(?<!\d[./\-])(?:\d{{1,2}}(?:\.\d{{1,2}}\.|/\d{{1,2}}/|-\d{{1,2}}-)(?:19|20)\d{{2}}|(?:19|20)\d{{2}}(?:-\d{{1,2}}-|/\d{{1,2}}/|\.\d{{1,2}}\.)\d{{1,2}})(?!(?:[./\-]\d|\d))"
+    rf"|\b(?:«?\d{{1,2}}»?\s*\.?\s*(?:de\s+|del\s+)?(?:{_MONTH_WORDS})\s+(?:de\s+|del\s+)?(?:19|20)\d{{2}}"
+    rf"|(?:{_MONTH_WORDS})\s+\d{{1,2}},?\s+(?:19|20)\d{{2}})\b"
+    rf"|(?:19|20)\d{{2}}\s*年\s*\d{{1,2}}\s*月\s*\d{{1,2}}\s*日"
+    rf"|(?:19|20)\d{{2}}\s*년\s*\d{{1,2}}\s*월\s*\d{{1,2}}\s*일)",
+    re.IGNORECASE,
+)
+_SHORT_YEAR_DATE_RE = re.compile(
+    r"(?<!\w)(?:от|до|дата|срок|к|по|date|dated|datum|vom|bis|due|du)[ \t]+(\d{1,2}[./]\d{1,2}[./]\d{2})(?!(?:[./\-]\d|\d))",
     re.IGNORECASE,
 )
 
 
+def _valid_iso_date(y: int, mo: int, d: int) -> str:
+    if not (1900 <= y <= 2100):
+        return ""
+    try:
+        return _dt.date(y, mo, d).isoformat()
+    except ValueError:
+        return ""
+
+
 def normalize_multilingual_date(raw: str) -> str:
-    """Normalize dates across EN/RU/DE/ES/FR/PT/IT/ZH/JA/KO into YYYY-MM-DD."""
+    """Normalize and calendar-validate dates across EN/RU/DE/ES/FR/PT/IT/ZH/JA/KO into YYYY-MM-DD."""
     s = (raw or "").strip().replace("«", "").replace("»", "")
     if not s:
         return ""
     m_cjk = re.match(r"^(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]?$", s)
     if m_cjk:
-        y, mo, d = int(m_cjk.group(1)), int(m_cjk.group(2)), int(m_cjk.group(3))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
-    m_iso = re.match(r"^(\d{4})[-./](\d{2})[-./](\d{2})", s)
+        return _valid_iso_date(int(m_cjk.group(1)), int(m_cjk.group(2)), int(m_cjk.group(3)))
+    m_iso = re.match(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})$", s)
     if m_iso:
-        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+        return _valid_iso_date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
     m_eu = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", s)
     if m_eu:
-        d, mo, y = int(m_eu.group(1)), int(m_eu.group(2)), int(m_eu.group(3))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+        return _valid_iso_date(int(m_eu.group(3)), int(m_eu.group(2)), int(m_eu.group(1)))
+    m_eu2 = re.match(r"^(\d{1,2})[./](\d{1,2})[./](\d{2})$", s)
+    if m_eu2:
+        yy = int(m_eu2.group(3))
+        y = (2000 + yy) if yy <= 69 else (1900 + yy)
+        return _valid_iso_date(y, int(m_eu2.group(2)), int(m_eu2.group(1)))
     m_dmy = re.match(r"^(\d{1,2})\s*\.?\s*(?:de\s+|del\s+)?([A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё]+)\s+(?:de\s+|del\s+)?(\d{4})$", s, re.IGNORECASE)
     if m_dmy:
         d, mword, y = int(m_dmy.group(1)), m_dmy.group(2).lower(), int(m_dmy.group(3))
         mo = _MONTH_MAP.get(mword)
-        if mo and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+        return _valid_iso_date(y, mo, d) if mo else ""
     m_mdy = re.match(r"^([A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё]+)\s+(\d{1,2}),?\s+(\d{4})$", s, re.IGNORECASE)
     if m_mdy:
         mword, d, y = m_mdy.group(1).lower(), int(m_mdy.group(2)), int(m_mdy.group(3))
         mo = _MONTH_MAP.get(mword)
-        if mo and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+        return _valid_iso_date(y, mo, d) if mo else ""
+    # Reject structurally numeric dates that already failed strict calendar validation (e.g. 31.02.2026)
+    if re.fullmatch(r"\d{1,4}[./-]\d{1,2}[./-]\d{1,4}", s):
+        return ""
     try:
         import dateparser  # type: ignore
 
         dt = dateparser.parse(s, languages=["en", "ru", "de", "es", "fr", "pt", "it", "zh", "ja", "ko"])
         if dt:
-            return dt.strftime("%Y-%m-%d")
+            return _valid_iso_date(dt.year, dt.month, dt.day)
     except Exception:
         pass
     return ""
+
+
 DOC_NUM_RE = re.compile(
-    r"(?:договор|контракт|сч[её]т|акт|упд|накладная|спецификация|приложение|приказ|№"
-    r"|contract|invoice|agreement|vertrag|rechnung|factura|facture|fattura|fatura|合同|发票|契約|請求書|계약|청구서)"
+    r"(?:(?<!\w)(?:договор|контракт|сч[её]т|акт|упд|накладная|спецификация|приложение|приказ"
+    r"|contract|invoice|agreement|vertrag|rechnung|factura|facture|fattura|fatura|合同|发票|契約|請求書|계약|청구서)|№)"
     r"(?:[ \t]{0,4}(?:№|N°|No\.?|Nr\.?|#|:))?[ \t]{0,4}([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{1,24})",
     re.IGNORECASE,
 )
 _MONEY_NUM = r"\d+(?:[\s\u00a0.,]\d{3})*(?:[.,]\d{1,2})?"
+_MONEY_WORDS = (
+    r"руб\.?|RUB|USD|EUR|Euro|евро|CHF|GBP|JPY|CNY|RMB|KRW|BRL\$?|PLN|zł|CZK|Kč|TRY|UAH|KZT|BYN"
+    r"|SEK|NOK|DKK|CAD|AUD|AED|ILS|INR|R\$|원|円|元"
+)
+_MONEY_SYMBOLS = r"[₽$€£¥₩₺₴₸₪₹]"
 MONEY_RE = re.compile(
     rf"(?:"
-    rf"(?<!\w)(?P<num_post>{_MONEY_NUM})\s*(?:(?:руб\.?|RUB|USD|EUR|Euro|евро|CHF|GBP|JPY|CNY|RMB|KRW|BRL|BRL\$|원|円|元)(?!\w)|[₽$€£¥₩])"
+    rf"(?<!\w)(?P<num_post>{_MONEY_NUM})\s*(?:(?:{_MONEY_WORDS})(?!\w)|{_MONEY_SYMBOLS})"
     rf"|"
-    rf"(?:(?<!\w)(?:EUR|USD|CHF|GBP|JPY|CNY|RMB|KRW|BRL|R\$)(?!\w)|[₽$€£¥₩])\s*(?P<num_pre>{_MONEY_NUM})(?!\w)"
+    rf"(?:(?<!\w)(?:{_MONEY_WORDS})(?!\w)|{_MONEY_SYMBOLS})\s*(?P<num_pre>{_MONEY_NUM})(?!\w)"
     rf")",
     re.IGNORECASE,
 )
+_CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("EUR", re.compile(r"€|(?<!\w)(?:eur|euro|евро)(?!\w)", re.IGNORECASE)),
+    ("USD", re.compile(r"(?<!R)(?<!BRL)\$|(?<!\w)usd(?!\w)", re.IGNORECASE)),
+    ("RUB", re.compile(r"₽|(?<!\w)(?:rub|руб\.?)(?!\w)", re.IGNORECASE)),
+    ("GBP", re.compile(r"£|(?<!\w)gbp(?!\w)", re.IGNORECASE)),
+    ("CHF", re.compile(r"(?<!\w)chf(?!\w)", re.IGNORECASE)),
+    ("PLN", re.compile(r"(?<!\w)(?:pln|zł)(?!\w)", re.IGNORECASE)),
+    ("CZK", re.compile(r"(?<!\w)(?:czk|kč)(?!\w)", re.IGNORECASE)),
+    ("TRY", re.compile(r"₺|(?<!\w)try(?!\w)", re.IGNORECASE)),
+    ("UAH", re.compile(r"₴|(?<!\w)uah(?!\w)", re.IGNORECASE)),
+    ("KZT", re.compile(r"₸|(?<!\w)kzt(?!\w)", re.IGNORECASE)),
+    ("BYN", re.compile(r"(?<!\w)byn(?!\w)", re.IGNORECASE)),
+    ("SEK", re.compile(r"(?<!\w)sek(?!\w)", re.IGNORECASE)),
+    ("NOK", re.compile(r"(?<!\w)nok(?!\w)", re.IGNORECASE)),
+    ("DKK", re.compile(r"(?<!\w)dkk(?!\w)", re.IGNORECASE)),
+    ("CAD", re.compile(r"(?<!\w)cad(?!\w)", re.IGNORECASE)),
+    ("AUD", re.compile(r"(?<!\w)aud(?!\w)", re.IGNORECASE)),
+    ("AED", re.compile(r"(?<!\w)aed(?!\w)", re.IGNORECASE)),
+    ("ILS", re.compile(r"₪|(?<!\w)ils(?!\w)", re.IGNORECASE)),
+    ("INR", re.compile(r"₹|(?<!\w)inr(?!\w)", re.IGNORECASE)),
+    ("BRL", re.compile(r"R\$|BRL\$?|(?<!\w)brl(?!\w)", re.IGNORECASE)),
+    ("JPY", re.compile(r"円|(?<!\w)jpy(?!\w)", re.IGNORECASE)),
+    ("CNY", re.compile(r"元|(?<!\w)(?:cny|rmb)(?!\w)", re.IGNORECASE)),
+    ("KRW", re.compile(r"₩|원|(?<!\w)krw(?!\w)", re.IGNORECASE)),
+    ("JPY", re.compile(r"¥")),
+)
+
+
+def extract_currency_code(raw: str) -> str:
+    """Extract normalized ISO-4217 3-letter currency code from a monetary string (or '' if none)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    for code, pat in _CURRENCY_PATTERNS:
+        if pat.search(s):
+            return code
+    return ""
 IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]{4}){2,7}(?:[\s\-]?[A-Z0-9]{1,4})?)\b")
 CASE_NUM_RE = re.compile(
     r"(?:BG-?Nr\.?|Aktenzeichen|Az\.|Kundennummer|Case[ \t]{0,4}(?:No\.?|#)|Expediente|Dossier|Дело[ \t]{0,4}№|Номер[ \t]{1,4}дела)(?:[ \t]{0,4}[:№#])?[ \t]{0,4}([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9\-/\.]{3,32})",
@@ -730,7 +796,7 @@ def _normalize_money_number(raw_num: str) -> str:
         if re.fullmatch(r"\d{1,3}(?:,\d{3})+", s):
             return s.replace(",", "")
         return s.replace(",", ".")
-    if re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}", s):
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", s):
         return s.replace(".", "")
     return s
 
@@ -748,7 +814,8 @@ def _extract_entities_chunk(
             mask_chars[idx] = " "
 
     def _add(etype: str, val: str, norm: str) -> None:
-        key = (etype, norm)
+        dedup_norm = f"{norm}:{extract_currency_code(val)}" if etype == "money" else norm
+        key = (etype, dedup_norm)
         if norm and key not in seen:
             seen.add(key)
             entities.append(
@@ -814,12 +881,23 @@ def _extract_entities_chunk(
 
     for m in DATE_RE.finditer(text):
         val = m.group(0)
-        norm = normalize_multilingual_date(val) or val.lower()
-        _add("date", val, norm)
+        norm = normalize_multilingual_date(val)
+        if norm:
+            _add("date", val, norm)
+
+    for m in _SHORT_YEAR_DATE_RE.finditer(text):
+        val = m.group(1)
+        norm = normalize_multilingual_date(val)
+        if norm:
+            _add("date", val, norm)
 
     for m in DOC_NUM_RE.finditer(text):
         val = m.group(1).strip(".,;:")
         if val.isdigit() and len(val) == 4 and 1900 <= int(val) <= 2100:
+            continue
+        if val.isdigit() and len(val) == 20:
+            continue
+        if normalize_multilingual_date(val):
             continue
         if any(ch.isdigit() for ch in val):
             _add("doc_number", val, val.lower())
@@ -886,6 +964,8 @@ DEFAULT_TAG_DEFINITIONS: list[dict[str, Any]] = [
     {"tag_type": "person", "label": "Персона / ФИО", "description": "Имена сотрудников, руководителей и контактных лиц", "regex_pattern": "", "table_column_hints": ["фио", "полное имя", "сотрудник", "руководитель", "контакт", "клиент", "получатель", "full name", "person name", "contact name"], "link_documents": True, "is_builtin": True},
     {"tag_type": "project", "label": "Проект / тема", "description": "Названия проектов, объектов и направлений", "regex_pattern": "", "table_column_hints": ["проект", "объект", "направление", "project"], "link_documents": True, "is_builtin": True},
     {"tag_type": "deadline", "label": "Срок / дедлайн", "description": "Крайние сроки исполнения и подачи документов", "regex_pattern": "", "table_column_hints": ["срок", "дедлайн", "frist", "deadline"], "link_documents": False, "is_builtin": True},
+    {"tag_type": "due_date", "label": "Срок оплаты", "description": "Крайняя дата оплаты счёта (Due date / Zahlbar bis / Срок оплаты)", "regex_pattern": r"(?<!\w)(?:срок\s+оплаты|оплатить\s+до|due\s+date|payment\s+due|payable\s+by|zahlbar\s+bis|fällig\s+am|zahlungsziel|échéance|vencimiento)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", "table_column_hints": ["срок оплаты", "due date", "zahlbar bis", "zahlungsziel"], "link_documents": False, "is_builtin": True},
+    {"tag_type": "expiry_date", "label": "Срок действия", "description": "Дата окончания действия договора/документа (Valid until / Gültig bis / Действует до)", "regex_pattern": r"(?<!\w)(?:действует\s+до|срок\s+действия\s+до|valid\s+until|expires\s+on|expiry\s+date|expiration\s+date|gültig\s+bis|vertragsende|laufzeit\s+bis)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", "table_column_hints": ["действует до", "valid until", "expiry date", "gültig bis"], "link_documents": False, "is_builtin": True},
     {"tag_type": "doctor", "label": "Врач / специалист", "description": "Лечащие врачи, профильные специалисты", "regex_pattern": "", "table_column_hints": ["врач", "доктор", "терапевт", "специалист", "arzt", "dr.", "doctor"], "link_documents": True, "is_builtin": True},
     {"tag_type": "clinic", "label": "Клиника / праксис", "description": "Медицинские клиники, больницы, лаборатории и праксисы", "regex_pattern": "", "table_column_hints": ["клиника", "поликлиника", "больница", "лаборатория", "praxis", "klinik", "krankenhaus", "mvz"], "link_documents": True, "is_builtin": True},
     {"tag_type": "medication", "label": "Назначение / препарат", "description": "Лекарства, рецепты, схемы и дозировки", "regex_pattern": "", "table_column_hints": ["препарат", "лекарство", "рецепт", "дозировка", "medikament", "rezept", "wirkstoff"], "link_documents": False, "is_builtin": True},
@@ -1408,6 +1488,8 @@ def normalize_tag_value(tag_type: str, raw_val: str) -> str:
         if len(digits) == 11 and digits.startswith("8"):
             digits = "7" + digits[1:]
         return digits if 7 <= len(digits) <= 15 else val.lower()
+    if tag_type in {"date", "due_date", "expiry_date", "deadline"}:
+        return normalize_multilingual_date(val) or val.lower()
     if tag_type == "money":
         m = re.search(rf"({_MONEY_NUM})", val)
         if m:
@@ -1444,7 +1526,8 @@ def extract_dynamic_tags_from_page_and_tables(
             return
         if tag_type == "doc_number" and norm.isdigit() and len(norm) == 4 and 1900 <= int(norm) <= 2100:
             return
-        key = (page_num, table_idx, tag_type, norm)
+        dedup_norm = f"{norm}:{extract_currency_code(clean_val)}" if tag_type == "money" else norm
+        key = (page_num, table_idx, tag_type, dedup_norm)
         if key not in seen:
             seen.add(key)
             results.append(
@@ -1778,6 +1861,63 @@ def _html_to_markdown(raw_html: str) -> tuple[str, str]:
     return conv.get_result()
 
 
+def normalize_image_orientation_bytes(raw_bytes: bytes) -> bytes:
+    """Apply EXIF orientation transpose when tag 0x0112 != 1 and return lossless PNG bytes."""
+    if not raw_bytes:
+        return raw_bytes
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            exif = img.getexif()
+            orient = exif.get(0x0112) if exif else None
+            if orient in (None, 1):
+                return raw_bytes
+            transposed = ImageOps.exif_transpose(img)
+            buf = io.BytesIO()
+            transposed.convert("RGB").save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return raw_bytes
+
+
+def convert_heic_to_png_bytes(file_path: Path) -> bytes | None:
+    """Convert HEIC/HEIF to EXIF-oriented RGB PNG bytes via pillow_heif or macOS sips."""
+    try:
+        import pillow_heif  # type: ignore[import-not-found]
+        from PIL import Image, ImageOps
+
+        pillow_heif.register_heif_opener()
+        with Image.open(file_path) as img:
+            oriented = ImageOps.exif_transpose(img)
+            buf = io.BytesIO()
+            oriented.convert("RGB").save(buf, format="PNG")
+            data = buf.getvalue()
+            if data:
+                return data
+    except Exception:
+        pass
+
+    if sys.platform == "darwin":
+        sips = Path("/usr/bin/sips")
+        if sips.is_file():
+            with tempfile.TemporaryDirectory(prefix="docvault_heic_") as td:
+                tmp_png = Path(td) / "converted.png"
+                try:
+                    proc = subprocess.run(
+                        [str(sips), "-s", "format", "png", str(file_path), "--out", str(tmp_png)],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and tmp_png.is_file():
+                        return normalize_image_orientation_bytes(tmp_png.read_bytes())
+                except Exception:
+                    return None
+    return None
+
+
 class DocumentParser:
     """Local CPU document parser using LiteParse (OCRia-nano) plus native Office/EML parsers."""
 
@@ -1796,6 +1936,7 @@ class DocumentParser:
         detect_repetition_loops: bool = True,
         extract_pdf_exhibits_enabled: bool = True,
         logs_dir: Path | None = None,
+        audio_cfg: Any = None,
     ) -> None:
         self.backend = backend
         self.cache_dir = cache_dir
@@ -1810,6 +1951,7 @@ class DocumentParser:
         self.detect_repetition_loops = bool(detect_repetition_loops)
         self.extract_pdf_exhibits_enabled = bool(extract_pdf_exhibits_enabled)
         self.logs_dir = logs_dir
+        self.audio_cfg = audio_cfg
         self._lazy_parser = TTLLazyModel(
             name=f"ocr:{backend}",
             loader=self._load_liteparse,
@@ -1862,6 +2004,29 @@ class DocumentParser:
 
     def close(self) -> None:
         self._lazy_parser.unload_if_idle(force=True)
+
+    def _run_with_parse_timeout(self, fn: Callable[[], Any]) -> Any:
+        if self.parse_timeout is None or self._pool_supported:
+            return fn()
+        timeout_sec = max(0.05, float(self.parse_timeout))
+        result_box: list[Any] = []
+        error_box: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result_box.append(fn())
+            except BaseException as exc:
+                error_box.append(exc)
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        th.join(timeout_sec)
+        if th.is_alive():
+            get_resource_guard().record_parse_timeout()
+            raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout}s)")
+        if error_box:
+            raise error_box[0]
+        return result_box[0] if result_box else None
 
     @staticmethod
     def _serialize_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
@@ -2052,6 +2217,23 @@ class DocumentParser:
             for idx, txt in enumerate(chunks, start=1):
                 pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
 
+        elif ext in {".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac", ".webm"}:
+            doc_type = "audio"
+            from .modules.audio_transcriber import transcribe_audio_file
+
+            audio_res = transcribe_audio_file(file_path, cfg=self.audio_cfg)
+            audio_md = str(audio_res.get("markdown") or "")
+            quality_warning = str(audio_res.get("warning") or "")
+            yaml_meta["audio_backend"] = str(audio_res.get("backend") or "metadata_only")
+            yaml_meta["audio_duration_sec"] = float(audio_res.get("duration_sec") or 0.0)
+            yaml_meta["audio_language"] = str(audio_res.get("language") or "")
+            chunks = self._split_text_pages(audio_md, chars_per_page=3500)
+            if len(chunks) > self.max_pages:
+                chunks = chunks[: self.max_pages]
+                truncated = True
+            for idx, txt in enumerate(chunks, start=1):
+                pages.append({"page_num": idx, "text": txt, "blocks": [], "needs_vlm_ocr": False})
+
         elif ext in {".html", ".htm"}:
             doc_type = "webpage"
             html_md, html_title = self._parse_html(file_path)
@@ -2169,10 +2351,42 @@ class DocumentParser:
 
         else:
             use_vision = self.apple_vision_enabled or str(self.backend or "").strip().lower() == "apple-vision"
-            if ext != ".pdf" and ext in VISUAL_OCR_EXTENSIONS and use_vision:
+            if ext in {".tif", ".tiff"} and use_vision:
                 try:
-                    vres = run_apple_vision_ocr(
+                    vres_multi = run_apple_vision_ocr_frames(
                         file_path.read_bytes(),
+                        max_frames=self.max_pages,
+                        cache_dir=self.cache_dir,
+                        logs_dir=self.logs_dir,
+                    )
+                    if vres_multi.get("ok") and vres_multi.get("frames"):
+                        pages = []
+                        for frame in vres_multi["frames"]:
+                            v_text = str(frame.get("text") or "")
+                            v_blocks = list(frame.get("blocks") or [])
+                            v_score = text_quality_score(v_text)
+                            v_loop, _ = detect_ocr_repetition_loop(v_text)
+                            pages.append(
+                                {
+                                    "page_num": int(frame.get("page_num") or (len(pages) + 1)),
+                                    "text": v_text,
+                                    "blocks": v_blocks,
+                                    "native_text": "",
+                                    "ocr_quality_score": v_score,
+                                    "ocr_loop_detected": bool(v_loop),
+                                    "needs_vlm_ocr": bool(v_loop)
+                                    or _needs_vlm_ocr(v_text, True, self.min_chars_per_page, blocks=v_blocks),
+                                }
+                            )
+                        truncated = bool(vres_multi.get("truncated"))
+                        doc_type = "image"
+                except Exception:
+                    pages = []
+            elif ext != ".pdf" and ext in VISUAL_OCR_EXTENSIONS and use_vision:
+                try:
+                    img_bytes = normalize_image_orientation_bytes(file_path.read_bytes())
+                    vres = run_apple_vision_ocr(
+                        img_bytes,
                         cache_dir=self.cache_dir,
                         logs_dir=self.logs_dir,
                     )
@@ -2229,13 +2443,14 @@ class DocumentParser:
                             except TypeError:
                                 pw_kwargs.pop("num_workers", None)
                                 temp_pw_parser = LiteParse(**pw_kwargs)
-                            res = temp_pw_parser.parse(file_path)
+                            res = self._run_with_parse_timeout(lambda: temp_pw_parser.parse(file_path))
                         else:
                             with self._lazy_parser.acquire() as parser:
-                                res = parser.parse(file_path)
+                                res = self._run_with_parse_timeout(lambda: parser.parse(file_path))
                     except Exception as exc:
                         if _is_parse_timeout_error(exc):
-                            get_resource_guard().record_parse_timeout()
+                            if not isinstance(exc, TimeoutError):
+                                get_resource_guard().record_parse_timeout()
                             raise TimeoutError(f"Parse timeout exceeded ({self.parse_timeout or 180}s)") from exc
                         raise
                     finally:
@@ -2455,66 +2670,44 @@ class DocumentParser:
         return _html_to_markdown(raw_html)
 
     def _parse_heic(self, file_path: Path) -> tuple[list[dict[str, Any]], str]:
-        """Convert HEIC/HEIF to temp PNG (pillow_heif or macOS sips) and run Apple Vision or LiteParse."""
+        """Convert HEIC/HEIF to EXIF-oriented PNG bytes and run Apple Vision or LiteParse."""
+        png_bytes = convert_heic_to_png_bytes(file_path)
+        if not png_bytes:
+            raise RuntimeError("HEIC/HEIF conversion requires pillow_heif or macOS /usr/bin/sips")
+
+        use_vision = self.apple_vision_enabled or str(self.backend or "").strip().lower() == "apple-vision"
+        if use_vision:
+            vres = run_apple_vision_ocr(
+                png_bytes,
+                cache_dir=self.cache_dir,
+                logs_dir=self.logs_dir,
+            )
+            if vres.get("ok"):
+                v_text = str(vres.get("text") or "")
+                v_blocks = list(vres.get("blocks") or [])
+                v_score = text_quality_score(v_text)
+                v_loop, _ = detect_ocr_repetition_loop(v_text)
+                return (
+                    [
+                        {
+                            "page_num": 1,
+                            "text": v_text,
+                            "blocks": v_blocks,
+                            "native_text": "",
+                            "ocr_quality_score": v_score,
+                            "ocr_loop_detected": bool(v_loop),
+                            "needs_vlm_ocr": bool(v_loop)
+                            or _needs_vlm_ocr(v_text, True, self.min_chars_per_page, blocks=v_blocks),
+                        }
+                    ],
+                    "",
+                )
+
         with tempfile.TemporaryDirectory(prefix="docvault_heic_") as td:
             tmp_png = Path(td) / "converted.png"
-            converted = False
-            try:
-                import pillow_heif  # type: ignore[import-not-found]
-                from PIL import Image
-
-                pillow_heif.register_heif_opener()
-                with Image.open(file_path) as img:
-                    img.convert("RGB").save(tmp_png, format="PNG")
-                converted = tmp_png.is_file()
-            except Exception:
-                converted = False
-
-            if not converted and sys.platform == "darwin":
-                sips = Path("/usr/bin/sips")
-                if sips.is_file():
-                    proc = subprocess.run(
-                        [str(sips), "-s", "format", "png", str(file_path), "--out", str(tmp_png)],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                        check=False,
-                    )
-                    converted = proc.returncode == 0 and tmp_png.is_file()
-
-            if not converted:
-                raise RuntimeError("HEIC/HEIF conversion requires pillow_heif or macOS /usr/bin/sips")
-
-            use_vision = self.apple_vision_enabled or str(self.backend or "").strip().lower() == "apple-vision"
-            if use_vision:
-                vres = run_apple_vision_ocr(
-                    tmp_png.read_bytes(),
-                    cache_dir=self.cache_dir,
-                    logs_dir=self.logs_dir,
-                )
-                if vres.get("ok"):
-                    v_text = str(vres.get("text") or "")
-                    v_blocks = list(vres.get("blocks") or [])
-                    v_score = text_quality_score(v_text)
-                    v_loop, _ = detect_ocr_repetition_loop(v_text)
-                    return (
-                        [
-                            {
-                                "page_num": 1,
-                                "text": v_text,
-                                "blocks": v_blocks,
-                                "native_text": "",
-                                "ocr_quality_score": v_score,
-                                "ocr_loop_detected": bool(v_loop),
-                                "needs_vlm_ocr": bool(v_loop)
-                                or _needs_vlm_ocr(v_text, True, self.min_chars_per_page, blocks=v_blocks),
-                            }
-                        ],
-                        "",
-                    )
-
+            tmp_png.write_bytes(png_bytes)
             with self._lazy_parser.acquire() as parser:
-                res = parser.parse(tmp_png)
+                res = self._run_with_parse_timeout(lambda: parser.parse(tmp_png))
             extracted = self._extract_liteparse_pages(res, offset=0, is_visual=True) or []
             for p in extracted:
                 p_txt = str(p.get("text") or "")
@@ -2925,10 +3118,11 @@ class DocumentParser:
 
     @staticmethod
     def _parse_odt(file_path: Path) -> str:
-        """Parse OpenDocument (.odt) paragraphs, headings, nested sections, and tables via native ZIP/XML."""
+        """Parse OpenDocument (.odt) paragraphs, headings, nested sections, and tables via hardened ZIP/XML."""
         import xml.etree.ElementTree as ET
         import zipfile
 
+        _validate_ooxml_zip(file_path)
         max_xml_bytes = 32 * 1024 * 1024
         max_col_repeat = 64
         with zipfile.ZipFile(file_path, "r") as zf:
@@ -2942,7 +3136,21 @@ class DocumentParser:
                 xml_bytes = xfh.read(max_xml_bytes + 1)
             if len(xml_bytes) > max_xml_bytes:
                 raise ValueError(f"ODT content.xml exceeds 32 MB limit: {file_path.name}")
-            root = ET.fromstring(xml_bytes)
+            if re.search(rb"<!(?:ENTITY|DOCTYPE)\b", xml_bytes, re.IGNORECASE):
+                raise ValueError(f"ODT XML DTD/entity declarations are blocked for security: {file_path.name}")
+            try:
+                from lxml import etree as lxml_etree  # type: ignore[import-untyped]
+
+                safe_parser = lxml_etree.XMLParser(
+                    resolve_entities=False,
+                    no_network=True,
+                    dtd_validation=False,
+                    load_dtd=False,
+                    huge_tree=False,
+                )
+                root: Any = lxml_etree.fromstring(xml_bytes, parser=safe_parser)
+            except ImportError:
+                root = ET.fromstring(xml_bytes)
 
         def _local_tag(tag: str) -> str:
             return tag.split("}", 1)[1] if "}" in tag else tag

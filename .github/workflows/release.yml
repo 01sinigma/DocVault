@@ -78,7 +78,7 @@ jobs:
           find "$STAGE" -type d -name "__pycache__" -prune -exec rm -rf {} +
           find "$STAGE" -type f -name "*.pyc" -delete
 
-          printf '{\n  "version": "%s",\n  "tag": "%s"\n}\n' "$VER" "$TAG" > "$STAGE/.docvault_version.json"
+          PIPELINE_JSON="$(python3 -c "import json; from pathlib import Path; from src.modules.release_manifest import build_version_manifest; m = build_version_manifest(Path('.')); m['version'] = '${VER}'; m['tag'] = '${TAG}'; Path('${STAGE}/.docvault_version.json').write_text(json.dumps(m, indent=2) + '\n', encoding='utf-8'); print(json.dumps({k: m[k] for k in ('schema_version', 'parse_version', 'chunk_version', 'tag_version')}))")"
 
           (
             cd dist_release
@@ -89,6 +89,7 @@ jobs:
           SHA="$(awk '{print $1}' dist_release/SHA256SUMS.txt)"
           {
             echo "## DocVault ${TAG}"
+            echo "<!-- docvault-pipeline: ${PIPELINE_JSON} -->"
             echo ""
             if [ -f CHANGELOG.md ]; then
               cat CHANGELOG.md
@@ -112,6 +113,9 @@ jobs:
               "dist_release/DocVault-${RELEASE_TAG}.zip" \
               "dist_release/SHA256SUMS.txt" \
               --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "DocVault ${RELEASE_TAG}" \
+              --notes-file release_notes.md
           else
             gh release create "${RELEASE_TAG}" \
               "dist_release/DocVault-${RELEASE_TAG}.zip" \

@@ -1,14 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Clock, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { ApiError, apiPost } from '../api';
 import { useI18n } from '../i18n';
+import type { NotifyFn } from '../types';
 
 interface Props {
+  encDbExists?: boolean;
   onUnlocked: () => Promise<void> | void;
-  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
+  notify: NotifyFn;
 }
 
-export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export function VaultUnlockBanner({ encDbExists = true, onUnlocked, notify }: Props) {
   const { t } = useI18n();
   const [passphrase, setPassphrase] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -16,6 +21,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState('');
   const [cooldownSec, setCooldownSec] = useState(0);
+  const formRef = useRef<HTMLFormElement | null>(null);
 
   useEffect(() => {
     if (cooldownSec <= 0) return;
@@ -24,6 +30,46 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
     }, 1000);
     return () => globalThis.clearInterval(timer);
   }, [cooldownSec]);
+
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (e.key === 'Tab' && formRef.current) {
+        const focusables = Array.from(
+          formRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          formRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !formRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !formRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
 
   async function handleUnlock(e: React.FormEvent) {
     e.preventDefault();
@@ -61,14 +107,17 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
 
   return (
     <div
-      className="dv-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+      id="vault-unlock-overlay"
+      className="dv-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="vault-unlock-title"
     >
       <form
+        ref={formRef}
+        tabIndex={-1}
         onSubmit={handleUnlock}
-        className="dv-modal-panel w-full max-w-md rounded-xl border p-6"
+        className="dv-modal-panel w-full max-w-md rounded-xl border p-6 outline-none"
         style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         <div className="mb-3 flex items-center gap-3">
@@ -92,7 +141,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
           className="mb-3 rounded-lg border p-2.5 text-xs leading-relaxed"
           style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
         >
-          {t('vaultUnlockInfo')}
+          {encDbExists ? t('vaultUnlockInfo') : t('vaultFirstRunInfo')}
         </p>
 
         <label htmlFor="vault-master-key-input" className="mb-1 block text-xs font-medium">
@@ -104,7 +153,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
             id="vault-master-key-input"
             type={showKey ? 'text' : 'password'}
             autoFocus
-            autoComplete="current-password"
+            autoComplete={encDbExists ? 'current-password' : 'new-password'}
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
             placeholder={t('vaultMasterKeyPlaceholder')}
@@ -114,7 +163,8 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
           <button
             type="button"
             onClick={() => setShowKey((prev) => !prev)}
-            aria-label={showKey ? 'Hide master key' : 'Show master key'}
+            aria-label={showKey ? t('vaultHideKeyAria') : t('vaultShowKeyAria')}
+            title={showKey ? t('vaultHideKeyAria') : t('vaultShowKeyAria')}
             className="absolute top-2 right-2 rounded p-1 hover:opacity-80"
             style={{ color: 'var(--text-muted)' }}
           >
@@ -151,7 +201,7 @@ export function VaultUnlockBanner({ onUnlocked, notify }: Props) {
           type="submit"
           disabled={busy || cooldownSec > 0 || !passphrase.trim()}
           className="flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-50"
-          style={{ background: 'var(--accent)' }}
+          style={{ background: 'var(--accent-solid)' }}
         >
           <ShieldCheck className="h-4 w-4" />
           {busy

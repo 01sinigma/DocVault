@@ -10,7 +10,7 @@ interface Props {
 
 function isLocalSafeImageSrc(src: string): boolean {
   if (!src) return false;
-  if (src.startsWith('/api/') && !src.startsWith('//')) return true;
+  if (/^\/api\/documents\/[0-9a-f]{64}\/pages\/\d+\/screenshot(?:\?.*)?$/i.test(src)) return true;
   if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(src)) return true;
   if (/^blob:(https?:\/\/|null\/)/i.test(src)) return true;
   return false;
@@ -144,16 +144,49 @@ function MarkdownImage({ src, alt }: ComponentPropsWithoutRef<'img'>) {
   );
 }
 
+function parseInternalDocLink(href: string): { docId: string; page: number; bboxRaw: string | null } | null {
+  if (!href.startsWith('/?')) return null;
+  try {
+    const u = new URL(href, 'https://docvault.invalid');
+    const docId = (u.searchParams.get('doc') || '').trim();
+    if (!/^[0-9a-f]{64}$/i.test(docId)) return null;
+    const rawPage = Number(u.searchParams.get('page') || '1');
+    const page = !Number.isNaN(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+    const bboxRaw = u.searchParams.get('bbox');
+    return { docId, page, bboxRaw };
+  } catch {
+    return null;
+  }
+}
+
 function MarkdownLink({ href, children }: ComponentPropsWithoutRef<'a'>) {
   const safe = getSafeLinkHref(href);
   if (!safe) {
     return <span>{children}</span>;
   }
+  const internalDoc = !safe.external ? parseInternalDocLink(safe.href) : null;
   return (
     <a
       href={safe.href}
       target={safe.external ? '_blank' : undefined}
       rel={safe.external ? 'noopener noreferrer' : undefined}
+      onClick={
+        internalDoc
+          ? (e) => {
+              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              window.dispatchEvent(
+                new CustomEvent('docvault:navigate', {
+                  detail: {
+                    docId: internalDoc.docId,
+                    page: internalDoc.page,
+                    bboxRaw: internalDoc.bboxRaw,
+                  },
+                }),
+              );
+            }
+          : undefined
+      }
     >
       {children}
     </a>

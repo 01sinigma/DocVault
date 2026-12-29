@@ -12,7 +12,7 @@ from typing import Any
 
 from . import crypto_vault
 from .config import HarnessConfig, normalize_folder_path
-from .crypto_vault import encrypt_bytes
+from .crypto_vault import VaultKeyError, encrypt_bytes
 from .db import HarnessDB
 from .logging_utils import log_event
 
@@ -102,6 +102,10 @@ def export_obsidian_vault(
         by_topic.setdefault(str(d.get("topic") or cfg.default_topic), []).append(d)
 
     passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+    if cfg.encrypt_vault and not export_plain and not passphrase:
+        raise VaultKeyError(
+            "Vault is locked: master key is required to export encrypted Obsidian bundle."
+        )
     files_map: dict[str, str] = {}
     links_written = 0
     entity_hubs: dict[tuple[str, str], dict[str, Any]] = {}
@@ -328,7 +332,11 @@ def export_obsidian_vault(
 
     bundle_file = vault_dir / "vault_bundle.enc"
     encrypted = False
-    if cfg.encrypt_vault and not export_plain and passphrase:
+    if cfg.encrypt_vault and not export_plain:
+        if not passphrase:
+            raise VaultKeyError(
+                "Vault is locked: master key is required to export encrypted Obsidian bundle."
+            )
         # Remove any stray plaintext .md files in obsidian_vault/ so no unencrypted index leaks
         for old_md in list(vault_dir.rglob("*.md")):
             old_md.unlink(missing_ok=True)

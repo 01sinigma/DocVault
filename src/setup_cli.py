@@ -475,6 +475,141 @@ def unregister_mcp_in_file(target_path: Path, server_key: str = "portable-doc-ha
     return True
 
 
+def workspace_mcp_paths(cfg: HarnessConfig) -> dict[str, Path]:
+    """Project-scoped MCP config files discovered when opening THIS folder as a workspace."""
+    root = cfg.root_dir
+    return {
+        "antigravity": root / ".agents" / "plugins" / "docvault-workspace" / "mcp_config.json",
+        "claude-code": root / ".mcp.json",
+        "cursor": root / ".cursor" / "mcp.json",
+        "vscode": root / ".vscode" / "mcp.json",
+        "gemini-cli": root / ".gemini" / "settings.json",
+        "codex": root / ".codex" / "config.toml",
+    }
+
+
+def _upsert_mcp_in_workspace_file(
+    target_path: Path,
+    server_entry: dict[str, Any],
+    *,
+    is_vscode: bool = False,
+    server_key: str = "portable-doc-harness",
+) -> bool:
+    """Non-destructively upsert DocVault's MCP server into a workspace config file, preserving sibling keys/servers."""
+    if target_path.suffix.lower() == ".toml":
+        doc = tomlkit.document()
+        if target_path.is_file():
+            try:
+                raw = target_path.read_text(encoding="utf-8")
+                if raw.strip():
+                    doc = tomlkit.parse(raw)
+            except Exception:
+                doc = tomlkit.document()
+        if "mcp_servers" not in doc or not isinstance(doc["mcp_servers"], dict):
+            doc["mcp_servers"] = tomlkit.table()
+        doc["mcp_servers"][server_key] = _toml_server_table(server_entry)
+        return _write_text_if_changed(target_path, tomlkit.dumps(doc))
+
+    data: dict[str, Any] = {}
+    if target_path.is_file():
+        try:
+            raw = target_path.read_text(encoding="utf-8").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+        except Exception:
+            data = {}
+    root_key = "servers" if is_vscode else "mcpServers"
+    entry_to_write = dict(server_entry)
+    if is_vscode:
+        entry_to_write.setdefault("type", "stdio")
+    servers = data.get(root_key)
+    if not isinstance(servers, dict):
+        servers = {}
+        data[root_key] = servers
+    servers[server_key] = entry_to_write
+    return _write_text_if_changed(target_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _extract_registered_entry(target_path: Path, server_key: str = "portable-doc-harness") -> dict[str, Any] | None:
+    if not target_path.is_file():
+        return None
+    try:
+        raw_text = target_path.read_text(encoding="utf-8")
+        if target_path.suffix.lower() == ".toml":
+            parsed = tomllib.loads(raw_text) if raw_text.strip() else {}
+            servers = parsed.get("mcp_servers")
+            if isinstance(servers, dict) and isinstance(servers.get(server_key), dict):
+                return dict(servers[server_key])
+            return None
+        parsed = json.loads(raw_text or "{}")
+        if not isinstance(parsed, dict):
+            return None
+        for root_key in ("mcpServers", "servers"):
+            servers = parsed.get(root_key)
+            if isinstance(servers, dict) and isinstance(servers.get(server_key), dict):
+                return dict(servers[server_key])
+        return None
+    except Exception:
+        return None
+
+
+def get_workspace_mcp_status(cfg: HarnessConfig, server_key: str = "portable-doc-harness") -> dict[str, dict[str, Any]]:
+    """Inspect all project-folder-scoped MCP config files and verify paths match this workspace."""
+    expected_root = str(cfg.root_dir)
+    expected_py = _venv_python(cfg.root_dir)
+    status_map: dict[str, dict[str, Any]] = {}
+    for client, path in workspace_mcp_paths(cfg).items():
+        exists = path.is_file()
+        entry = _extract_registered_entry(path, server_key=server_key)
+        registered = entry is not None
+        plugin_ok = True
+        if client == "antigravity":
+            plugin_ok = (path.parent / "plugin.json").is_file()
+        paths_current = False
+        if entry is not None:
+            env_map = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+            cmd_ok = str(entry.get("command") or "") == expected_py
+            pypath_ok = str(env_map.get("PYTHONPATH") or "") == expected_root
+            cwd_val = entry.get("cwd")
+            cwd_ok = (cwd_val is None) or (str(cwd_val) == expected_root)
+            paths_current = cmd_ok and pypath_ok and cwd_ok and plugin_ok
+        try:
+            rel_path = path.relative_to(cfg.root_dir).as_posix()
+        except ValueError:
+            rel_path = str(path)
+        status_map[client] = {
+            "path": str(path),
+            "rel_path": rel_path,
+            "exists": exists,
+            "registered": registered,
+            "paths_current": paths_current,
+            "plugin_manifest_ok": plugin_ok,
+        }
+    return status_map
+
+
+def unregister_all_global_mcp(server_key: str = "portable-doc-harness") -> dict[str, Any]:
+    """Remove DocVault from all global OS-level client MCP configs while keeping workspace-local files intact."""
+    removed_clients: list[str] = []
+    checked_paths: dict[str, str] = {}
+    for client, path in client_mcp_paths().items():
+        checked_paths[client] = str(path)
+        if is_mcp_registered_in_file(path, server_key=server_key):
+            try:
+                if unregister_mcp_in_file(path, server_key=server_key):
+                    removed_clients.append(client)
+            except Exception:
+                continue
+    return {
+        "ok": True,
+        "removed_clients": removed_clients,
+        "removed_count": len(removed_clients),
+        "checked_paths": checked_paths,
+    }
+
+
 def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     out_dir = cfg.mcp_configs_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -523,10 +658,29 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
     _write_text_if_changed(out_dir / "codex_config.toml", tomlkit.dumps(codex_doc))
     _write_text_if_changed(out_dir / "vscode_mcp.json", vscode_json)
 
-    # Project-scoped MCP configs (auto-discovered when opening the workspace)
-    _write_text_if_changed(cfg.root_dir / ".mcp.json", cursor_json)
-    _write_text_if_changed(cfg.root_dir / ".cursor" / "mcp.json", cursor_json)
-    _write_text_if_changed(cfg.root_dir / ".vscode" / "mcp.json", vscode_json)
+    # Project-scoped MCP configs (auto-discovered when opening THIS folder as a workspace; zero global OS pollution)
+    ws_paths = workspace_mcp_paths(cfg)
+    agy_plugin_dir = ws_paths["antigravity"].parent
+    _write_text_if_changed(
+        agy_plugin_dir / "plugin.json",
+        json.dumps({"name": "DocVault Workspace MCP"}, ensure_ascii=False, indent=2) + "\n",
+    )
+    _upsert_mcp_in_workspace_file(ws_paths["antigravity"], base_entry, is_vscode=False)
+    _upsert_mcp_in_workspace_file(ws_paths["claude-code"], cwd_entry, is_vscode=False)
+    _upsert_mcp_in_workspace_file(ws_paths["cursor"], cwd_entry, is_vscode=False)
+    _upsert_mcp_in_workspace_file(
+        ws_paths["vscode"],
+        {
+            "type": "stdio",
+            "command": py_bin,
+            "args": ["-m", "src.mcp_server"],
+            "cwd": root_str,
+            "env": base_entry["env"],
+        },
+        is_vscode=True,
+    )
+    _upsert_mcp_in_workspace_file(ws_paths["gemini-cli"], cwd_entry, is_vscode=False)
+    _upsert_mcp_in_workspace_file(ws_paths["codex"], cwd_entry, is_vscode=False)
 
     claude_cmd_bash = (
         f'claude mcp add -e PYTHONUTF8=1 -e PYTHONPATH="{root_str}" '
@@ -563,7 +717,17 @@ def generate_mcp_configs(cfg: HarnessConfig) -> Path:
         f"- **Detected OS / Python:** `{platform.system()} ({platform.machine()})` -> `{py_bin}`\n"
         f"- **Canonical Protocol:** [AGENTS.md](../AGENTS.md) | [Skill](../.agents/skills/docvault-mcp/SKILL.md)\n"
         f"- **Shared Streamable HTTP MCP:** `http://127.0.0.1:{cfg.web_port}{cfg.mcp_http_path}` (45 tools, 4 resources, 4 prompts; loopback-only alongside stdio configs)\n\n"
-        f"## Auto-Register MCP Globally\n\n"
+        f"## Project-Scoped MCP (Recommended — Zero Global System Files)\n\n"
+        f"Opening `{root_str}` directly as a workspace automatically provides project-local MCP configs:\n"
+        f"- **Antigravity:** `.agents/plugins/docvault-workspace/mcp_config.json` (+ `plugin.json`)\n"
+        f"- **Claude Code:** `.mcp.json`\n"
+        f"- **Cursor:** `.cursor/mcp.json`\n"
+        f"- **VS Code / Copilot:** `.vscode/mcp.json`\n"
+        f"- **Gemini CLI:** `.gemini/settings.json`\n"
+        f"- **Codex CLI:** `.codex/config.toml`\n\n"
+        f"Refresh after moving/copying the folder: `\"{py_bin}\" setup.py --mcp-configs`\n"
+        f"Remove from all global OS configs (keep project-only): `\"{py_bin}\" setup.py --unregister-mcp-all`\n\n"
+        f"## Optional: Auto-Register MCP Globally (Desktop-Only Apps)\n\n"
         f"```bash\n"
         f'"{py_bin}" setup.py --register-mcp antigravity\n'
         f'"{py_bin}" setup.py --register-mcp cursor\n'
@@ -881,7 +1045,11 @@ def run_doctor(cfg: HarnessConfig) -> dict[str, Any]:
     backups = sorted(
         list(cfg.backups_dir.glob("harness_*.db.enc"))
         + list(cfg.backups_dir.glob("harness_*.db"))
-        + list(cfg.backups_dir.glob("pre_update_*.db*")),
+        + list(cfg.backups_dir.glob("shutdown_*.db*"))
+        + list(cfg.backups_dir.glob("pre_update_*.db*"))
+        + list(cfg.backups_dir.glob("pre_migrate_*.db*"))
+        + list(cfg.backups_dir.glob("full_backup_*.zip"))
+        + list(cfg.backups_dir.glob("pre_reset_*.zip")),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
@@ -923,8 +1091,36 @@ def prepare_portable_bundle(cfg: HarnessConfig, *, offline: bool = True) -> dict
     }
 
 
+def _detect_installed_gpu_ort_pkg(py_bin: str) -> str:
+    code = (
+        "import importlib.metadata as m\n"
+        "for name in ('onnxruntime-gpu', 'onnxruntime-directml'):\n"
+        "    try:\n"
+        "        m.version(name)\n"
+        "        print(name)\n"
+        "        break\n"
+        "    except m.PackageNotFoundError:\n"
+        "        pass\n"
+    )
+    try:
+        proc = subprocess.run(
+            [py_bin, "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+            **_win_no_window_kwargs(),
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
 def _install_updated_deps(root_dir: Path) -> tuple[bool, str]:
     py_bin = _venv_python(root_dir)
+    gpu_pkg_before = _detect_installed_gpu_ort_pkg(py_bin)
     pkg_spec = ".[dev]" if importlib.util.find_spec("pytest") is not None else "."
     uv_bin = shutil.which("uv")
     if uv_bin:
@@ -942,32 +1138,74 @@ def _install_updated_deps(root_dir: Path) -> tuple[bool, str]:
         check=False,
         **_win_no_window_kwargs(),
     )
-    out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    return proc.returncode == 0, out.strip()
+    out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    if proc.returncode != 0:
+        if os.name == "nt" and any(
+            marker in out for marker in ("WinError 5", "WinError 32", "Access is denied", "being used by another process")
+        ):
+            marker_file = root_dir / "data" / "logs" / ".pending_deps_install"
+            try:
+                marker_file.parent.mkdir(parents=True, exist_ok=True)
+                marker_file.write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+            return True, "Deferred dependency update until Windows restart"
+        return False, out
+    if gpu_pkg_before:
+        _pip_install_args(py_bin, [gpu_pkg_before], uninstall=["onnxruntime"])
+    return True, out
 
 
 def run_post_update(cfg: HarnessConfig, *, install_deps: bool = False) -> dict[str, Any]:
-    """Executed in a clean subprocess after code update: runs v3+ DB migrations (Downgrade Guard), MCP sync, verify."""
-    from .db import HarnessDB
-
+    """Executed in a clean subprocess after code update: validates imports, MCP sync, and safe DB check."""
     if install_deps:
         dep_ok, dep_msg = _install_updated_deps(cfg.root_dir)
         if not dep_ok:
             return {"ok": False, "error": f"Dependency update failed: {dep_msg}"}
 
+    # Verify all core modules import cleanly on the updated codebase
+    for mod_name in ("src.config", "src.db", "src.parser", "src.ingest", "src.web_ui", "src.mcp_server"):
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            return {"ok": False, "error": f"Core module import failed ({mod_name}): {exc}"}
+
+    from .db import HarnessDB
+    from .vault_ipc import _ipc_dir, _socket_call
+
     cfg = HarnessConfig.load(cfg.config_path)
     cfg.save()
     cfg.ensure_directories()
-    rt_db = resolve_runtime_db_path(cfg)
-    db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
-    stats = db.get_stats()
     generate_mcp_configs(cfg)
-    seal_active_vault_session(cfg, force=False)
-    return {
-        "ok": True,
-        "schema_version": stats.get("schema_version"),
-        "documents": stats.get("documents", 0),
-    }
+
+    # Never upgrade harness.db.enc schema while an older launcher process is still serving requests
+    live_ping = _socket_call(_ipc_dir(cfg), {"cmd": "ping"}, timeout=0.3)
+    if live_ping and live_ping.get("ok"):
+        return {
+            "ok": True,
+            "schema_version": None,
+            "schema_migration": "deferred_until_restart",
+            "documents": None,
+        }
+
+    try:
+        rt_db = resolve_runtime_db_path(cfg)
+        db = HarnessDB(rt_db, embedding_dim=cfg.embedding_dimensions)
+        stats = db.get_stats()
+        seal_active_vault_session(cfg, force=False)
+        return {
+            "ok": True,
+            "schema_version": stats.get("schema_version"),
+            "documents": stats.get("documents", 0),
+        }
+    except VaultKeyError:
+        return {
+            "ok": True,
+            "vault_locked": True,
+            "schema_version": None,
+            "schema_migration": "deferred_until_unlock",
+            "documents": None,
+        }
 
 
 def main() -> None:
@@ -982,6 +1220,7 @@ def main() -> None:
     ap.add_argument("--mcp-configs", action="store_true")
     ap.add_argument("--register-mcp", choices=sorted(client_mcp_paths().keys()))
     ap.add_argument("--unregister-mcp", choices=sorted(client_mcp_paths().keys()))
+    ap.add_argument("--unregister-mcp-all", action="store_true", help="Remove DocVault from all global OS MCP configs (keep workspace-only)")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--doctor", action="store_true")
     ap.add_argument("--sync", action="store_true")
@@ -1046,6 +1285,11 @@ def main() -> None:
         # Fixed bug: call prune_non_vlm_screenshots(cfg.root_dir, parsed_dir=cfg.parsed_dir)
         res = db.prune_non_vlm_screenshots(cfg.root_dir, parsed_dir=cfg.parsed_dir)
         seal_active_vault_session(cfg, force=False)
+        _print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if args.unregister_mcp_all:
+        res = unregister_all_global_mcp()
         _print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 

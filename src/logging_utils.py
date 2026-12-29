@@ -23,6 +23,7 @@ _CARD_MASK_RE = re.compile(r"\b(\d{4})[ \-]?(\d{4})[ \-]?(\d{4})[ \-]?(\d{4})\b"
 _PHONE_INTL_RE = re.compile(r"(?<!\d)(\+\d{1,3}(?:[ \t\-.()]*\d){6,14})(?!\d)")
 _PHONE_PAREN_RE = re.compile(r"(?<!\d)((?:\d[ \t\-]*)?\([ \t]*\d{2,5}[ \t]*\)(?:[ \t\-.]*\d){5,10})(?!\d)")
 _EMAIL_MASK_RE = re.compile(r"\b([A-Za-z0-9._%+\-]{1,2})[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
+_URL_CRED_MASK_RE = re.compile(r"(https?://)([^/\s@'\"]+)@")
 _LONG_DIGITS_RE = re.compile(r"\b(\d{2})\d{6,16}(\d{2})\b")
 _HOME_MAC_RE = re.compile(r"/Users/[^/\s\"']+")
 _HOME_LINUX_RE = re.compile(r"/home/[^/\s\"']+")
@@ -162,7 +163,8 @@ def _mask_log_filenames(line: str, *, opaque: bool = False) -> str:
 
 
 def _mask_string(val: str, *, strict_paths: bool = False) -> str:
-    s = _IBAN_MASK_RE.sub(lambda m: f"{m.group(1)}***MASKED***", val)
+    s = _URL_CRED_MASK_RE.sub(r"\1***@", val)
+    s = _IBAN_MASK_RE.sub(lambda m: f"{m.group(1)}***MASKED***", s)
     s = _CARD_MASK_RE.sub(lambda m: f"{m.group(1)}********{m.group(4)}", s)
     s = _PHONE_INTL_RE.sub(_mask_phone, s)
     s = _PHONE_PAREN_RE.sub(_mask_phone, s)
@@ -184,6 +186,21 @@ def _mask_string(val: str, *, strict_paths: bool = False) -> str:
     return s
 
 
+_DIAG_DOC_FILE_KEYS = frozenset(
+    {
+        "filename",
+        "original_filename",
+        "source_path",
+        "archive_path",
+        "original_path",
+        "quarantine_path",
+        "md_path",
+        "json_path",
+        "screenshot_path",
+    }
+)
+
+
 def _sanitize_value(
     obj: Any,
     *,
@@ -191,6 +208,7 @@ def _sanitize_value(
     max_list_items: int,
     redact_filenames: bool = False,
     strict_privacy: bool = False,
+    redact_diag_strict: bool = False,
 ) -> Any:
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
@@ -207,9 +225,9 @@ def _sanitize_value(
                 out[out_k] = "[REDACTED]"
             elif collapse_text_fields and kl in _TEXT_LEN_FIELDS and isinstance(v, str):
                 out[out_k] = f"[len:{len(v)}]"
-            elif strict_privacy and kl in _PATH_AND_NAME_KEYS and isinstance(v, (str, Path)):
+            elif (strict_privacy and kl in _PATH_AND_NAME_KEYS or redact_diag_strict and kl in _DIAG_DOC_FILE_KEYS) and isinstance(v, (str, Path)):
                 out[out_k] = opaque_file_ref(v)
-            elif strict_privacy and kl in _PATH_AND_NAME_KEYS and isinstance(v, (list, tuple)):
+            elif (strict_privacy and kl in _PATH_AND_NAME_KEYS or redact_diag_strict and kl in _DIAG_DOC_FILE_KEYS) and isinstance(v, (list, tuple)):
                 limit = max(1, int(max_list_items))
                 out[out_k] = [
                     opaque_file_ref(x)
@@ -220,12 +238,13 @@ def _sanitize_value(
                         max_list_items=limit,
                         redact_filenames=redact_filenames,
                         strict_privacy=strict_privacy,
+                        redact_diag_strict=redact_diag_strict,
                     )
                     for x in v[:limit]
                 ]
-            elif strict_privacy and kl in _META_REDACT_KEYS and isinstance(v, str):
+            elif (strict_privacy or redact_diag_strict) and kl in _META_REDACT_KEYS and isinstance(v, str):
                 out[out_k] = _redact_meta(v)
-            elif strict_privacy and kl in _META_REDACT_KEYS and isinstance(v, (list, tuple)):
+            elif (strict_privacy or redact_diag_strict) and kl in _META_REDACT_KEYS and isinstance(v, (list, tuple)):
                 limit = max(1, int(max_list_items))
                 out[out_k] = [
                     _redact_meta(x)
@@ -236,15 +255,16 @@ def _sanitize_value(
                         max_list_items=limit,
                         redact_filenames=redact_filenames,
                         strict_privacy=strict_privacy,
+                        redact_diag_strict=redact_diag_strict,
                     )
                     for x in v[:limit]
                 ]
             elif redact_filenames and kl == "filename" and isinstance(v, (str, Path)):
-                out[out_k] = opaque_file_ref(v) if strict_privacy else _redact_filename(str(v))
+                out[out_k] = opaque_file_ref(v) if (strict_privacy or redact_diag_strict) else _redact_filename(str(v))
             elif redact_filenames and kl in _FILENAME_LIST_KEYS and isinstance(v, (list, tuple)):
                 limit = max(1, int(max_list_items))
                 out[out_k] = [
-                    (opaque_file_ref(x) if strict_privacy else _redact_filename(str(x)))
+                    (opaque_file_ref(x) if (strict_privacy or redact_diag_strict) else _redact_filename(str(x)))
                     if isinstance(x, (str, Path))
                     else _sanitize_value(
                         x,
@@ -252,13 +272,14 @@ def _sanitize_value(
                         max_list_items=limit,
                         redact_filenames=redact_filenames,
                         strict_privacy=strict_privacy,
+                        redact_diag_strict=redact_diag_strict,
                     )
                     for x in v[:limit]
                 ]
             elif redact_filenames and kl == "recent_logs" and isinstance(v, (list, tuple)):
                 limit = max(1, int(max_list_items))
                 out[out_k] = [
-                    _mask_log_filenames(_mask_string(x, strict_paths=strict_privacy), opaque=strict_privacy)
+                    _mask_log_filenames(_mask_string(x, strict_paths=strict_privacy), opaque=(strict_privacy or redact_diag_strict))
                     if isinstance(x, str)
                     else _sanitize_value(
                         x,
@@ -266,6 +287,7 @@ def _sanitize_value(
                         max_list_items=limit,
                         redact_filenames=redact_filenames,
                         strict_privacy=strict_privacy,
+                        redact_diag_strict=redact_diag_strict,
                     )
                     for x in v[:limit]
                 ]
@@ -276,6 +298,7 @@ def _sanitize_value(
                     max_list_items=max_list_items,
                     redact_filenames=redact_filenames,
                     strict_privacy=strict_privacy,
+                    redact_diag_strict=redact_diag_strict,
                 )
         return out
     if isinstance(obj, (list, tuple)):
@@ -287,6 +310,7 @@ def _sanitize_value(
                 max_list_items=limit,
                 redact_filenames=redact_filenames,
                 strict_privacy=strict_privacy,
+                redact_diag_strict=redact_diag_strict,
             )
             for x in obj[:limit]
         ]
@@ -312,14 +336,16 @@ def sanitize_diagnostics_payload(
     *,
     max_list_items: int = 100,
     redact_filenames: bool = False,
+    strict_privacy: bool = False,
 ) -> Any:
     """Recursively mask private home paths, credentials, tokens, and PII in diagnostic exports."""
     return _sanitize_value(
         obj,
-        collapse_text_fields=False,
+        collapse_text_fields=bool(strict_privacy),
         max_list_items=max_list_items,
-        redact_filenames=redact_filenames,
+        redact_filenames=redact_filenames or bool(strict_privacy),
         strict_privacy=False,
+        redact_diag_strict=bool(strict_privacy),
     )
 
 

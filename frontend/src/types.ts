@@ -4,12 +4,20 @@ export type DocInnerTab = 'overview' | 'markdown' | 'tables' | 'tags' | 'links';
 
 export type AnalysisStatus = 'raw' | 'verified_agent' | 'needs_recheck';
 
+export interface NotifyAction {
+  label: string;
+  onClick: () => void;
+}
+
+export type NotifyFn = (msg: string, kind?: 'info' | 'ok' | 'err', action?: NotifyAction) => void;
+
 export interface VaultStatus {
   encrypt_vault: boolean;
   vault_locked: boolean;
   key_source: string;
   has_key_in_memory: boolean;
   enc_db_exists: boolean;
+  recovery_key_backed_up?: boolean;
 }
 
 export interface LocaleMeta {
@@ -200,6 +208,7 @@ export interface StatusInfo {
   vault_locked: boolean;
   key_source?: string;
   reranker_enabled: boolean;
+  modules?: ModulesFlags;
   ui_url?: string;
   auto_open_ui?: boolean;
   auto_open_ui_cooldown_sec?: number;
@@ -259,6 +268,8 @@ export interface DocItem {
   folder_context?: string;
   deleted_at?: string;
   original_topic?: string;
+  display_title?: string;
+  is_standalone?: boolean | number;
 }
 
 export interface DocPage {
@@ -334,12 +345,19 @@ export interface DossierItem {
 }
 
 export interface ArchiveLintFinding {
+  check?: string;
   code?: string;
   severity?: string;
   kind?: string;
   doc_id?: string;
   path?: string;
   message: string;
+  ev?: {
+    d?: string;
+    p?: number;
+    q?: string;
+    u?: string;
+  };
 }
 
 export interface ArchiveLintResult {
@@ -455,6 +473,22 @@ export interface ExtractionStats {
   ocr_backend: string;
 }
 
+export interface AiAnalysisDiff {
+  checked_at: string;
+  actor: string;
+  changed_fields: string[];
+  prev_topic: string;
+  topic: string;
+  prev_filename: string;
+  filename: string;
+  prev_doc_date: string;
+  doc_date: string;
+  prev_summary: string;
+  summary: string;
+  prev_analysis_status: string;
+  analysis_status: string;
+}
+
 export interface DocDetail extends DocItem {
   outline: Array<{ level: number; title: string; page: number }>;
   entities: Array<{ entity_type: string; value: string; normalized_value: string; page_num: number }>;
@@ -480,6 +514,7 @@ export interface DocDetail extends DocItem {
   folder_context?: string;
   analysis_stages?: AnalysisStages;
   extraction_stats?: ExtractionStats;
+  last_ai_diff?: AiAnalysisDiff | null;
 }
 
 export interface MemoryItem {
@@ -546,16 +581,26 @@ export interface NotebookItem {
 
 export interface QuarantineItem {
   filename: string;
-  quarantined_path: string;
-  error_reason: string;
-  status: string;
+  size_bytes?: number;
+  error?: string;
+  quarantined_path?: string;
+  error_reason?: string;
+  status?: string;
 }
 
 export interface GraphNode {
   id: string;
-  node_type?: 'document' | 'entity' | 'topic';
+  node_type?: 'document' | 'entity' | 'topic' | 'dossier' | 'event';
   label: string;
+  display_title?: string;
+  entity_key?: string;
+  can_compile_dossier?: boolean;
+  is_standalone?: boolean | number;
   filename: string;
+  original_filename?: string;
+  doc_date?: string;
+  doc_type?: string;
+  updated_at?: string;
   topic: string;
   summary: string;
   page_count: number;
@@ -600,9 +645,21 @@ export interface GraphData {
   doc_node_count?: number;
   entity_node_count?: number;
   topic_node_count?: number;
+  dossier_node_count?: number;
+  event_node_count?: number;
+  preset?: 'documents' | 'entities' | 'meanings' | string;
   edge_count: number;
   raw_relations_total?: number;
   proposed_edge_count?: number;
+}
+
+export interface WorkspaceMcpClientInfo {
+  path: string;
+  rel_path: string;
+  exists: boolean;
+  registered: boolean;
+  paths_current: boolean;
+  plugin_manifest_ok?: boolean;
 }
 
 export interface ConnectInfo {
@@ -611,6 +668,9 @@ export interface ConnectInfo {
   parsed_dir: string;
   mcp_configs_dir: string;
   project_mcp_files: string[];
+  workspace_clients?: Record<string, WorkspaceMcpClientInfo>;
+  workspace_all_ready?: boolean;
+  any_global_registered?: boolean;
   encrypt_vault: boolean;
   mcp_data_notice: string;
   registered_clients: Record<string, boolean>;
@@ -632,6 +692,7 @@ export interface BackupItem {
   path: string;
   size_bytes: number;
   encrypted: boolean;
+  kind?: 'db_only' | 'full_bundle';
   modified_at: string;
 }
 
@@ -675,8 +736,17 @@ export interface SystemUpdateInfo {
   remote_commit?: string;
   remote_version?: string;
   dirty_tracked?: boolean;
+  dirty_files?: string[];
+  remote_changed_files?: string[];
+  conflicting_files?: string[];
+  local_pipeline?: Record<string, number>;
+  remote_pipeline?: Record<string, number>;
+  pipeline_changes?: string[];
+  update_kind?: 'up_to_date' | 'software_only' | 'pipeline_upgrade' | string;
   update_available: boolean;
   can_auto_update?: boolean;
+  can_autostash_update?: boolean;
+  knowledge_base_protected?: boolean;
   commits_behind: number;
   commits_ahead?: number;
   changelog: string[];
@@ -725,6 +795,9 @@ export interface JobStatus {
   detail?: string;
   error?: string | null;
   result?: Record<string, unknown> | null;
+  elapsed_sec?: number;
+  idle_sec?: number;
+  stalled?: boolean;
 }
 
 export interface UpgradeCounts {
@@ -797,4 +870,101 @@ export interface ArchiveUpgradeResult {
 export interface LiveEvent {
   type: 'state_changed' | 'job_progress' | 'navigate' | 'vault_locked';
   data: Record<string, unknown>;
+}
+
+export interface ModulesFlags {
+  smart_titles: boolean;
+  orphan_triage: boolean;
+  semantic_graph: boolean;
+  audio_local: boolean;
+  github_update_modal: boolean;
+}
+
+export interface ModulesStatusResponse {
+  ok: boolean;
+  modules: ModulesFlags;
+  definitions: Array<{ id: string; title: string; description: string }>;
+  audio: {
+    backend: string;
+    model_size: string;
+    language: string;
+    compute_type: string;
+    max_duration_sec: number;
+    extensions: string[];
+    runtime: {
+      preferred_backend: string;
+      whisper_available: boolean;
+      mlx_whisper_installed: boolean;
+      faster_whisper_installed: boolean;
+    };
+  };
+  ner: {
+    enabled: boolean;
+    installed: boolean;
+    model_name: string;
+  };
+}
+
+export interface OrphanCandidate {
+  doc_id: string;
+  filename: string;
+  display_title: string;
+  topic: string;
+  score: number;
+  reason: string;
+}
+
+export interface OrphanItem {
+  doc_id: string;
+  filename: string;
+  display_title: string;
+  topic: string;
+  doc_date: string;
+  page_count: number;
+  chars_count: number;
+  analysis_status: string;
+  is_standalone: boolean;
+  diagnosis: 'empty_or_low_text' | 'has_link_candidates' | 'unreviewed_raw' | 'standalone_candidate' | string;
+  candidates: OrphanCandidate[];
+}
+
+export interface OrphanTriageResponse {
+  ok: boolean;
+  total_orphans: number;
+  standalone_count: number;
+  breakdown: Record<string, number>;
+  items: OrphanItem[];
+}
+
+export interface VlmPageQueueItem {
+  doc_id: string;
+  filename: string;
+  topic?: string;
+  page_num: number;
+  ocr_quality_score?: number;
+  ocr_loop_detected?: boolean;
+}
+
+export interface DailyBriefResponse {
+  upcoming_events: EventItem[];
+  open_todos: TodoItem[];
+  needs_review_docs: DocItem[];
+  needs_vlm_pages: VlmPageQueueItem[];
+  recent_memories: MemoryItem[];
+  stats?: HarnessStats;
+}
+
+export interface CompareDocsResponse {
+  ok: boolean;
+  old_doc_id: string;
+  new_doc_id: string;
+  old_filename: string;
+  new_filename: string;
+  old_display_title?: string;
+  new_display_title?: string;
+  doc_date_diff: { old: string; new: string; changed: boolean };
+  table_count_diff: { old: number; new: number; delta: number };
+  money_tags_diff: { added: string[]; removed: string[]; unchanged: string[] };
+  diff: string;
+  diff_truncated: boolean;
 }

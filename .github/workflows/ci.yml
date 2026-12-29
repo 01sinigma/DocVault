@@ -25,6 +25,11 @@ jobs:
           npm run build
           npm test
           test -f dist/index.html
+          if [ -n "$(git status --porcelain dist)" ]; then
+            echo "frontend/dist is out of sync with frontend/src — run 'cd frontend && npm run build' and commit frontend/dist." >&2
+            git status --short dist >&2
+            exit 1
+          fi
 
   test:
     strategy:

@@ -12,9 +12,10 @@ import shutil
 import sqlite3
 import struct
 import threading
+import zipfile
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
 import numpy as np
@@ -488,6 +489,8 @@ class HarnessDB:
             ("prompt_injection_risk", "TEXT DEFAULT ''"),
             ("extraction_profile", "TEXT DEFAULT ''"),
             ("searchable_pdf_applied", "INTEGER DEFAULT 0"),
+            ("display_title", "TEXT DEFAULT ''"),
+            ("is_standalone", "INTEGER DEFAULT 0"),
         ):
             if col_name not in doc_cols:
                 conn.execute(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def};")
@@ -570,6 +573,79 @@ class HarnessDB:
                     "Обновите приложение перед запуском, чтобы не повредить данные."
                 )
 
+            has_existing_docs_tbl = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents' LIMIT 1"
+                ).fetchone()
+            )
+            needs_mig_backup = False
+            if has_existing_docs_tbl and 0 <= cur_ver < SCHEMA_VERSION:
+                if cur_ver == 0:
+                    try:
+                        needs_mig_backup = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]) > 0
+                    except Exception:
+                        needs_mig_backup = True
+                else:
+                    needs_mig_backup = True
+            if needs_mig_backup:
+                try:
+                    raw_conn = getattr(conn, "_conn", conn)
+                    if sess is not None:
+                        mig_bytes = raw_conn.serialize()
+                    else:
+                        mem_copy = sqlite3.connect(":memory:")
+                        try:
+                            raw_conn.backup(mem_copy)
+                            mig_bytes = mem_copy.serialize()
+                        finally:
+                            mem_copy.close()
+                    cfg_ref = getattr(sess, "_cfg", None) if sess is not None else None
+                    if cfg_ref is not None and getattr(cfg_ref, "backups_dir", None) is not None:
+                        mig_backups_dir = Path(cfg_ref.backups_dir)
+                    else:
+                        base_db_path = sess.enc_db_path if sess is not None else self.db_path
+                        mig_backups_dir = (
+                            base_db_path.parent.parent / "backups"
+                            if base_db_path.parent.name == "db"
+                            else base_db_path.parent / "backups"
+                        )
+                    mig_backups_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    if sess is not None and sess.passphrase:
+                        mig_target = mig_backups_dir / f"pre_migrate_v{cur_ver}_to_v{SCHEMA_VERSION}_{stamp}.db.enc"
+                        idx = 1
+                        while mig_target.exists():
+                            mig_target = (
+                                mig_backups_dir / f"pre_migrate_v{cur_ver}_to_v{SCHEMA_VERSION}_{stamp}_{idx}.db.enc"
+                            )
+                            idx += 1
+                        _atomic_write_bytes_safe(
+                            mig_target,
+                            encrypt_bytes(mig_bytes, sess.passphrase, kind="sqlite_backup"),
+                        )
+                    else:
+                        mig_target = mig_backups_dir / f"pre_migrate_v{cur_ver}_to_v{SCHEMA_VERSION}_{stamp}.db"
+                        idx = 1
+                        while mig_target.exists():
+                            mig_target = (
+                                mig_backups_dir / f"pre_migrate_v{cur_ver}_to_v{SCHEMA_VERSION}_{stamp}_{idx}.db"
+                            )
+                            idx += 1
+                        _atomic_write_bytes_safe(mig_target, mig_bytes)
+                    old_migs = sorted(
+                        [
+                            p
+                            for p in mig_backups_dir.glob("pre_migrate_*")
+                            if p.is_file() and (p.name.endswith(".db") or p.name.endswith(".db.enc"))
+                        ],
+                        key=lambda p: (p.stat().st_mtime_ns, p.name),
+                        reverse=True,
+                    )
+                    for old in old_migs[5:]:
+                        old.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS folders (
@@ -632,6 +708,8 @@ class HarnessDB:
                     prompt_injection_risk TEXT DEFAULT '',
                     extraction_profile TEXT DEFAULT '',
                     searchable_pdf_applied INTEGER DEFAULT 0,
+                    display_title TEXT DEFAULT '',
+                    is_standalone INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -1098,6 +1176,14 @@ class HarnessDB:
         with self._connect() as conn:
             return conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)).fetchone() is not None
 
+    def is_document_trashed(self, doc_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(deleted_at, '') AS deleted_at FROM documents WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            return bool(row and str(row["deleted_at"]).strip())
+
     # ------------------------------------------------------------------
     # Nested folder management (v3)
     # ------------------------------------------------------------------
@@ -1501,6 +1587,8 @@ class HarnessDB:
         chunk_version: int | None = None,
         tag_version: int | None = None,
         embed_signature: str | None = None,
+        display_title: str | None = None,
+        is_standalone: bool | int | None = None,
         sections: list[dict[str, Any]] | None = None,
         exhibits: list[dict[str, Any]] | None = None,
         prompt_injection_risk: str | None = None,
@@ -1606,6 +1694,17 @@ class HarnessDB:
                 if searchable_pdf_applied is not None
                 else int((existing["searchable_pdf_applied"] if existing else 0) or 0)
             )
+            if existing and "display_title" in existing_locked:
+                final_display_title = str(existing["display_title"] or "")
+            elif display_title is not None:
+                final_display_title = str(display_title or "")
+            else:
+                final_display_title = str((existing["display_title"] if existing and "display_title" in existing.keys() else "") or "")
+            final_is_standalone = (
+                (1 if is_standalone else 0)
+                if is_standalone is not None
+                else int((existing["is_standalone"] if existing and "is_standalone" in existing.keys() else 0) or 0)
+            )
 
             conn.execute(
                 """
@@ -1621,9 +1720,9 @@ class HarnessDB:
                     centroid_blob, recheck_requested, recheck_reason,
                     parse_version, chunk_version, tag_version, embed_signature,
                     deleted_at, sections_json, exhibits_json, prompt_injection_risk,
-                    extraction_profile, searchable_pdf_applied,
+                    extraction_profile, searchable_pdf_applied, display_title, is_standalone,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'standard', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'standard', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(doc_id) DO UPDATE SET
                     filename = excluded.filename,
                     source_path = excluded.source_path,
@@ -1670,6 +1769,8 @@ class HarnessDB:
                     prompt_injection_risk = excluded.prompt_injection_risk,
                     extraction_profile = excluded.extraction_profile,
                     searchable_pdf_applied = excluded.searchable_pdf_applied,
+                    display_title = excluded.display_title,
+                    is_standalone = excluded.is_standalone,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -1718,6 +1819,8 @@ class HarnessDB:
                     final_pi_risk,
                     final_ext_profile,
                     final_searchable_pdf,
+                    final_display_title,
+                    final_is_standalone,
                     created_at,
                     now,
                 ),
@@ -1732,6 +1835,8 @@ class HarnessDB:
         chunk_version: int | None = None,
         tag_version: int | None = None,
         embed_signature: str | None = None,
+        display_title: str | None = None,
+        is_standalone: bool | int | None = None,
     ) -> None:
         sets: list[str] = []
         params: list[Any] = []
@@ -2097,33 +2202,36 @@ class HarnessDB:
                 ).strip()
                 if len(norm_val) < 4 or _BARE_YEAR_RE.match(norm_val) or _ISO_OR_DOT_DATE_RE.match(norm_val):
                     continue
-                if norm_val in seen_norms:
+                norm_fold = norm_val.casefold()
+                if norm_fold in seen_norms:
                     continue
-                seen_norms.add(norm_val)
+                seen_norms.add(norm_fold)
+                variants = tuple(dict.fromkeys([norm_val, norm_fold, norm_val.upper()]))
+                v_ph = ",".join("?" for _ in variants)
                 matches_tag = conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT dt.doc_id
                     FROM document_tags dt
                     JOIN documents d ON d.doc_id = dt.doc_id
-                    WHERE dt.normalized_value = ?
+                    WHERE dt.normalized_value IN ({v_ph})
                       AND COALESCE(dt.status, 'auto') != 'rejected'
                       AND d.is_active = 1
                       AND COALESCE(d.deleted_at, '') = ''
                       AND d.doc_id != ?
                     """,
-                    (norm_val, doc_id),
+                    (*variants, doc_id),
                 ).fetchall()
                 matches_ent = conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT e.doc_id
                     FROM entities e
                     JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE e.normalized_value = ?
+                    WHERE e.normalized_value IN ({v_ph})
                       AND d.is_active = 1
                       AND COALESCE(d.deleted_at, '') = ''
                       AND d.doc_id != ?
                     """,
-                    (norm_val, doc_id),
+                    (*variants, doc_id),
                 ).fetchall()
                 targets = sorted({str(r["doc_id"]) for r in (*matches_tag, *matches_ent)})
                 if not targets or len(targets) > cap:
@@ -2427,9 +2535,15 @@ class HarnessDB:
                 matches = conn.execute(
                     """
                     SELECT DISTINCT doc_id FROM (
-                        SELECT doc_id FROM documents WHERE doc_id != ? AND doc_date = ? AND COALESCE(doc_date_source, 'extracted') != 'mtime_fallback'
+                        SELECT doc_id FROM documents
+                        WHERE doc_id != ? AND doc_date = ?
+                          AND COALESCE(deleted_at, '') = ''
+                          AND COALESCE(doc_date_source, 'extracted') != 'mtime_fallback'
                         UNION ALL
-                        SELECT doc_id FROM events WHERE doc_id != '' AND doc_id != ? AND event_date = ?
+                        SELECT e.doc_id FROM events e
+                        JOIN documents d ON d.doc_id = e.doc_id
+                        WHERE e.doc_id != '' AND e.doc_id != ? AND e.event_date = ?
+                          AND COALESCE(d.deleted_at, '') = ''
                     )
                     LIMIT ?
                     """,
@@ -2490,7 +2604,10 @@ class HarnessDB:
                     """
                     SELECT DISTINCT e.doc_id
                     FROM entities e
+                    JOIN documents d ON d.doc_id = e.doc_id
                     WHERE e.entity_type = ? AND e.normalized_value = ? AND e.doc_id != ?
+                      AND d.is_active = 1
+                      AND COALESCE(d.deleted_at, '') = ''
                       AND NOT EXISTS (
                           SELECT 1 FROM document_tags dt
                           WHERE dt.doc_id = e.doc_id AND dt.tag_type = e.entity_type
@@ -2521,7 +2638,9 @@ class HarnessDB:
         return new_relations
 
     def _collect_active_centroids_conn(self, conn: sqlite3.Connection) -> tuple[list[str], np.ndarray]:
-        doc_rows = conn.execute("SELECT doc_id, centroid_blob FROM documents WHERE is_active = 1").fetchall()
+        doc_rows = conn.execute(
+            "SELECT doc_id, centroid_blob FROM documents WHERE is_active = 1 AND COALESCE(deleted_at, '') = ''"
+        ).fetchall()
         missing_ids = [r["doc_id"] for r in doc_rows if not r["centroid_blob"]]
         pages_by_doc: dict[str, list[np.ndarray]] = {}
         if missing_ids:
@@ -2669,6 +2788,83 @@ class HarnessDB:
     # Search: Exact + Hybrid with sqlite-vec KNN
     # ------------------------------------------------------------------
 
+    _YO_ROOT_SWAPS: tuple[tuple[str, str], ...] = (
+        ("счет", "счёт"),
+        ("расчет", "расчёт"),
+        ("учет", "учёт"),
+        ("отчет", "отчёт"),
+        ("зачет", "зачёт"),
+        ("платеж", "платёж"),
+        ("прием", "приём"),
+        ("заем", "заём"),
+        ("объем", "объём"),
+        ("подъем", "подъём"),
+        ("съем", "съём"),
+        ("жилье", "жильё"),
+        ("договоренн", "договорённ"),
+        ("истек", "истёк"),
+        ("алена", "алёна"),
+        ("артем", "артём"),
+        ("федор", "фёдор"),
+        ("семен", "семён"),
+        ("петр", "пётр"),
+    )
+
+    @classmethod
+    def _expand_yo_variants(cls, text: str) -> list[str]:
+        raw = str(text or "").strip()
+        if not raw:
+            return []
+        out: list[str] = [raw]
+        seen: set[str] = {raw.casefold()}
+
+        def _push(cand: str) -> None:
+            cf = cand.casefold()
+            if cand and cf not in seen:
+                seen.add(cf)
+                out.append(cand)
+
+        if "ё" in raw or "Ё" in raw:
+            _push(raw.replace("ё", "е").replace("Ё", "Е"))
+        low = raw.casefold()
+        for plain, yo in cls._YO_ROOT_SWAPS:
+            if plain in low:
+                _push(re.sub(re.escape(plain), yo, raw, flags=re.IGNORECASE))
+            if yo in low:
+                _push(re.sub(re.escape(yo), plain, raw, flags=re.IGNORECASE))
+        return out
+
+    @classmethod
+    def _build_fts_or_expr(cls, tokens: list[str], *, prefix: bool = True) -> str:
+        terms: list[str] = []
+        seen: set[str] = set()
+        for tok in tokens[:8]:
+            for var in cls._expand_yo_variants(tok):
+                clean = var.replace('"', "").strip()
+                if not clean:
+                    continue
+                term = f'"{clean}"*' if (prefix and len(clean) >= 4) else f'"{clean}"'
+                t_key = term.casefold()
+                if t_key not in seen:
+                    seen.add(t_key)
+                    terms.append(term)
+                # For longer inflected Cyrillic words (>=6 chars), also add trimmed 5+ char root prefix
+                if (
+                    prefix
+                    and len(clean) >= 6
+                    and clean.isalpha()
+                    and clean[-1].casefold() in "аяыиуеоюё"
+                    and any("а" <= ch.casefold() <= "я" or ch.casefold() == "ё" for ch in clean)
+                ):
+                    stem = clean[:-1]
+                    if len(stem) >= 5:
+                        st_term = f'"{stem}"*'
+                        st_key = st_term.casefold()
+                        if st_key not in seen:
+                            seen.add(st_key)
+                            terms.append(st_term)
+        return " OR ".join(terms)
+
     def find_exact(
         self,
         query: str,
@@ -2681,9 +2877,13 @@ class HarnessDB:
         if not q:
             return {"query": "", "entity_matches": [], "text_matches": []}
         digits_only = "".join(ch for ch in q if ch.isdigit())
-        q_fold = q.casefold()
-        q_fold_pat = f"%{q_fold}%"
+        q_variants = self._expand_yo_variants(q)[:4]
+        q_folds = [v.casefold() for v in q_variants]
+        q_fold_pats = [f"%{vf}%" for vf in q_folds]
         trash_sql = "" if include_trashed else " AND COALESCE(d.deleted_at, '') = ''"
+
+        def _or_like(col_expr: str) -> str:
+            return "(" + " OR ".join(f"{col_expr} LIKE ?" for _ in q_fold_pats) + ")"
 
         with self._connect() as conn:
             if digits_only and len(digits_only) >= 4:
@@ -2692,7 +2892,7 @@ class HarnessDB:
                     f"""
                     SELECT e.doc_id, d.filename, d.topic, e.page_num, e.entity_type, e.value, e.normalized_value
                     FROM entities e JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE (e.normalized_value LIKE ? OR u_lower(e.value) LIKE ?){trash_sql}
+                    WHERE (e.normalized_value LIKE ? OR {_or_like('u_lower(e.value)')}){trash_sql}
                       AND NOT EXISTS (
                           SELECT 1 FROM document_tags dt
                           WHERE dt.doc_id = e.doc_id AND dt.page_num = e.page_num
@@ -2701,24 +2901,24 @@ class HarnessDB:
                       )
                     LIMIT ?
                     """,
-                    (d_pat, q_fold_pat, limit),
+                    (d_pat, *q_fold_pats, limit),
                 ).fetchall()
                 tag_rows = conn.execute(
                     f"""
                     SELECT t.doc_id, d.filename, d.topic, t.page_num, t.table_idx, t.tag_type AS entity_type,
                            t.value, t.normalized_value, t.status
                     FROM document_tags t JOIN documents d ON d.doc_id = t.doc_id
-                    WHERE t.status != 'rejected' AND (t.normalized_value LIKE ? OR u_lower(t.value) LIKE ?){trash_sql}
+                    WHERE t.status != 'rejected' AND (t.normalized_value LIKE ? OR {_or_like('u_lower(t.value)')}){trash_sql}
                     LIMIT ?
                     """,
-                    (d_pat, q_fold_pat, limit),
+                    (d_pat, *q_fold_pats, limit),
                 ).fetchall()
             else:
                 ent_rows = conn.execute(
                     f"""
                     SELECT e.doc_id, d.filename, d.topic, e.page_num, e.entity_type, e.value, e.normalized_value
                     FROM entities e JOIN documents d ON d.doc_id = e.doc_id
-                    WHERE (u_lower(e.normalized_value) LIKE ? OR u_lower(e.value) LIKE ?){trash_sql}
+                    WHERE ({_or_like('u_lower(e.normalized_value)')} OR {_or_like('u_lower(e.value)')}){trash_sql}
                       AND NOT EXISTS (
                           SELECT 1 FROM document_tags dt
                           WHERE dt.doc_id = e.doc_id AND dt.page_num = e.page_num
@@ -2727,17 +2927,17 @@ class HarnessDB:
                       )
                     LIMIT ?
                     """,
-                    (q_fold_pat, q_fold_pat, limit),
+                    (*q_fold_pats, *q_fold_pats, limit),
                 ).fetchall()
                 tag_rows = conn.execute(
                     f"""
                     SELECT t.doc_id, d.filename, d.topic, t.page_num, t.table_idx, t.tag_type AS entity_type,
                            t.value, t.normalized_value, t.status
                     FROM document_tags t JOIN documents d ON d.doc_id = t.doc_id
-                    WHERE t.status != 'rejected' AND (u_lower(t.normalized_value) LIKE ? OR u_lower(t.value) LIKE ?){trash_sql}
+                    WHERE t.status != 'rejected' AND ({_or_like('u_lower(t.normalized_value)')} OR {_or_like('u_lower(t.value)')}){trash_sql}
                     LIMIT ?
                     """,
-                    (q_fold_pat, q_fold_pat, limit),
+                    (*q_fold_pats, *q_fold_pats, limit),
                 ).fetchall()
 
             merged_entities: dict[tuple[str, int, str, str], dict[str, Any]] = {}
@@ -2753,8 +2953,7 @@ class HarnessDB:
                 if prev is None or int(d.get("table_idx", 0)) > int(prev.get("table_idx", 0)) or d.get("status") == "verified":
                     merged_entities[key] = d
 
-            escaped = q.replace('"', '""')
-            fts_query = f'"{escaped}"'
+            fts_query = " OR ".join(f'"{v.replace(chr(34), chr(34) * 2)}"' for v in q_variants)
             seen_pages: set[tuple[str, int]] = set()
             text_matches: list[dict[str, Any]] = []
 
@@ -2788,15 +2987,20 @@ class HarnessDB:
                     f"""
                     SELECT p.doc_id, p.page_num, d.filename, d.topic, p.text
                     FROM pages p JOIN documents d ON d.doc_id = p.doc_id
-                    WHERE u_lower(p.text) LIKE ?{trash_sql} LIMIT ?
+                    WHERE {_or_like('u_lower(p.text)')}{trash_sql} LIMIT ?
                     """,
-                    (q_fold_pat, limit),
+                    (*q_fold_pats, limit),
                 ).fetchall():
                     key = (r["doc_id"], int(r["page_num"]))
                     if key not in seen_pages:
                         seen_pages.add(key)
                         ptxt = str(r["text"] or "")
-                        pos = ptxt.casefold().find(q_fold)
+                        ptxt_low = ptxt.casefold()
+                        pos = -1
+                        for qf in q_folds:
+                            pos = ptxt_low.find(qf)
+                            if pos >= 0:
+                                break
                         if pos >= 0:
                             start = max(0, pos - 100)
                             end = min(len(ptxt), pos + len(q) + 100)
@@ -2821,10 +3025,10 @@ class HarnessDB:
                 f"""
                 SELECT d.doc_id, d.filename, d.topic, d.sender, d.recipient, d.subject
                 FROM documents d
-                WHERE (u_lower(d.sender) LIKE ? OR u_lower(d.recipient) LIKE ? OR u_lower(d.subject) LIKE ?){trash_sql}
+                WHERE ({_or_like('u_lower(d.sender)')} OR {_or_like('u_lower(d.recipient)')} OR {_or_like('u_lower(d.subject)')}){trash_sql}
                 LIMIT ?
                 """,
-                (q_fold_pat, q_fold_pat, q_fold_pat, limit),
+                (*q_fold_pats, *q_fold_pats, *q_fold_pats, limit),
             ).fetchall():
                 key = (r["doc_id"], 1)
                 if key not in seen_pages:
@@ -2885,7 +3089,9 @@ class HarnessDB:
         _ = allow_local_only
         q_blob = serialize_f32(query_embedding)
         pool = max(int(candidate_pool), int(limit) * 3)
-        scores: dict[tuple[str, int], dict[str, Any]] = {}
+        page_scores: dict[tuple[str, int], dict[str, Any]] = {}
+        chunk_scores: dict[tuple[str, int, int], dict[str, Any]] = {}
+        selective_filter = bool(topic) or (metadata_filter is not None)
 
         def _stage(name: str):
             return trace.stage(name) if trace is not None else nullcontext()
@@ -2923,15 +3129,18 @@ class HarnessDB:
 
         with self._connect() as conn:
             if fts_tokens:
-                fts_expr = " OR ".join(f'"{t}"' for t in fts_tokens[:8])
+                fts_expr = self._build_fts_or_expr(fts_tokens, prefix=True)
+                tri_expr = self._build_fts_or_expr(tri_tokens, prefix=False) if tri_tokens else ""
                 for table_name, weight in (("pages_fts", 0.6), ("pages_fts_trigram", 0.35)):
                     stage_name = "fts_pages" if table_name == "pages_fts" else "trigram_pages"
                     if table_name == "pages_fts_trigram":
-                        if not self.trigram_enabled or not tri_tokens or len(query.strip()) < 3:
+                        if not self.trigram_enabled or not tri_expr or len(query.strip()) < 3:
                             continue
-                        expr = " OR ".join(f'"{t}"' for t in tri_tokens[:8])
+                        expr = tri_expr
                     else:
                         expr = fts_expr
+                    if not expr:
+                        continue
                     sql = f"""
                         SELECT f.doc_id, f.page_num, f.filename, f.topic,
                                snippet({table_name}, 4, '[', ']', '...', 28) AS snippet
@@ -2950,11 +3159,12 @@ class HarnessDB:
                                     continue
                                 seen_ret.add(key)
                                 u_rank += 1
-                                entry = scores.setdefault(
+                                entry = page_scores.setdefault(
                                     key,
                                     {
                                         "doc_id": row["doc_id"],
                                         "page_num": int(row["page_num"]),
+                                        "chunk_idx": 0,
                                         "filename": row["filename"],
                                         "topic": row["topic"],
                                         "snippet": row["snippet"],
@@ -2971,7 +3181,7 @@ class HarnessDB:
                 with _stage("fts_chunks"):
                     try:
                         sql_cf = f"""
-                            SELECT cf.doc_id, cf.page_num, d.filename, d.topic,
+                            SELECT cf.doc_id, cf.page_num, cf.chunk_idx, d.filename, d.topic,
                                    cf.header, snippet(chunks_fts, 4, '[', ']', '...', 28) AS snippet,
                                    COALESCE(c.text, '') AS chunk_text,
                                    COALESCE(c.parent_text, '') AS parent_text,
@@ -2984,19 +3194,20 @@ class HarnessDB:
                             WHERE chunks_fts MATCH ?{doc_where_suffix}
                             ORDER BY rank LIMIT ?
                         """
-                        seen_cf: set[tuple[str, int]] = set()
+                        seen_cf: set[tuple[str, int, int]] = set()
                         for row in conn.execute(sql_cf, [fts_expr, *doc_params, pool * 2]).fetchall():
-                            key = (row["doc_id"], int(row["page_num"]))
-                            if key in seen_cf:
+                            ckey = (row["doc_id"], int(row["page_num"]), int(row["chunk_idx"] or 0))
+                            if ckey in seen_cf:
                                 continue
-                            seen_cf.add(key)
+                            seen_cf.add(ckey)
                             u_rank += 1
                             contrib = 0.9 / (60 + u_rank)
-                            entry = scores.setdefault(
-                                key,
+                            entry = chunk_scores.setdefault(
+                                ckey,
                                 {
                                     "doc_id": row["doc_id"],
                                     "page_num": int(row["page_num"]),
+                                    "chunk_idx": int(row["chunk_idx"] or 0),
                                     "filename": row["filename"],
                                     "topic": row["topic"],
                                     "snippet": row["snippet"],
@@ -3023,14 +3234,14 @@ class HarnessDB:
                 if trace is not None:
                     trace.set_count("fts_chunks", u_rank)
 
-            # Vector KNN search on chunks via sqlite-vec MATCH index (fast O(log N))
-            chunk_vec_hits: list[tuple[str, int, str, str, str, str, str, str, str, str, float]] = []
+            # Vector KNN search on chunks via sqlite-vec MATCH index (with selective-filter recall fallback)
+            chunk_vec_hits: list[tuple[str, int, int, str, str, str, str, str, str, str, str, float]] = []
             with _stage("vec_chunks"):
                 has_chunks = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
                 if has_chunks and self.vec_enabled:
                     knn_k = min(600, pool * (6 if doc_filters else 3))
                     sql_knn_c = f"""
-                        SELECT c.doc_id, c.page_num, d.filename, d.topic,
+                        SELECT c.doc_id, c.page_num, c.chunk_idx, d.filename, d.topic,
                                c.text AS chunk_text, c.header, c.parent_text,
                                COALESCE(c.section_id, '') AS section_id,
                                COALESCE(c.section_path, '') AS section_path,
@@ -3050,6 +3261,7 @@ class HarnessDB:
                                 (
                                     row["doc_id"],
                                     int(row["page_num"]),
+                                    int(row["chunk_idx"] or 0),
                                     row["filename"],
                                     row["topic"],
                                     row["chunk_text"],
@@ -3064,9 +3276,9 @@ class HarnessDB:
                     except sqlite3.OperationalError:
                         chunk_vec_hits = []
 
-                if has_chunks and not chunk_vec_hits:
+                if has_chunks and (not chunk_vec_hits or (selective_filter and len(chunk_vec_hits) < limit)):
                     sql_cnp = f"""
-                        SELECT c.doc_id, c.page_num, d.filename, d.topic,
+                        SELECT c.doc_id, c.page_num, c.chunk_idx, d.filename, d.topic,
                                c.text AS chunk_text, c.header, c.parent_text,
                                COALESCE(c.section_id, '') AS section_id,
                                COALESCE(c.section_path, '') AS section_path,
@@ -3074,38 +3286,43 @@ class HarnessDB:
                                c.embedding_blob
                         FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
                         WHERE c.embedding_blob IS NOT NULL{doc_where_suffix}
+                        LIMIT 2000
                     """
                     q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9)
-                    temp_c: list[tuple[str, int, str, str, str, str, str, str, str, str, float]] = []
+                    merged_c: dict[tuple[str, int, int], tuple[str, int, int, str, str, str, str, str, str, str, str, float]] = {
+                        (h[0], h[1], h[2]): h for h in chunk_vec_hits
+                    }
                     for row in conn.execute(sql_cnp, doc_params).fetchall():
+                        ckey = (row["doc_id"], int(row["page_num"]), int(row["chunk_idx"] or 0))
+                        if ckey in merged_c:
+                            continue
                         vec = deserialize_f32(row["embedding_blob"])
                         if vec.shape != q_norm.shape:
                             continue
                         v_norm = vec / (np.linalg.norm(vec) + 1e-9)
                         dist = float(1.0 - np.dot(q_norm, v_norm))
-                        temp_c.append(
-                            (
-                                row["doc_id"],
-                                int(row["page_num"]),
-                                row["filename"],
-                                row["topic"],
-                                row["chunk_text"],
-                                row["header"],
-                                row["parent_text"],
-                                str(row["section_id"] or ""),
-                                str(row["section_path"] or ""),
-                                str(row["bbox_json"] or "[]"),
-                                dist,
-                            )
+                        merged_c[ckey] = (
+                            row["doc_id"],
+                            int(row["page_num"]),
+                            int(row["chunk_idx"] or 0),
+                            row["filename"],
+                            row["topic"],
+                            row["chunk_text"],
+                            row["header"],
+                            row["parent_text"],
+                            str(row["section_id"] or ""),
+                            str(row["section_path"] or ""),
+                            str(row["bbox_json"] or "[]"),
+                            dist,
                         )
-                    temp_c.sort(key=lambda x: x[10])
-                    chunk_vec_hits = temp_c[: pool * 2]
+                    chunk_vec_hits = sorted(merged_c.values(), key=lambda x: x[11])[: pool * 2]
 
-                seen_vc: set[tuple[str, int]] = set()
+                seen_vc: set[tuple[str, int, int]] = set()
                 u_rank_vc = 0
                 for (
                     doc_id,
                     page_num,
+                    chunk_idx,
                     filename,
                     dtopic,
                     chunk_text,
@@ -3116,19 +3333,20 @@ class HarnessDB:
                     bbox_json,
                     _dist,
                 ) in chunk_vec_hits:
-                    key = (doc_id, page_num)
-                    if key in seen_vc:
+                    ckey = (doc_id, page_num, chunk_idx)
+                    if ckey in seen_vc:
                         continue
-                    seen_vc.add(key)
+                    seen_vc.add(ckey)
                     u_rank_vc += 1
                     contrib = 1.0 / (60 + u_rank_vc)
                     snip = self._window_snippet(chunk_text, fts_tokens, 260)
                     parsed_bbox = _parse_json_list(bbox_json)
-                    entry = scores.setdefault(
-                        key,
+                    entry = chunk_scores.setdefault(
+                        ckey,
                         {
                             "doc_id": doc_id,
                             "page_num": page_num,
+                            "chunk_idx": chunk_idx,
                             "filename": filename,
                             "topic": dtopic,
                             "snippet": snip,
@@ -3186,23 +3404,28 @@ class HarnessDB:
                     except sqlite3.OperationalError:
                         vec_hits = []
 
-                if not vec_hits:
+                if not vec_hits or (selective_filter and len(vec_hits) < limit):
                     sql_np = f"""
                         SELECT p.doc_id, p.page_num, d.filename, d.topic, substr(p.text, 1, 260) AS snippet, p.embedding_blob
                         FROM pages p JOIN documents d ON d.doc_id = p.doc_id
                         WHERE p.embedding_blob IS NOT NULL{doc_where_suffix}
+                        LIMIT 2000
                     """
                     q_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-9)
-                    temp: list[tuple[str, int, str, str, str, float]] = []
+                    merged_p: dict[tuple[str, int], tuple[str, int, str, str, str, float]] = {
+                        (h[0], h[1]): h for h in vec_hits
+                    }
                     for row in conn.execute(sql_np, doc_params).fetchall():
+                        pkey = (row["doc_id"], int(row["page_num"]))
+                        if pkey in merged_p:
+                            continue
                         vec = deserialize_f32(row["embedding_blob"])
                         if vec.shape != q_norm.shape:
                             continue
                         v_norm = vec / (np.linalg.norm(vec) + 1e-9)
                         dist = float(1.0 - np.dot(q_norm, v_norm))
-                        temp.append((row["doc_id"], int(row["page_num"]), row["filename"], row["topic"], row["snippet"], dist))
-                    temp.sort(key=lambda x: x[5])
-                    vec_hits = temp[:pool]
+                        merged_p[pkey] = (row["doc_id"], int(row["page_num"]), row["filename"], row["topic"], row["snippet"], dist)
+                    vec_hits = sorted(merged_p.values(), key=lambda x: x[5])[:pool]
 
                 seen_vp: set[tuple[str, int]] = set()
                 u_rank_vp = 0
@@ -3212,11 +3435,12 @@ class HarnessDB:
                         continue
                     seen_vp.add(key)
                     u_rank_vp += 1
-                    entry = scores.setdefault(
+                    entry = page_scores.setdefault(
                         key,
                         {
                             "doc_id": doc_id,
                             "page_num": page_num,
+                            "chunk_idx": 0,
                             "filename": filename,
                             "topic": dtopic,
                             "snippet": snippet,
@@ -3227,8 +3451,24 @@ class HarnessDB:
             if trace is not None:
                 trace.set_count("vec_pages", u_rank_vp)
 
-            cand_limit = pool if reranker is not None else limit
-            all_ranked = sorted(scores.values(), key=lambda x: x["score"], reverse=True)
+            # Combine chunk-level RRF entries (up to 2 chunks per page) with page-level scores
+            chunks_by_page: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            for (did, p_num, _c_idx), item in chunk_scores.items():
+                chunks_by_page.setdefault((did, p_num), []).append(item)
+            merged_items: list[dict[str, Any]] = []
+            for pkey, c_list in chunks_by_page.items():
+                p_bonus = float(page_scores.get(pkey, {}).get("score") or 0.0)
+                c_list.sort(key=lambda x: x["score"], reverse=True)
+                for c_item in c_list[:2]:
+                    c_item["score"] += p_bonus
+                    merged_items.append(c_item)
+            for pkey, p_item in page_scores.items():
+                if pkey not in chunks_by_page:
+                    merged_items.append(p_item)
+
+            rerank_pool = min(pool, max(int(limit) * 2, 24)) if int(candidate_pool) <= 25 else pool
+            cand_limit = rerank_pool if reranker is not None else limit
+            all_ranked = sorted(merged_items, key=lambda x: x["score"], reverse=True)
             if len(all_ranked) > cand_limit:
                 pool_doc_cap = max(3, math.ceil(cand_limit / 4))
                 p1: list[dict[str, Any]] = []
@@ -3498,6 +3738,8 @@ class HarnessDB:
                    COALESCE(prompt_injection_risk, '') AS prompt_injection_risk,
                    COALESCE(extraction_profile, '') AS extraction_profile,
                    COALESCE(searchable_pdf_applied, 0) AS searchable_pdf_applied,
+                   COALESCE(display_title, '') AS display_title,
+                   COALESCE(is_standalone, 0) AS is_standalone,
                    archive_path, created_at, updated_at,
                    (SELECT COUNT(*) FROM pages p WHERE p.doc_id = documents.doc_id AND p.needs_vlm_ocr = 1) AS needs_vlm_pages_count
             FROM documents
@@ -3515,6 +3757,8 @@ class HarnessDB:
                     r["locked_fields"] = []
                 r["recheck_requested"] = bool(r.get("recheck_requested"))
                 r["searchable_pdf_applied"] = bool(r.get("searchable_pdf_applied"))
+                r["display_title"] = str(r.get("display_title") or "")
+                r["is_standalone"] = bool(int(r.get("is_standalone") or 0))
             return rows
 
     def list_needs_review(
@@ -3591,6 +3835,8 @@ class HarnessDB:
             result["prompt_injection_risk"] = str(result.get("prompt_injection_risk") or "")
             result["extraction_profile"] = str(result.get("extraction_profile") or "")
             result["searchable_pdf_applied"] = bool(result.get("searchable_pdf_applied"))
+            result["display_title"] = str(result.get("display_title") or "")
+            result["is_standalone"] = bool(int(result.get("is_standalone") or 0))
             result["deleted_at"] = str(result.get("deleted_at") or "")
             try:
                 result["locked_fields"] = json.loads(result.pop("locked_fields_json", "[]") or "[]")
@@ -3638,7 +3884,7 @@ class HarnessDB:
                        COALESCE(r.verified_by, '') AS verified_by, COALESCE(r.evidence_note, '') AS evidence_note
                 FROM relations r
                 JOIN documents d ON d.doc_id = r.target_doc_id
-                WHERE r.source_doc_id = ? {rel_status_sql}
+                WHERE r.source_doc_id = ? AND COALESCE(d.deleted_at, '') = '' {rel_status_sql}
                 ORDER BY COALESCE(r.status, 'auto') = 'verified' DESC, r.relation_type, d.filename
                 """,
                 (doc_id,),
@@ -3646,7 +3892,12 @@ class HarnessDB:
             result["related_documents"] = [dict(r) for r in rels]
 
             prop_cnt_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM relations WHERE source_doc_id = ? AND status = 'proposed'",
+                """
+                SELECT COUNT(*) AS c
+                FROM relations r
+                JOIN documents d ON d.doc_id = r.target_doc_id
+                WHERE r.source_doc_id = ? AND r.status = 'proposed' AND COALESCE(d.deleted_at, '') = ''
+                """,
                 (doc_id,),
             ).fetchone()
             result["proposed_relations_count"] = int(prop_cnt_row["c"]) if prop_cnt_row else 0
@@ -3728,7 +3979,7 @@ class HarnessDB:
                        COALESCE(r.verified_by, '') AS verified_by, COALESCE(r.evidence_note, '') AS evidence_note
                 FROM relations r
                 JOIN documents d ON d.doc_id = r.target_doc_id
-                WHERE r.source_doc_id = ? AND {status_sql}
+                WHERE r.source_doc_id = ? AND COALESCE(d.deleted_at, '') = '' AND {status_sql}
                 ORDER BY COALESCE(r.status, 'auto') = 'verified' DESC, r.relation_type, d.filename
                 """,
                 (doc_id,),
@@ -3748,8 +3999,11 @@ class HarnessDB:
         new_archive_path: str | None = None,
         new_filename: str | None = None,
         doc_date: str | None = None,
+        display_title: str | None = None,
         force_overwrite_locked: bool = False,
         locked_fields: list[str] | None = None,
+        unlock_fields: list[str] | None = None,
+        replace_locked_fields: bool = False,
         analysis_status: str | None = None,
     ) -> bool:
         now = _utc_now()
@@ -3785,10 +4039,20 @@ class HarnessDB:
             final_archive = _portable_rel_str(new_archive_path) if new_archive_path is not None else doc["archive_path"]
             final_filename = _nfc(_apply("filename", new_filename, doc["filename"]))
             final_doc_date = _apply("doc_date", doc_date, doc["doc_date"] if "doc_date" in doc.keys() else "")
+            final_display_title = _apply(
+                "display_title",
+                display_title,
+                doc["display_title"] if "display_title" in doc.keys() else "",
+            )
             final_date_src = "manual" if (doc_date is not None and not is_agent) else (doc["doc_date_source"] or "extracted")
 
-            if locked_fields is not None:
-                locked_set.update(str(f) for f in locked_fields if f)
+            if replace_locked_fields:
+                locked_set = {str(f) for f in (locked_fields or []) if f}
+            else:
+                if locked_fields is not None:
+                    locked_set.update(str(f) for f in locked_fields if f)
+                if unlock_fields:
+                    locked_set.difference_update(str(f) for f in unlock_fields if f)
 
             cur_a_status = str(doc["analysis_status"] or "raw")
             cur_qt = str(doc["quality_tier"] or "raw:no_llm")
@@ -3812,11 +4076,18 @@ class HarnessDB:
                 final_recheck_reason = doc["recheck_reason"] or ""
                 final_a_at = doc["analysis_updated_at"] or ""
 
+            prev_topic = str(doc["topic"] or "")
+            prev_filename = str(doc["filename"] or "")
+            prev_doc_date = str((doc["doc_date"] if "doc_date" in doc.keys() else "") or "")
+            prev_summary = str(doc["summary"] or "")
+            prev_a_status = cur_a_status
+
             conn.execute(
                 """
                 UPDATE documents
                 SET topic = ?, summary = ?, outline_json = ?, archive_path = ?,
                     filename = ?, doc_date = ?, doc_date_source = ?,
+                    display_title = ?,
                     quality_tier = ?, quality_warning = ?,
                     analysis_status = ?, analysis_updated_at = ?,
                     locked_fields_json = ?, recheck_requested = ?, recheck_reason = ?,
@@ -3831,6 +4102,7 @@ class HarnessDB:
                     final_filename,
                     final_doc_date,
                     final_date_src,
+                    final_display_title,
                     final_qt,
                     quality_warning,
                     final_a_status,
@@ -3846,12 +4118,124 @@ class HarnessDB:
             if self.trigram_enabled:
                 conn.execute("UPDATE pages_fts_trigram SET topic = ?, filename = ? WHERE doc_id = ?", (final_topic, final_filename, doc_id))
             conn.commit()
+        changed_fields: list[str] = []
+        if prev_topic != str(final_topic or ""):
+            changed_fields.append("topic")
+        if prev_filename != str(final_filename or ""):
+            changed_fields.append("filename")
+        if prev_doc_date != str(final_doc_date or ""):
+            changed_fields.append("doc_date")
+        if prev_summary.strip() != str(final_summary or "").strip():
+            changed_fields.append("summary")
+        if prev_a_status != str(final_a_status or ""):
+            changed_fields.append("analysis_status")
         self.log_history(
             event_type="analysis_updated",
             doc_id=doc_id,
             actor=actor,
-            details={"topic": final_topic, "quality_tier": final_qt, "analysis_status": final_a_status},
+            details={
+                "topic": final_topic,
+                "prev_topic": prev_topic,
+                "filename": final_filename,
+                "prev_filename": prev_filename,
+                "doc_date": final_doc_date,
+                "prev_doc_date": prev_doc_date,
+                "summary": str(final_summary or "")[:600],
+                "prev_summary": prev_summary[:600],
+                "quality_tier": final_qt,
+                "analysis_status": final_a_status,
+                "prev_analysis_status": prev_a_status,
+                "changed_fields": changed_fields,
+            },
         )
+        return True
+
+    def get_latest_ai_diff(self, doc_id: str) -> dict[str, Any] | None:
+        """Return latest before->after AI analysis diff recorded for a document, or None."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT actor, details_json, created_at
+                FROM history_log
+                WHERE doc_id = ? AND event_type = 'analysis_updated'
+                ORDER BY id DESC
+                LIMIT 10
+                """,
+                (doc_id,),
+            ).fetchall()
+        non_agent = {"web_ui_user", "user", "system", "maintenance"}
+        chosen: Any = None
+        fallback: Any = None
+        for r in rows:
+            try:
+                details = json.loads(str(r["details_json"] or "{}"))
+            except Exception:
+                details = {}
+            if not isinstance(details, dict):
+                continue
+            actor = str(r["actor"] or "")
+            if actor not in non_agent:
+                chosen = (r, details)
+                break
+            if fallback is None and "changed_fields" in details:
+                fallback = (r, details)
+        target = chosen or fallback
+        if target is None:
+            return None
+        row, det = target
+        return {
+            "checked_at": str(row["created_at"] or ""),
+            "actor": str(row["actor"] or ""),
+            "changed_fields": list(det.get("changed_fields") or []),
+            "prev_topic": str(det.get("prev_topic") or ""),
+            "topic": str(det.get("topic") or ""),
+            "prev_filename": str(det.get("prev_filename") or ""),
+            "filename": str(det.get("filename") or ""),
+            "prev_doc_date": str(det.get("prev_doc_date") or ""),
+            "doc_date": str(det.get("doc_date") or ""),
+            "prev_summary": str(det.get("prev_summary") or ""),
+            "summary": str(det.get("summary") or ""),
+            "prev_analysis_status": str(det.get("prev_analysis_status") or ""),
+            "analysis_status": str(det.get("analysis_status") or ""),
+        }
+
+    def set_document_standalone(self, doc_id: str, is_standalone: bool, *, actor: str = "web_ui_user") -> bool:
+        """Mark/unmark a document as an intentionally standalone keeper excluded from orphan warnings."""
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE documents SET is_standalone = ?, updated_at = ? WHERE doc_id = ?",
+                (1 if is_standalone else 0, now, doc_id),
+            )
+            conn.commit()
+            ok = cur.rowcount > 0
+        if ok:
+            self.log_history(
+                event_type="standalone_updated",
+                doc_id=doc_id,
+                actor=actor,
+                details={"is_standalone": bool(is_standalone)},
+            )
+        return ok
+
+    def update_document_display_title(self, doc_id: str, display_title: str, *, actor: str = "web_ui_user") -> bool:
+        """Update human-friendly display_title and lock it when edited by the user."""
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT locked_fields_json FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            if not row:
+                return False
+            try:
+                locked = set(json.loads(row["locked_fields_json"] or "[]") or [])
+            except Exception:
+                locked = set()
+            if actor in {"web_ui_user", "user"}:
+                locked.add("display_title")
+            conn.execute(
+                "UPDATE documents SET display_title = ?, locked_fields_json = ?, updated_at = ? WHERE doc_id = ?",
+                (str(display_title or "").strip()[:120], json.dumps(sorted(locked), ensure_ascii=False), now, doc_id),
+            )
+            conn.commit()
         return True
 
     def request_recheck(
@@ -3959,6 +4343,35 @@ class HarnessDB:
         )
         return True
 
+    def clear_superseded(
+        self,
+        doc_id: str,
+        actor: str = "web_ui_user",
+    ) -> bool:
+        """Restore a superseded document back to active status and remove its supersedes link."""
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT superseded_by FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            if not row:
+                return False
+            prev_sup = str(row["superseded_by"] or "")
+            conn.execute(
+                "UPDATE documents SET superseded_by = '', is_active = 1, updated_at = ? WHERE doc_id = ?",
+                (now, doc_id),
+            )
+            conn.execute(
+                "DELETE FROM relations WHERE target_doc_id = ? AND relation_type = 'supersedes'",
+                (doc_id,),
+            )
+            conn.commit()
+        self.log_history(
+            event_type="document_unsuperseded",
+            doc_id=doc_id,
+            actor=actor,
+            details={"previous_superseded_by": prev_sup},
+        )
+        return True
+
     def list_needs_vlm_pages(self, limit: int = 50, allow_local_only: bool = True) -> list[dict[str, Any]]:
         _ = allow_local_only
         with self._connect() as conn:
@@ -3986,19 +4399,27 @@ class HarnessDB:
     # Backups & recovery (plaintext + encrypted AES-256-GCM)
     # ------------------------------------------------------------------
 
-    def checkpoint_and_backup(self, backups_dir: Path, keep_count: int = 3, encrypt_passphrase: str = "") -> Path:
+    def checkpoint_and_backup(
+        self,
+        backups_dir: Path,
+        keep_count: int = 3,
+        encrypt_passphrase: str = "",
+        *,
+        prefix: str = "harness",
+    ) -> Path:
         from .crypto_vault import _open_memory_sqlite
 
+        clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", (prefix or "harness").strip()) or "harness"
         backups_dir.mkdir(parents=True, exist_ok=True)
         sess = self._session()
         if sess is not None:
             sess.seal(backups_dir=None, force=True)
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = backups_dir / f"harness_{stamp}.db"
+        backup_path = backups_dir / f"{clean_prefix}_{stamp}.db"
         suffix = 1
         while backup_path.exists() or backup_path.with_name(backup_path.name + ".enc").exists():
-            backup_path = backups_dir / f"harness_{stamp}_{suffix}.db"
+            backup_path = backups_dir / f"{clean_prefix}_{stamp}_{suffix}.db"
             suffix += 1
 
         with self._connect() as src:
@@ -4043,10 +4464,10 @@ class HarnessDB:
                 enc_path.unlink(missing_ok=True)
                 raise
 
-            for old_plain in backups_dir.glob("harness_*.db"):
+            for old_plain in backups_dir.glob(f"{clean_prefix}_*.db"):
                 old_plain.unlink(missing_ok=True)
             backups = sorted(
-                backups_dir.glob("harness_*.db.enc"),
+                backups_dir.glob(f"{clean_prefix}_*.db.enc"),
                 key=lambda p: (p.stat().st_mtime_ns, p.name),
                 reverse=True,
             )
@@ -4068,7 +4489,7 @@ class HarnessDB:
             raise
 
         backups = sorted(
-            backups_dir.glob("harness_*.db"),
+            backups_dir.glob(f"{clean_prefix}_*.db"),
             key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )
@@ -4080,19 +4501,38 @@ class HarnessDB:
         if not backups_dir.is_dir():
             return []
         files = sorted(
-            [p for p in backups_dir.iterdir() if p.is_file() and (p.name.endswith(".db") or p.name.endswith(".db.enc"))],
+            [
+                p
+                for p in backups_dir.iterdir()
+                if p.is_file()
+                and (
+                    p.name.endswith(".db")
+                    or p.name.endswith(".db.enc")
+                    or (p.name.endswith(".zip") and p.name.startswith(("full_backup_", "pre_reset_")))
+                )
+            ],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
         out = []
         for f in files:
             st = f.stat()
+            is_bundle = f.name.endswith(".zip")
+            is_encrypted = f.name.endswith(".enc")
+            if is_bundle:
+                try:
+                    with zipfile.ZipFile(f, "r") as zf:
+                        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                        is_encrypted = bool(manifest.get("encrypted_db", False))
+                except Exception:
+                    is_encrypted = False
             out.append(
                 {
                     "name": f.name,
                     "path": str(f),
                     "size_bytes": st.st_size,
-                    "encrypted": f.name.endswith(".enc"),
+                    "encrypted": is_encrypted,
+                    "kind": "full_bundle" if is_bundle else "db_only",
                     "modified_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds"),
                 }
             )
@@ -4116,7 +4556,73 @@ class HarnessDB:
         if not cand_res.is_relative_to(backups_root) or not cand_res.is_file():
             return {"ok": False, "error": "Файл резервной копии не найден в data/backups/."}
 
-        if cand_res.name.endswith(".enc"):
+        is_bundle = cand_res.name.endswith(".zip")
+        bundle_members: list[tuple[zipfile.ZipInfo, Path]] = []
+        max_bundle_bytes = 10 * 1024 * 1024 * 1024  # 10 GiB cap
+        max_bundle_entries = 50_000
+
+        if is_bundle:
+            root_map = {
+                "archive": cfg.archive_dir.resolve(),
+                "originals": cfg.originals_dir.resolve(),
+                "parsed": cfg.parsed_dir.resolve(),
+                "obsidian_vault": cfg.obsidian_export_dir.resolve(),
+            }
+            try:
+                with zipfile.ZipFile(cand_res, "r") as zf:
+                    infos = zf.infolist()
+                    if len(infos) > max_bundle_entries:
+                        return {"ok": False, "error": "Архив бэкапа содержит слишком много файлов."}
+                    total_uncompressed = 0
+                    for info in infos:
+                        name = info.filename
+                        if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+                            return {"ok": False, "error": "Недопустимый путь внутри ZIP-бэкапа."}
+                        parts = PurePosixPath(name).parts
+                        if any(p in ("", "..", ".") for p in parts) or (parts and ":" in parts[0]):
+                            return {"ok": False, "error": "Недопустимый путь внутри ZIP-бэкапа."}
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                            return {"ok": False, "error": "Символические ссылки в ZIP-бэкапе запрещены."}
+                        total_uncompressed += int(info.file_size or 0)
+                        if total_uncompressed > max_bundle_bytes:
+                            return {"ok": False, "error": "Превышен безопасный лимит размера ZIP-бэкапа."}
+                        if not info.is_dir() and len(parts) >= 2 and parts[0] in root_map:
+                            target_root = root_map[parts[0]]
+                            dest = (target_root.joinpath(*parts[1:])).resolve()
+                            if not dest.is_relative_to(target_root):
+                                return {"ok": False, "error": "Обнаружен выход за пределы каталога в ZIP-бэкапе."}
+                            bundle_members.append((info, dest))
+
+                    try:
+                        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                    except Exception:
+                        return {"ok": False, "error": "В ZIP-бэкапе отсутствует или повреждён manifest.json."}
+                    if not isinstance(manifest, dict) or manifest.get("format") != "docvault_full_backup_v1":
+                        return {"ok": False, "error": "Неподдерживаемый формат ZIP-бэкапа."}
+                    db_member = str(manifest.get("db_member") or "").strip()
+                    if not db_member.startswith("db/") or db_member not in zf.namelist():
+                        return {"ok": False, "error": "В ZIP-бэкапе отсутствует файл базы данных."}
+                    db_blob = zf.read(db_member)
+                    is_db_encrypted = db_member.endswith(".enc") or bool(manifest.get("encrypted_db"))
+            except (zipfile.BadZipFile, OSError, KeyError) as exc:
+                return {"ok": False, "error": f"Повреждённый ZIP-бэкап ({type(exc).__name__})."}
+
+            if is_db_encrypted:
+                key = passphrase or cfg.resolve_master_key()
+                if not key:
+                    return {"ok": False, "error": "Нужен мастер-ключ для расшифровки бэкапа."}
+                try:
+                    raw_bytes = _decrypt_with_fallback(
+                        db_blob,
+                        key,
+                        kind="sqlite_backup",
+                        fallback_kinds=("sqlite_db",),
+                    )
+                except Exception:
+                    return {"ok": False, "error": "Не удалось расшифровать бэкап: неверный мастер-ключ или повреждённый файл."}
+            else:
+                raw_bytes = db_blob
+        elif cand_res.name.endswith(".enc"):
             key = passphrase or cfg.resolve_master_key()
             if not key:
                 return {"ok": False, "error": "Нужен мастер-ключ для расшифровки бэкапа."}
@@ -4157,9 +4663,42 @@ class HarnessDB:
                 cfg.backups_dir,
                 keep_count=max(5, cfg.backup_keep_count),
                 encrypt_passphrase=safety_key if cfg.encrypt_vault else "",
+                prefix="pre_restore",
             )
         except Exception:
             pass
+
+        restored_files = 0
+        if is_bundle:
+            cfg.ensure_directories()
+            streamed_bytes = 0
+            try:
+                with zipfile.ZipFile(cand_res, "r") as zf:
+                    for info, dest in bundle_members:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.restore_part")
+                        try:
+                            with zf.open(info, "r") as src_fp, tmp_dest.open("wb") as dst_fp:
+                                while True:
+                                    chunk = src_fp.read(262144)
+                                    if not chunk:
+                                        break
+                                    streamed_bytes += len(chunk)
+                                    if streamed_bytes > max_bundle_bytes:
+                                        raise ValueError("ZIP stream limit exceeded")
+                                    dst_fp.write(chunk)
+                            os.replace(tmp_dest, dest)
+                            if dest.name.endswith(".enc") and os.name != "nt":
+                                try:
+                                    os.chmod(dest, 0o600)
+                                except OSError:
+                                    pass
+                            restored_files += 1
+                        except Exception:
+                            tmp_dest.unlink(missing_ok=True)
+                            raise
+            except Exception as exc:
+                return {"ok": False, "error": f"Не удалось распаковать файлы из ZIP-бэкапа ({type(exc).__name__})."}
 
         self._close_thread_local_conn()
         self._invalidate_schema_ready()
@@ -4179,7 +4718,15 @@ class HarnessDB:
         self._invalidate_schema_ready()
         # Run migrations if restoring an older v1/v2/v3 backup
         self._init_schema()
-        return {"ok": True, "restored_from": cand_res.name, "schema_version": self.schema_version}
+        out: dict[str, Any] = {
+            "ok": True,
+            "restored_from": cand_res.name,
+            "schema_version": self.schema_version,
+            "bundle_restored": is_bundle,
+        }
+        if is_bundle:
+            out["files_restored"] = restored_files
+        return out
 
     # ------------------------------------------------------------------
     # Memory & History
@@ -4970,7 +5517,7 @@ class HarnessDB:
             return {"ok": False, "error": f"Document {doc_id} not found"}
 
         max_depth = max(1, min(3, int(depth)))
-        status_sql = "COALESCE(status, 'auto') != 'rejected'" if include_proposed else "COALESCE(status, 'auto') IN ('verified', 'auto')"
+        status_sql = "COALESCE(r.status, 'auto') != 'rejected'" if include_proposed else "COALESCE(r.status, 'auto') IN ('verified', 'auto')"
         visited_docs: dict[str, int] = {doc_id: 0}
         frontier = [doc_id]
         collected_edges: list[dict[str, Any]] = []
@@ -4989,15 +5536,21 @@ class HarnessDB:
                     hop_rows.extend(
                         conn.execute(
                             f"""
-                            SELECT id, source_doc_id, target_doc_id, relation_type, shared_value, confidence,
-                                   COALESCE(status, 'auto') AS status, COALESCE(source, 'system') AS source
-                            FROM relations
-                            WHERE source_doc_id IN ({fph}) AND {status_sql}
+                            SELECT r.id, r.source_doc_id, r.target_doc_id, r.relation_type, r.shared_value, r.confidence,
+                                   COALESCE(r.status, 'auto') AS status, COALESCE(r.source, 'system') AS source
+                            FROM relations r
+                            JOIN documents ds ON ds.doc_id = r.source_doc_id
+                            JOIN documents dt ON dt.doc_id = r.target_doc_id
+                            WHERE r.source_doc_id IN ({fph}) AND {status_sql}
+                              AND COALESCE(ds.deleted_at, '') = '' AND COALESCE(dt.deleted_at, '') = ''
                             UNION ALL
-                            SELECT id, source_doc_id, target_doc_id, relation_type, shared_value, confidence,
-                                   COALESCE(status, 'auto') AS status, COALESCE(source, 'system') AS source
-                            FROM relations
-                            WHERE target_doc_id IN ({fph}) AND {status_sql}
+                            SELECT r.id, r.source_doc_id, r.target_doc_id, r.relation_type, r.shared_value, r.confidence,
+                                   COALESCE(r.status, 'auto') AS status, COALESCE(r.source, 'system') AS source
+                            FROM relations r
+                            JOIN documents ds ON ds.doc_id = r.source_doc_id
+                            JOIN documents dt ON dt.doc_id = r.target_doc_id
+                            WHERE r.target_doc_id IN ({fph}) AND {status_sql}
+                              AND COALESCE(ds.deleted_at, '') = '' AND COALESCE(dt.deleted_at, '') = ''
                             """,
                             [*batch, *batch],
                         ).fetchall()
@@ -5714,10 +6267,16 @@ class HarnessDB:
                 if p_row["embedding_blob"]:
                     vecs.append(deserialize_f32(p_row["embedding_blob"]))
 
+            from .security_guard import scan_prompt_injection
+
+            full_md_joined = "\n\n".join(md_parts)
+            pi_scan = scan_prompt_injection(full_md_joined)
+            pi_risk = str(pi_scan.get("risk") or "")
+            pi_signals = list(pi_scan.get("signals") or [])
             c_blob = serialize_f32(_norm_centroid(vecs)) if vecs else blob
             conn.execute(
-                "UPDATE documents SET outline_json = ?, page_count = ?, centroid_blob = ?, updated_at = ? WHERE doc_id = ?",
-                (json.dumps(outline, ensure_ascii=False), len(all_pages), c_blob, now, doc_id),
+                "UPDATE documents SET outline_json = ?, page_count = ?, centroid_blob = ?, prompt_injection_risk = ?, updated_at = ? WHERE doc_id = ?",
+                (json.dumps(outline, ensure_ascii=False), len(all_pages), c_blob, pi_risk, now, doc_id),
             )
             conn.commit()
 
@@ -5726,7 +6285,7 @@ class HarnessDB:
             event_type="page_markdown_updated",
             doc_id=doc_id,
             actor=actor,
-            details={"page_num": page_num, "tables": len(tables), "clear_vlm_flag": clear_vlm_flag},
+            details={"page_num": page_num, "tables": len(tables), "clear_vlm_flag": clear_vlm_flag, "prompt_injection_risk": pi_risk},
         )
         return {
             "ok": True,
@@ -5734,7 +6293,9 @@ class HarnessDB:
             "page_num": page_num,
             "tables_on_page": len(tables),
             "needs_vlm_ocr": not clear_vlm_flag,
-            "full_markdown": "\n\n".join(md_parts),
+            "full_markdown": full_md_joined,
+            "prompt_injection_risk": pi_risk,
+            "prompt_injection_signals": pi_signals,
             "tags_recheck": recheck_res,
         }
 
@@ -6041,7 +6602,10 @@ class HarnessDB:
         _ = allow_local_only
         with self._connect() as conn:
             sql = """
-                SELECT doc_id, filename, topic, summary, page_count, quality_tier,
+                SELECT doc_id, filename, original_filename, COALESCE(display_title, '') AS display_title,
+                       COALESCE(is_standalone, 0) AS is_standalone,
+                       doc_date, doc_type, updated_at,
+                       topic, summary, page_count, quality_tier,
                        analysis_status, recheck_requested, is_active, superseded_by
                 FROM documents WHERE COALESCE(deleted_at, '') = ''
             """
@@ -6210,7 +6774,13 @@ class HarnessDB:
                 "id": r["doc_id"],
                 "node_type": "document",
                 "label": r["filename"],
+                "display_title": str(r.get("display_title") or ""),
+                "is_standalone": bool(int(r.get("is_standalone") or 0)),
                 "filename": r["filename"],
+                "original_filename": r["original_filename"] or "",
+                "doc_date": r["doc_date"] or "",
+                "doc_type": r["doc_type"] or "document",
+                "updated_at": r["updated_at"] or "",
                 "topic": r["topic"],
                 "summary": r["summary"],
                 "page_count": int(r["page_count"]),
@@ -6253,6 +6823,10 @@ class HarnessDB:
                         "node_type": "entity",
                         "label": f"{tlabel}: {b['value']}",
                         "filename": b["value"],
+                        "original_filename": "",
+                        "doc_date": "",
+                        "doc_type": "",
+                        "updated_at": "",
                         "topic": tlabel,
                         "summary": f"Реквизит «{b['value']}» встречается в {len(b['docs'])} док.",
                         "page_count": 0,
@@ -6306,6 +6880,10 @@ class HarnessDB:
                         "node_type": "topic",
                         "label": tname,
                         "filename": tname,
+                        "original_filename": "",
+                        "doc_date": "",
+                        "doc_type": "",
+                        "updated_at": "",
                         "topic": tname,
                         "summary": f"Тематический раздел: {len(tdocs)} док.",
                         "page_count": sum(int(d["page_count"]) for d in tdocs),
@@ -7126,6 +7704,61 @@ class HarnessDB:
             actor="trash_gc",
         )
 
+    def purge_trash_documents(
+        self,
+        *,
+        doc_ids: list[str] | None = None,
+        purge_all: bool = False,
+        retention_days: int = 30,
+        cfg: Any = None,
+        delete_archive_files: bool = True,
+        delete_original_files: bool = False,
+        actor: str = "web_ui_user",
+    ) -> dict[str, Any]:
+        """Permanently delete selected trashed docs, all trashed docs, or expired trashed docs only."""
+        if doc_ids:
+            clean_ids = list(dict.fromkeys(str(d).strip() for d in doc_ids if str(d).strip()))
+            if not clean_ids:
+                return {"ok": True, "deleted_count": 0, "deleted_ids": [], "files_removed": 0}
+            trashed_ids: list[str] = []
+            with self._connect() as conn:
+                for idx in range(0, len(clean_ids), _SQL_IN_BATCH):
+                    batch = clean_ids[idx : idx + _SQL_IN_BATCH]
+                    ph = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT doc_id FROM documents WHERE doc_id IN ({ph}) AND COALESCE(deleted_at, '') != ''",
+                        batch,
+                    ).fetchall()
+                    trashed_ids.extend(str(r["doc_id"]) for r in rows)
+            if not trashed_ids:
+                return {"ok": True, "deleted_count": 0, "deleted_ids": [], "files_removed": 0}
+            return self.delete_documents(
+                trashed_ids,
+                cfg=cfg,
+                delete_archive_files=delete_archive_files,
+                delete_original_files=delete_original_files,
+                actor=actor,
+            )
+        if purge_all:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT doc_id FROM documents WHERE COALESCE(deleted_at, '') != ''").fetchall()
+                all_trashed = [str(r["doc_id"]) for r in rows]
+            if not all_trashed:
+                return {"ok": True, "deleted_count": 0, "deleted_ids": [], "files_removed": 0}
+            return self.delete_documents(
+                all_trashed,
+                cfg=cfg,
+                delete_archive_files=delete_archive_files,
+                delete_original_files=delete_original_files,
+                actor=actor,
+            )
+        return self.purge_expired_trash(
+            retention_days=retention_days,
+            cfg=cfg,
+            delete_archive_files=delete_archive_files,
+            delete_original_files=delete_original_files,
+        )
+
     def delete_documents(
         self,
         doc_ids: list[str],
@@ -7325,3 +7958,145 @@ class HarnessDB:
         self._close_thread_local_conn()
         self._invalidate_schema_ready()
         return {"ok": True, "previous_documents": doc_cnt}
+
+
+_ZIP_STORED_EXTS = frozenset(
+    {
+        ".enc",
+        ".zip",
+        ".pdf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".heic",
+        ".heif",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+    }
+)
+
+
+def create_full_archive_backup(
+    cfg: HarnessConfig,
+    db: HarnessDB,
+    *,
+    prefix: str = "full_backup",
+) -> dict[str, Any]:
+    """Create a verified SQLite backup plus an atomic full-archive ZIP bundle (DB + config + user & parsed files)."""
+    clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", (prefix or "full_backup").strip()) or "full_backup"
+    cfg.backups_dir.mkdir(parents=True, exist_ok=True)
+
+    db_bak: Path | None = None
+    if cfg.encrypt_vault:
+        sealed = crypto_vault.seal_active_vault_session(
+            cfg,
+            backups_dir=cfg.backups_dir,
+            keep_count=cfg.backup_keep_count,
+            backup_prefix=clean_prefix,
+        )
+        if sealed is not None:
+            bpath = str(sealed.get("backup_enc") or "").strip()
+            if not bpath:
+                raise RuntimeError("Database integrity check failed; full archive backup aborted.")
+            db_bak = Path(bpath)
+    if db_bak is None:
+        passphrase = cfg.resolve_master_key() if cfg.encrypt_vault else ""
+        db_bak = db.checkpoint_and_backup(
+            cfg.backups_dir,
+            keep_count=cfg.backup_keep_count,
+            encrypt_passphrase=passphrase,
+            prefix=clean_prefix,
+        )
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    zip_path = cfg.backups_dir / f"{clean_prefix}_{stamp}.zip"
+    idx = 1
+    while zip_path.exists():
+        zip_path = cfg.backups_dir / f"{clean_prefix}_{stamp}_{idx}.zip"
+        idx += 1
+    tmp_zip = cfg.backups_dir / f".{zip_path.name}.{os.getpid()}.part"
+
+    files_archived = 0
+    manifest = {
+        "format": "docvault_full_backup_v1",
+        "created_at": _utc_now(),
+        "schema_version": int(getattr(db, "schema_version", SCHEMA_VERSION)),
+        "encrypted_db": bool(db_bak.name.endswith(".enc")),
+        "db_member": f"db/{db_bak.name}",
+        "vault_id": str(getattr(cfg, "vault_id", "") or ""),
+    }
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+            db_compress = zipfile.ZIP_STORED if db_bak.name.endswith(".enc") else zipfile.ZIP_DEFLATED
+            zf.write(db_bak, arcname=f"db/{db_bak.name}", compress_type=db_compress)
+            files_archived += 1
+
+            cfg_file = getattr(cfg, "config_path", None)
+            if cfg_file is not None and Path(cfg_file).is_file() and not Path(cfg_file).is_symlink():
+                zf.write(Path(cfg_file), arcname="config.toml", compress_type=zipfile.ZIP_DEFLATED)
+                files_archived += 1
+
+            tree_roots = [
+                ("archive", cfg.archive_dir),
+                ("originals", cfg.originals_dir),
+                ("parsed", cfg.parsed_dir),
+                ("obsidian_vault", cfg.obsidian_export_dir),
+            ]
+            for label, root_dir in tree_roots:
+                if not root_dir.is_dir():
+                    continue
+                resolved_root = root_dir.resolve()
+                for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+                    # Skip symlinked subdirectories
+                    dirnames[:] = [
+                        d for d in sorted(dirnames) if not (Path(dirpath) / d).is_symlink()
+                    ]
+                    for fname in sorted(filenames):
+                        if fname in {".DS_Store", "Thumbs.db"} or fname.endswith((".lock", ".part", ".restore_part")):
+                            continue
+                        fp = Path(dirpath) / fname
+                        if fp.is_symlink() or not fp.is_file():
+                            continue
+                        try:
+                            rel = fp.relative_to(resolved_root)
+                        except ValueError:
+                            continue
+                        arcname = f"{label}/{rel.as_posix()}"
+                        ctype = zipfile.ZIP_STORED if fp.suffix.lower() in _ZIP_STORED_EXTS else zipfile.ZIP_DEFLATED
+                        zf.write(fp, arcname=arcname, compress_type=ctype)
+                        files_archived += 1
+
+        os.replace(tmp_zip, zip_path)
+        if os.name != "nt":
+            try:
+                os.chmod(zip_path, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
+
+    keep_zips = max(3, int(getattr(cfg, "backup_keep_count", 3) or 3))
+    old_zips = sorted(
+        cfg.backups_dir.glob(f"{clean_prefix}_*.zip"),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+        reverse=True,
+    )
+    for old in old_zips[keep_zips:]:
+        old.unlink(missing_ok=True)
+
+    return {
+        "ok": True,
+        "bundle_path": str(zip_path),
+        "backup_path": str(db_bak),
+        "encrypted": bool(db_bak.name.endswith(".enc")),
+        "files_archived": files_archived,
+    }

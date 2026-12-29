@@ -33,6 +33,9 @@ const CANONICAL_TOPIC_KEY_MAP: Record<string, TranslationKey> = {
   Справочники: 'topic_references',
   Без_темы: 'topic_uncategorized',
   Медицина: 'topic_medical',
+  Досье: 'topic_dossiers',
+  Заметки: 'topic_notes',
+  Задачи: 'topic_tasks',
 };
 
 export function normalizeLocaleCode(raw?: string | null): LocaleCode | '' {

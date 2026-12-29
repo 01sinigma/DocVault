@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Brain, Calendar, Download, Pencil, Plus, Trash2 } from 'lucide-react';
 import { apiDelete, apiDeleteEvent, apiDownloadFile, apiPost, apiUpdateEvent } from '../api';
+import { usePersistedPaneSize } from '../hooks/usePaneSizes';
 import { useI18n } from '../i18n';
 import type { DocItem, EventItem, MemoryItem } from '../types';
 import { DocumentPicker } from './DocumentPicker';
 import { Modal } from './Modal';
+import { ResizableHandle } from './ResizableHandle';
 
 interface Props {
   memories: MemoryItem[];
@@ -58,6 +60,18 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
   const [editEvNotes, setEditEvNotes] = useState('');
 
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
+  const splitPane = usePersistedPaneSize('memory_split_pct', 50, 30, 70);
+  const [isDesktopLg, setIsDesktopLg] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const sync = () => setIsDesktopLg(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   async function handleSaveMemory(e: React.FormEvent) {
     e.preventDefault();
@@ -198,8 +212,15 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
   }
 
   return (
-    <div className="grid gap-5 lg:grid-cols-2">
-      <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+    <div className="flex flex-col gap-4 lg:flex-row lg:items-stretch lg:gap-0">
+      <section
+        className="min-w-0 shrink-0 rounded-xl border p-4"
+        style={{
+          background: 'var(--surface)',
+          borderColor: 'var(--border)',
+          width: isDesktopLg ? `${splitPane.size}%` : '100%',
+        }}
+      >
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Brain className="h-4 w-4" style={{ color: 'var(--accent)' }} />
@@ -233,7 +254,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             type="submit"
             disabled={busy || !memFact.trim()}
             className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-solid)' }}
           >
             <Plus className="h-3.5 w-3.5" />
             {t('memorySaveBtn')}
@@ -289,7 +310,21 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
         </div>
       </section>
 
-      <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+      {isDesktopLg && (
+        <ResizableHandle
+          orientation="vertical"
+          unit="percent"
+          value={splitPane.size}
+          min={30}
+          max={70}
+          step={4}
+          onChange={splitPane.setSize}
+          onReset={splitPane.reset}
+          ariaLabel={t('resizeSplitAria')}
+        />
+      )}
+
+      <section className="min-w-0 flex-1 rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Calendar className="h-4 w-4" style={{ color: 'var(--accent)' }} />
@@ -360,7 +395,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
             type="submit"
             disabled={busy || !evTitle.trim() || !evDate}
             className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-solid)' }}
           >
             <Plus className="h-3.5 w-3.5" />
             {t('addEventBtn')}
@@ -502,7 +537,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
               type="submit"
               disabled={busy || !editMemFact.trim()}
               className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               {t('memoryUpdateBtn')}
             </button>
@@ -587,7 +622,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
               type="submit"
               disabled={busy || !editEvTitle.trim() || !editEvDate}
               className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               {t('saveBtn')}
             </button>
@@ -623,7 +658,7 @@ export function MemoryEventsView({ memories, events, documents, onOpenDoc, onRef
                 disabled={busy}
                 onClick={() => void handleConfirmDelete()}
                 className="inline-flex items-center gap-1 rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-                style={{ background: 'var(--danger)' }}
+                style={{ background: 'var(--danger-solid)' }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 {t('deleteItem')}

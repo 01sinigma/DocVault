@@ -185,7 +185,7 @@ def _mark_no_index_dir(directory: Path) -> None:
         pass
 
 
-_SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
+_SENSITIVE_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", "gcloud"}
 _SENSITIVE_FILENAMES = {
     "id_rsa",
     "id_ed25519",
@@ -197,14 +197,50 @@ _SENSITIVE_FILENAMES = {
     "credentials.json",
     "secrets.json",
     "claude_desktop_config.json",
+    "config.toml.user_bak",
+    ".config.toml.lock",
 }
-_SENSITIVE_HOME_REL_SUFFIXES = (".claude.json", ".cursor/mcp.json", ".codex/config.toml")
+_SENSITIVE_HOME_REL_SUFFIXES = (
+    ".claude.json",
+    ".cursor/mcp.json",
+    ".codex/config.toml",
+    ".config/gcloud",
+    ".config/gh",
+    "library/mail",
+    "library/messages",
+    "library/cookies",
+    "library/keychains",
+)
 _SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx"}
-_SENSITIVE_PREFIXES = ("/etc", "/private/etc", "/var/db", "/system", "/proc", "/sys", "/root", "c:\\windows\\system32")
+_SENSITIVE_PREFIXES = (
+    "/etc",
+    "/private/etc",
+    "/var/db",
+    "/system",
+    "/proc",
+    "/sys",
+    "/root",
+    "c:\\windows",
+    "c:\\windows\\system32",
+    "c:\\programdata",
+)
+
+
+def _normalize_check_path_str(raw: str) -> str:
+    s = str(raw or "").replace("\\", "/").lower()
+    while True:
+        if s.startswith("//?/unc/"):
+            s = "//" + s[8:]
+        elif s.startswith(("//?/", "/??/", "//./")):
+            s = s[4:]
+        else:
+            break
+    return s
 
 
 def check_sensitive_system_path(path: Path, cfg: Any = None, *, for_watched_dir: bool = False) -> str | None:
     """Block sensitive system/credential paths, symlinks, and internal DocVault directories."""
+    raw_in_norm = _normalize_check_path_str(str(path))
     expanded = path.expanduser()
     try:
         if expanded.is_symlink():
@@ -230,7 +266,12 @@ def check_sensitive_system_path(path: Path, cfg: Any = None, *, for_watched_dir:
         if resolved.is_relative_to(internal_data):
             return "Blocked direct access to internal DocVault data/ directory"
         cfg_root = cfg.root_dir.resolve()
-        if not for_watched_dir and resolved in {(cfg_root / "config.toml").resolve(), cfg.config_path.resolve()}:
+        if not for_watched_dir and resolved in {
+            (cfg_root / "config.toml").resolve(),
+            (cfg_root / "config.toml.user_bak").resolve(),
+            (cfg_root / ".config.toml.lock").resolve(),
+            cfg.config_path.resolve(),
+        }:
             return "Blocked direct access to DocVault config.toml"
         if for_watched_dir:
             if resolved == cfg_root or cfg_root.is_relative_to(resolved):
@@ -239,33 +280,36 @@ def check_sensitive_system_path(path: Path, cfg: Any = None, *, for_watched_dir:
                 if resolved == ex.resolve():
                     return "Inbox directory is already monitored automatically"
 
-    raw_lower = str(expanded).replace("\\", "/").lower()
-    res_lower = str(resolved).replace("\\", "/").lower()
+    raw_lower = _normalize_check_path_str(str(expanded))
+    res_lower = _normalize_check_path_str(str(resolved))
+    candidates = (raw_in_norm, raw_lower, res_lower)
     parts_lower = {p.lower() for p in (*expanded.parts, *resolved.parts)}
+    for cand in candidates:
+        parts_lower.update(seg for seg in cand.split("/") if seg)
     hit_dir = parts_lower & _SENSITIVE_DIR_PARTS
     if hit_dir:
         return f"Blocked sensitive directory ({sorted(hit_dir)[0]})"
     for pfx in _SENSITIVE_PREFIXES:
         norm_pfx = pfx.replace("\\", "/")
-        if (
-            raw_lower == norm_pfx
-            or raw_lower.startswith(norm_pfx + "/")
-            or res_lower == norm_pfx
-            or res_lower.startswith(norm_pfx + "/")
-        ):
+        if any(c == norm_pfx or c.startswith(norm_pfx + "/") for c in candidates):
             return f"Blocked system path ({pfx})"
+    try:
+        home_res = Path.home().resolve()
+    except Exception:
+        home_res = None
+    for rel_suf in _SENSITIVE_HOME_REL_SUFFIXES:
+        needle = "/" + rel_suf
+        if home_res is not None:
+            rel_target = (home_res / rel_suf).resolve()
+            if resolved == rel_target or resolved.is_relative_to(rel_target):
+                return f"Blocked sensitive/credential path ({rel_suf})"
+        if any(c.endswith(needle) or (needle + "/") in c for c in candidates):
+            return f"Blocked sensitive/credential path ({rel_suf})"
     if not for_watched_dir:
         fname = resolved.name.lower()
         if fname == ".env" or fname.startswith(".env.") or fname in _SENSITIVE_FILENAMES or resolved.suffix.lower() in _SENSITIVE_SUFFIXES:
             return f"Blocked sensitive/credential file ({resolved.name})"
-        try:
-            home_res = Path.home().resolve()
-        except Exception:
-            home_res = None
-        for rel_suf in _SENSITIVE_HOME_REL_SUFFIXES:
-            if (home_res is not None and resolved == (home_res / rel_suf).resolve()) or raw_lower.endswith("/" + rel_suf) or res_lower.endswith("/" + rel_suf):
-                return f"Blocked sensitive/credential file ({rel_suf})"
-    if "/keychain" in raw_lower or "/keychain" in res_lower:
+    if any("/keychain" in c for c in candidates):
         return "Blocked system keychain path"
     return None
 
@@ -900,6 +944,86 @@ class HarnessConfig:
             return max(60, min(86400, int(self.raw.get("mobile", {}).get("qr_upload_ttl_sec", 600))))
         except Exception:
             return 600
+
+    @property
+    def modules_flags(self) -> dict[str, bool]:
+        tbl = self.raw.get("modules", {})
+        if not isinstance(tbl, dict):
+            tbl = {}
+        defaults = {
+            "smart_titles": True,
+            "orphan_triage": True,
+            "semantic_graph": True,
+            "audio_local": True,
+            "github_update_modal": True,
+        }
+        return {k: bool(tbl.get(k, default_val)) for k, default_val in defaults.items()}
+
+    def is_module_enabled(self, module_id: str) -> bool:
+        return bool(self.modules_flags.get(str(module_id or "").strip(), True))
+
+    @property
+    def audio_backend(self) -> str:
+        return str(self.raw.get("audio", {}).get("backend", "auto") or "auto").strip().lower()
+
+    @property
+    def audio_model_size(self) -> str:
+        return str(self.raw.get("audio", {}).get("model_size", "small") or "small").strip().lower()
+
+    @property
+    def audio_language(self) -> str:
+        return str(self.raw.get("audio", {}).get("language", "auto") or "auto").strip().lower()
+
+    @property
+    def audio_compute_type(self) -> str:
+        return str(self.raw.get("audio", {}).get("compute_type", "int8") or "int8").strip().lower()
+
+    @property
+    def audio_max_duration_sec(self) -> int:
+        try:
+            return max(30, min(86400, int(self.raw.get("audio", {}).get("max_duration_sec", 7200) or 7200)))
+        except Exception:
+            return 7200
+
+    @property
+    def audio_cache_dir(self) -> Path:
+        raw_p = str(self.raw.get("audio", {}).get("cache_dir", "models/whisper") or "models/whisper").strip()
+        return resolve_path(raw_p, self.root_dir)
+
+    def set_module_settings(
+        self,
+        *,
+        modules: dict[str, bool] | None = None,
+        audio: dict[str, Any] | None = None,
+        ner_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        allowed_modules = {"smart_titles", "orphan_triage", "semantic_graph", "audio_local", "github_update_modal"}
+        if modules is not None:
+            m_tbl = self.raw.setdefault("modules", {})
+            for k, v in modules.items():
+                if k not in allowed_modules:
+                    raise ValueError(f"Unknown module id: {k!r}")
+                m_tbl[k] = bool(v)
+        if audio is not None:
+            a_tbl = self.raw.setdefault("audio", {})
+            if "backend" in audio:
+                b = str(audio["backend"] or "auto").strip().lower()
+                if b not in {"auto", "faster_whisper", "mlx_whisper", "metadata_only"}:
+                    raise ValueError(f"Invalid audio backend: {b!r}")
+                a_tbl["backend"] = b
+            if "model_size" in audio:
+                ms = str(audio["model_size"] or "small").strip().lower()
+                if ms not in {"tiny", "base", "small", "medium", "large-v3", "turbo"}:
+                    raise ValueError(f"Invalid audio model_size: {ms!r}")
+                a_tbl["model_size"] = ms
+            if "language" in audio:
+                a_tbl["language"] = str(audio["language"] or "auto").strip().lower()[:12]
+            if "max_duration_sec" in audio:
+                a_tbl["max_duration_sec"] = max(30, min(86400, int(audio["max_duration_sec"])))
+        if ner_enabled is not None:
+            self.raw.setdefault("ner", {})["enabled"] = bool(ner_enabled)
+        self.save()
+        return {"modules": self.modules_flags, "ner_enabled": bool(self.raw.get("ner", {}).get("enabled", False))}
 
     @property
     def logging_strict_privacy_redaction(self) -> bool:

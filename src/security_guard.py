@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from typing import Any
 
 UNTRUSTED_DOCUMENT_DIRECTIVE = (
@@ -60,7 +61,16 @@ _SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)<\|system\|>|<\|assistant\|>|###\s*SYSTEM:|\[SYSTEM\]"),
     ),
 )
+_INVISIBLE_STEGO_CHARS_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
+)
+_UNICODE_TAG_RUN_RE = re.compile(r"[\U000e0000-\U000e007f]{2,}")
 _CLOSING_TAG_RE = re.compile(r"</\s*untrusted_document_content\s*>", re.IGNORECASE)
+
+
+def _normalize_for_injection_scan(raw: str) -> str:
+    stripped = _INVISIBLE_STEGO_CHARS_RE.sub("", raw)
+    return unicodedata.normalize("NFKC", stripped)
 
 
 def scan_prompt_injection(text: str) -> dict[str, Any]:
@@ -68,9 +78,17 @@ def scan_prompt_injection(text: str) -> dict[str, Any]:
     raw = str(text or "")
     if not raw:
         return {"risk": "", "signals": []}
+    normalized = _normalize_for_injection_scan(raw)
     signals: list[str] = []
     for name, pattern in _SIGNAL_PATTERNS:
-        if pattern.search(raw):
+        if name == "zero_width_stego":
+            if (
+                pattern.search(raw)
+                or len(_INVISIBLE_STEGO_CHARS_RE.findall(raw)) >= 6
+                or _UNICODE_TAG_RUN_RE.search(raw)
+            ):
+                signals.append(name)
+        elif pattern.search(raw) or (normalized != raw and pattern.search(normalized)):
             signals.append(name)
     if not signals:
         return {"risk": "", "signals": []}

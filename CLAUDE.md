@@ -1,6 +1,6 @@
 # CLAUDE.md — Unified DocVault Instructions for Claude Code
 
-Read and follow [AGENTS.md](./AGENTS.md) as the canonical operational, security, and cross-platform protocol for **DocVault v1.4**.
+Read and follow [AGENTS.md](./AGENTS.md) as the canonical operational, security, and cross-platform protocol for **DocVault v1.5**.
 
 ## Essential Rules
 - **MCP Server (`portable-doc-harness`, 45 tools, 4 resources, 4 prompts):** Available via stdio (`.mcp.json`) or Streamable HTTP (`http://127.0.0.1:8765/mcp`, optional Bearer token). On the user's first document message in a new chat, call `get_harness_status()` (auto-opens the Web UI when `auto_open_ui = true`, with cooldown), `scan_inboxes_now()`, and `get_daily_brief(detail="compact")` (`[:8]` previews). Use `open_web_ui(doc_id=..., page_num=...)` to jump to a cited page. Resources: `docvault://status`, `docvault://folders`, `docvault://intake-log`, `docvault://doc/{doc_id}/passport`. Prompts: `triage_inbox`, `audit_graph`, `vlm_ocr_queue`, `lint_and_compile_dossiers`.

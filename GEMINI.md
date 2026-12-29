@@ -1,6 +1,6 @@
 # GEMINI.md — Unified DocVault Instructions for Gemini CLI & Antigravity
 
-Read and follow [AGENTS.md](./AGENTS.md) as the canonical operational, security, and cross-platform protocol for **DocVault v1.4**.
+Read and follow [AGENTS.md](./AGENTS.md) as the canonical operational, security, and cross-platform protocol for **DocVault v1.5**.
 
 ## Quick Workspace & MCP Map
 - **Canonical Protocol & Skill:** [AGENTS.md](./AGENTS.md) and [.agents/skills/docvault-mcp/SKILL.md](./.agents/skills/docvault-mcp/SKILL.md).

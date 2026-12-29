@@ -206,6 +206,10 @@ export function useLiveSync({
         setLastEventAt(Date.now());
         const data = parseJson((ev as MessageEvent<string>).data);
         callbacksRef.current.onStateChanged?.(data);
+        if (data.kind === 'system_restarting' || data.kind === 'system_shutting_down') {
+          closeStream();
+          stopPolling();
+        }
       });
 
       stream.addEventListener('job_progress', (ev: Event) => {

@@ -21,11 +21,22 @@ _VALID_ROTATIONS = frozenset({90, 180, 270})
 _COMPACT_FONT_CANDIDATES = (
     "/System/Library/Fonts/Supplemental/Verdana.ttf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "C:/Windows/Fonts/verdana.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/calibri.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
 )
 _UNICODE_WIDE_FONT_CANDIDATES = (
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "/Library/Fonts/Arial Unicode.ttf",
+    "C:/Windows/Fonts/arialuni.ttf",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/malgun.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 )
 
 
@@ -403,8 +414,16 @@ def write_searchable_pdf(
     dst.parent.mkdir(parents=True, exist_ok=True)
     lock = _resolve_pdfium_lock(pdfium_lock)
 
-    # Prefer ocrmypdf when installed and enabled.
-    if use_ocrmypdf and shutil.which("ocrmypdf"):
+    # Skip ocrmypdf when pages already carry curated VLM or user transcriptions so they are embedded verbatim.
+    has_curated_text = any(
+        isinstance(p, dict)
+        and str(p.get("text_source") or "") in {"vlm_agent", "user_edit"}
+        and str(p.get("text") or "").strip()
+        for p in pages_data
+    )
+
+    # Prefer ocrmypdf when installed, enabled, and no curated VLM/user text would be overwritten.
+    if use_ocrmypdf and not has_curated_text and shutil.which("ocrmypdf"):
         tmp_out = _make_temp_pdf_path(dst)
         try:
             proc = subprocess.run(

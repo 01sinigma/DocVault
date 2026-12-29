@@ -321,6 +321,19 @@ def _coerce_norm_bbox(raw_bb: Any, page_w: float = 0.0, page_h: float = 0.0) -> 
     return _norm_bbox(x0, y0, x1, y1)
 
 
+_BBOX_STOP_TOKENS = frozenset(
+    {
+        "на", "по", "от", "из", "за", "не", "до", "об", "со", "во", "ко", "для", "при", "или", "что",
+        "как", "это", "все", "его", "они", "без", "под", "над",
+        "of", "in", "to", "on", "at", "by", "or", "an", "as", "is", "it", "be", "we", "the", "and",
+        "for", "are", "not", "all", "can",
+        "de", "la", "le", "du", "au", "en", "et", "un", "les", "des",
+        "zu", "im", "am", "um", "von", "mit", "und", "der", "die", "das", "den", "dem",
+        "por", "con", "del",
+    }
+)
+
+
 def _match_block_bbox(
     text: str,
     page_blocks: list[dict[str, Any]],
@@ -333,7 +346,11 @@ def _match_block_bbox(
         return []
     if page_w <= 0.0 or page_h <= 0.0:
         page_w, page_h = _infer_page_dims(page_blocks)
-    matched: list[list[float]] = []
+
+    content_tokens = {t for t in target_tokens if t not in _BBOX_STOP_TOKENS and len(t) >= 3} or target_tokens
+
+    scored: list[tuple[list[float], set[str], int]] = []
+    max_overlap = 0
     for blk in page_blocks:
         bb = _coerce_norm_bbox(blk.get("bbox"), page_w, page_h)
         if not bb:
@@ -341,9 +358,54 @@ def _match_block_bbox(
         b_tokens = blk.get("_tokens")
         if b_tokens is None:
             b_tokens = _norm_text_tokens(blk.get("text", ""))
-        if b_tokens and (b_tokens & target_tokens):
-            matched.append(bb)
-    return _union_bboxes(matched)
+        hit_tokens = b_tokens & content_tokens
+        overlap = len(hit_tokens)
+        if overlap > 0:
+            scored.append((bb, hit_tokens, overlap))
+            if overlap > max_overlap:
+                max_overlap = overlap
+
+    if not scored:
+        return []
+
+    if max_overlap >= 2:
+        min_ov = max(2, int(max_overlap * 0.4))
+        anchors = [item for item in scored if item[2] >= min_ov]
+        kept = list(anchors)
+        for item in scored:
+            if item in kept:
+                continue
+            bb = item[0]
+            if any(
+                (bb[1] - a[0][3] <= 0.04 and a[0][1] - bb[3] <= 0.04)
+                for a in anchors
+            ):
+                kept.append(item)
+    else:
+        kept = scored
+
+    kept.sort(key=lambda item: (item[0][1], item[0][0]))
+    clusters: list[list[tuple[list[float], set[str], int]]] = []
+    for item in kept:
+        if not clusters:
+            clusters.append([item])
+            continue
+        prev_cluster = clusters[-1]
+        prev_y1 = max(x[0][3] for x in prev_cluster)
+        if item[0][1] - prev_y1 <= 0.06:
+            prev_cluster.append(item)
+        else:
+            clusters.append([item])
+
+    best_cluster = max(
+        clusters,
+        key=lambda cl: (
+            len(set().union(*(x[1] for x in cl))),
+            sum(x[2] for x in cl),
+            -len(cl),
+        ),
+    )
+    return _union_bboxes([x[0] for x in best_cluster])
 
 
 def _extract_text_headings(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:

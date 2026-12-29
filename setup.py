@@ -16,14 +16,17 @@ from src.setup_cli import (  # noqa: F401
     check_github_updates,
     client_mcp_paths,
     generate_mcp_configs,
+    get_workspace_mcp_status,
     is_mcp_registered_in_file,
     main,
     prepare_portable_bundle,
     register_mcp_in_file,
     run_doctor,
     sync_installation,
+    unregister_all_global_mcp,
     unregister_mcp_in_file,
     verify_installation,
+    workspace_mcp_paths,
 )
 
 if __name__ == "__main__":

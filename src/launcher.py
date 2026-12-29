@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -33,20 +34,25 @@ from .logging_utils import log_event
 from .setup_cli import generate_mcp_configs
 from .updater import clear_pending_restart
 from .vault_ipc import VaultCoordinatorServer
+from .web_events import cancel_scheduled_obsidian_exports, event_bus
 
 RESTART_EXIT_CODE = 42
 
 _ACTIVE_SERVER: uvicorn.Server | None = None
 _ACTIVE_STOP_EVENT: threading.Event | None = None
 _RESTART_REQUESTED = threading.Event()
+_SHUTDOWN_REQUESTED = threading.Event()
 
 
 def request_graceful_restart(*, delay_sec: float = 0.35) -> bool:
     if _ACTIVE_SERVER is None or os.environ.get("PYTEST_CURRENT_TEST"):
         return False
+    _SHUTDOWN_REQUESTED.clear()
     _RESTART_REQUESTED.set()
 
     def _trigger() -> None:
+        cancel_scheduled_obsidian_exports()
+        event_bus.close_all()
         if _ACTIVE_STOP_EVENT is not None:
             _ACTIVE_STOP_EVENT.set()
         if _ACTIVE_SERVER is not None:
@@ -56,6 +62,49 @@ def request_graceful_restart(*, delay_sec: float = 0.35) -> bool:
     t.daemon = True
     t.start()
     return True
+
+
+def request_graceful_shutdown(*, delay_sec: float = 0.35) -> bool:
+    if _ACTIVE_SERVER is None or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    _RESTART_REQUESTED.clear()
+    _SHUTDOWN_REQUESTED.set()
+
+    def _trigger() -> None:
+        cancel_scheduled_obsidian_exports()
+        event_bus.close_all()
+        if _ACTIVE_STOP_EVENT is not None:
+            _ACTIVE_STOP_EVENT.set()
+        if _ACTIVE_SERVER is not None:
+            _ACTIVE_SERVER.should_exit = True
+
+    t = threading.Timer(max(0.05, float(delay_sec)), _trigger)
+    t.daemon = True
+    t.start()
+    return True
+
+
+def _wait_for_port_bindable(host: str, port: int, *, timeout_sec: float = 0.0) -> bool:
+    """Check whether (host, port) can be bound, optionally retrying during restart handoff."""
+    bind_host = str(host or "127.0.0.1").strip() or "127.0.0.1"
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while True:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((bind_host, int(port)))
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def _safe_stdio() -> None:
@@ -120,25 +169,46 @@ def _release_launcher_lock(fh: BinaryIO | None) -> None:
 
 def _perform_restart_handoff(cfg: HarnessConfig) -> None:
     """Hand off execution to a fresh launcher process after releasing the single-instance lock."""
+    os.environ["DOCVAULT_RESTART_HANDOFF"] = "1"
     if os.environ.get("DOCVAULT_SUPERVISED") == "1":
         sys.exit(RESTART_EXIT_CODE)
     elif os.name != "nt":
         os.execv(sys.executable, [sys.executable, "-m", "src.launcher", *sys.argv[1:]])
     else:
-        subprocess.Popen(
-            [sys.executable, "-m", "src.launcher", *sys.argv[1:]],
-            cwd=str(cfg.root_dir),
-            env=os.environ.copy(),
-            stdin=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0),
-        )
+        try:
+            logs_dir = str(cfg.logs_dir)
+        except Exception:
+            logs_dir = os.path.join(str(cfg.root_dir), "data", "logs")
+        env = os.environ.copy()
+        env["DOCVAULT_RESTART_HANDOFF"] = "1"
+        log_fh = None
+        try:
+            os.makedirs(logs_dir, exist_ok=True)
+            log_fh = open(os.path.join(logs_dir, "launcher_bg.log"), "ab")
+        except Exception:
+            log_fh = None
+        try:
+            subprocess.Popen(
+                [sys.executable, "-m", "src.launcher", *sys.argv[1:]],
+                cwd=str(cfg.root_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+                stderr=log_fh if log_fh is not None else subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+        finally:
+            if log_fh is not None:
+                log_fh.close()
 
 
 def main() -> None:
     global _ACTIVE_SERVER, _ACTIVE_STOP_EVENT
     _RESTART_REQUESTED.clear()
+    _SHUTDOWN_REQUESTED.clear()
+    event_bus.reset()
     _safe_stdio()
     cfg = HarnessConfig.load()
 
@@ -153,11 +223,29 @@ def main() -> None:
 
     try:
         cfg.ensure_directories()
+        pending_deps = cfg.logs_dir / ".pending_deps_install"
+        if pending_deps.is_file():
+            try:
+                pending_deps.unlink(missing_ok=True)
+                from .setup_cli import _install_updated_deps
+
+                _install_updated_deps(cfg.root_dir)
+            except Exception as exc:
+                log_event(cfg.logs_dir, "launcher", "pending_deps_install_failed", {"error": str(exc)}, level="WARNING")
         try:
             clear_pending_restart(cfg)
         except Exception:
             pass
         os.environ.setdefault("LITEPARSE_MODEL_DIR", str(cfg.ocria_cache_dir))
+
+        is_handoff = os.environ.pop("DOCVAULT_RESTART_HANDOFF", "") == "1"
+        if not _wait_for_port_bindable(cfg.web_host, cfg.web_port, timeout_sec=10.0 if is_handoff else 0.0):
+            print(
+                f"[DocVault] Port {cfg.web_port} is already in use on {cfg.web_host}. "
+                "Update [server].web_port in config.toml or stop the conflicting process.",
+                flush=True,
+            )
+            sys.exit(1)
 
         # Auto-repair .mcp.json & client configs (write-on-diff) when moved across OSes
         try:
@@ -211,17 +299,20 @@ def main() -> None:
             port=port,
             log_level="warning",
             access_log=False,
+            timeout_graceful_shutdown=3,
         )
         server = uvicorn.Server(uv_config)
         orig_handle_exit = server.handle_exit
 
         def _wrapped_handle_exit(sig: int, frame: object) -> None:
+            event_bus.close_all()
             stop_event.set()
             orig_handle_exit(sig, frame)  # type: ignore[arg-type]
 
         server.handle_exit = _wrapped_handle_exit  # type: ignore[method-assign]
 
         def _handle_signal(_sig: int, _frame: object) -> None:
+            event_bus.close_all()
             stop_event.set()
             server.should_exit = True
 
@@ -242,6 +333,19 @@ def main() -> None:
             stop_event.set()
             if watch_thread is not None:
                 watch_thread.join(timeout=15.0)
+            web_ui_mod = sys.modules.get("src.web_ui")
+            mob_mgr = getattr(web_ui_mod, "mobile_upload_manager", None) if web_ui_mod is not None else None
+            if mob_mgr is not None:
+                try:
+                    mob_mgr.shutdown()
+                except Exception:
+                    pass
+            try:
+                from .mcp_server import cleanup_all_temp_vlm_images
+
+                cleanup_all_temp_vlm_images()
+            except Exception:
+                pass
             web_jobs_mod = sys.modules.get("src.web_jobs")
             jm = getattr(web_jobs_mod, "job_manager", None) if web_jobs_mod is not None else None
             if jm is not None:
@@ -271,10 +375,11 @@ def main() -> None:
                                 backups_dir=cfg.backups_dir,
                                 keep_count=cfg.backup_keep_count,
                                 force=True,
+                                backup_prefix="shutdown",
                             )
                     else:
                         db = HarnessDB(resolve_runtime_db_path(cfg), embedding_dim=cfg.embedding_dimensions)
-                        db.checkpoint_and_backup(cfg.backups_dir, keep_count=cfg.backup_keep_count)
+                        db.checkpoint_and_backup(cfg.backups_dir, keep_count=cfg.backup_keep_count, prefix="shutdown")
                 except Exception as exc:
                     log_event(cfg.logs_dir, "launcher", "shutdown_backup_failed", {"error": str(exc)}, level="WARNING")
                 close_vault_sessions(seal=False)
@@ -289,7 +394,7 @@ def main() -> None:
     finally:
         _release_launcher_lock(lock_fh)
 
-    if _RESTART_REQUESTED.is_set():
+    if _RESTART_REQUESTED.is_set() and not _SHUTDOWN_REQUESTED.is_set():
         _perform_restart_handoff(cfg)
 
 

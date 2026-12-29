@@ -3,6 +3,7 @@ import { Calendar, FileText, Folder, Loader2, Search, Sparkles, X } from 'lucide
 import { apiSearch } from '../api';
 import { useI18n } from '../i18n';
 import type { FolderNode, SearchHit } from '../types';
+import { parseBbox, type BBox } from '../utils/bbox';
 import { Modal } from './Modal';
 
 type SearchMode = 'hybrid' | 'exact' | 'date';
@@ -12,7 +13,7 @@ interface Props {
   folders: FolderNode[];
   initialTopic?: string;
   onClose: () => void;
-  onSelectHit: (docId: string, pageNum: number) => void;
+  onSelectHit: (docId: string, pageNum: number, bbox?: BBox | null) => void;
 }
 
 export function GlobalSearchModal({ open, folders, initialTopic = '', onClose, onSelectHit }: Props) {
@@ -97,7 +98,7 @@ export function GlobalSearchModal({ open, folders, initialTopic = '', onClose, o
 
   function handleChoose(hit: SearchHit) {
     if (!hit.doc_id) return;
-    onSelectHit(hit.doc_id, Math.max(1, hit.page_num || 1));
+    onSelectHit(hit.doc_id, Math.max(1, hit.page_num || 1), parseBbox(hit.bbox));
     onClose();
   }
 
@@ -185,7 +186,7 @@ export function GlobalSearchModal({ open, folders, initialTopic = '', onClose, o
                   onClick={() => setMode(m.id)}
                   className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
                   style={{
-                    background: active ? 'var(--accent)' : 'transparent',
+                    background: active ? 'var(--accent-solid)' : 'transparent',
                     color: active ? '#ffffff' : 'var(--text-muted)',
                   }}
                 >

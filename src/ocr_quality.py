@@ -29,7 +29,8 @@ _ALLOWED_SINGLE_ASCII = frozenset("aAiI0123456789")
 _SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
 
 _DEFAULT_VISION_LANGS = ["en-US", "ru-RU", "de-DE", "fr-FR", "es-ES"]
-_VISION_BINARY_NAME = "apple_vision_ocr_v1"
+_VISION_BINARY_NAME = "apple_vision_ocr_v2"
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 
 _VISION_SWIFT_SOURCE = r"""
 import Foundation
@@ -52,71 +53,123 @@ if CommandLine.arguments.count >= 3 && !CommandLine.arguments[2].isEmpty {
     langs = ["en-US", "ru-RU", "de-DE", "fr-FR", "es-ES"]
 }
 
+let allFrames = CommandLine.arguments.count >= 4 && CommandLine.arguments[3] == "--all-frames"
+var maxFrames = 100
+if allFrames && CommandLine.arguments.count >= 5, let parsedMax = Int(CommandLine.arguments[4]), parsedMax > 0 {
+    maxFrames = parsedMax
+}
+
+func recognizeFrame(_ cgImage: CGImage, langs: [String]) throws -> [[String: Any]] {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    request.recognitionLanguages = langs
+
+    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    try handler.perform([request])
+
+    var blocks: [[String: Any]] = []
+    if let observations = request.results {
+        for obs in observations {
+            guard let top = obs.topCandidates(1).first else { continue }
+            let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            let bb = obs.boundingBox
+            let x0 = max(0.0, min(1.0, Double(bb.minX)))
+            let y0 = max(0.0, min(1.0, 1.0 - Double(bb.maxY)))
+            let x1 = max(x0, min(1.0, Double(bb.maxX)))
+            let y1 = max(y0, min(1.0, 1.0 - Double(bb.minY)))
+            blocks.append([
+                "text": text,
+                "bbox": [
+                    (x0 * 10000.0).rounded() / 10000.0,
+                    (y0 * 10000.0).rounded() / 10000.0,
+                    (x1 * 10000.0).rounded() / 10000.0,
+                    (y1 * 10000.0).rounded() / 10000.0,
+                ],
+                "confidence": (Double(top.confidence) * 10000.0).rounded() / 10000.0,
+            ])
+        }
+    }
+
+    blocks.sort { a, b in
+        let ab = a["bbox"] as! [Double]
+        let bb = b["bbox"] as! [Double]
+        let ay = ab[1]
+        let by = bb[1]
+        if abs(ay - by) < 0.015 {
+            return ab[0] < bb[0]
+        }
+        return ay < by
+    }
+    return blocks
+}
+
 let url = URL(fileURLWithPath: imgPath)
-guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
     fputs("image_load_failed\n", stderr)
     exit(3)
 }
 
-let request = VNRecognizeTextRequest()
-request.recognitionLevel = .accurate
-request.usesLanguageCorrection = true
-request.recognitionLanguages = langs
-
-let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-do {
-    try handler.perform([request])
-} catch {
-    fputs("vision_perform_failed\n", stderr)
-    exit(4)
-}
-
-var blocks: [[String: Any]] = []
-if let observations = request.results {
-    for obs in observations {
-        guard let top = obs.topCandidates(1).first else { continue }
-        let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { continue }
-        let bb = obs.boundingBox
-        let x0 = max(0.0, min(1.0, Double(bb.minX)))
-        let y0 = max(0.0, min(1.0, 1.0 - Double(bb.maxY)))
-        let x1 = max(x0, min(1.0, Double(bb.maxX)))
-        let y1 = max(y0, min(1.0, 1.0 - Double(bb.minY)))
-        blocks.append([
-            "text": text,
-            "bbox": [
-                (x0 * 10000.0).rounded() / 10000.0,
-                (y0 * 10000.0).rounded() / 10000.0,
-                (x1 * 10000.0).rounded() / 10000.0,
-                (y1 * 10000.0).rounded() / 10000.0,
-            ],
-            "confidence": (Double(top.confidence) * 10000.0).rounded() / 10000.0,
-        ])
+if allFrames {
+    let totalCount = CGImageSourceGetCount(src)
+    if totalCount <= 0 {
+        fputs("image_load_failed\n", stderr)
+        exit(3)
     }
-}
-
-blocks.sort { a, b in
-    let ab = a["bbox"] as! [Double]
-    let bb = b["bbox"] as! [Double]
-    let ay = ab[1]
-    let by = bb[1]
-    if abs(ay - by) < 0.015 {
-        return ab[0] < bb[0]
+    let limit = min(totalCount, maxFrames)
+    var framesArray: [[[String: Any]]] = []
+    for idx in 0..<limit {
+        guard let cgImage = CGImageSourceCreateImageAtIndex(src, idx, nil) else {
+            framesArray.append([])
+            continue
+        }
+        do {
+            let blocks = try recognizeFrame(cgImage, langs: langs)
+            framesArray.append(blocks)
+        } catch {
+            fputs("vision_perform_failed\n", stderr)
+            exit(4)
+        }
     }
-    return ay < by
-}
-
-do {
-    let data = try JSONSerialization.data(withJSONObject: blocks, options: [])
-    if let jsonStr = String(data: data, encoding: .utf8) {
-        print(jsonStr)
-    } else {
-        print("[]")
+    let payload: [String: Any] = [
+        "total_frames": totalCount,
+        "frames": framesArray,
+    ]
+    do {
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        if let jsonStr = String(data: data, encoding: .utf8) {
+            print(jsonStr)
+        } else {
+            print("{\"total_frames\":0,\"frames\":[]}")
+        }
+    } catch {
+        fputs("json_encode_failed\n", stderr)
+        exit(5)
     }
-} catch {
-    fputs("json_encode_failed\n", stderr)
-    exit(5)
+} else {
+    guard let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        fputs("image_load_failed\n", stderr)
+        exit(3)
+    }
+    let blocks: [[String: Any]]
+    do {
+        blocks = try recognizeFrame(cgImage, langs: langs)
+    } catch {
+        fputs("vision_perform_failed\n", stderr)
+        exit(4)
+    }
+    do {
+        let data = try JSONSerialization.data(withJSONObject: blocks, options: [])
+        if let jsonStr = String(data: data, encoding: .utf8) {
+            print(jsonStr)
+        } else {
+            print("[]")
+        }
+    } catch {
+        fputs("json_encode_failed\n", stderr)
+        exit(5)
+    }
 }
 """
 
@@ -206,13 +259,47 @@ def detect_ocr_repetition_loop(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def has_markdown_pipe_table(text: str) -> bool:
+    """Return True if text contains a valid Markdown pipe table (header, >=2-col separator, >=1 data row)."""
+    raw = str(text or "")
+    if "|" not in raw or "-" not in raw:
+        return False
+    lines = raw.splitlines()
+    n = len(lines)
+    for i in range(n - 2):
+        hdr = lines[i].strip()
+        if "|" not in hdr:
+            continue
+        sep = lines[i + 1]
+        if not _MD_TABLE_SEP_RE.match(sep):
+            continue
+        sep_cells = [c.strip() for c in sep.strip().strip("|").split("|") if c.strip()]
+        if len(sep_cells) < 2:
+            continue
+        data = lines[i + 2].strip()
+        if "|" in data and not _MD_TABLE_SEP_RE.match(data):
+            return True
+    return False
+
+
+def _strip_markdown_table_syntax(text: str) -> str:
+    """Strip Markdown pipe-table separator rows and replace pipe delimiters with spaces."""
+    out_lines: list[str] = []
+    for ln in str(text or "").splitlines():
+        if _MD_TABLE_SEP_RE.match(ln):
+            continue
+        out_lines.append(ln.replace("|", " "))
+    return "\n".join(out_lines)
+
+
 def text_quality_score(text: str) -> float:
     """Return a deterministic 0.0..100.0 quality score for extracted or OCR text."""
     raw = str(text or "")
     if not raw.strip():
         return 0.0
 
-    non_ws = [ch for ch in raw if not ch.isspace()]
+    scored_text = _strip_markdown_table_syntax(raw) if has_markdown_pipe_table(raw) else raw
+    non_ws = [ch for ch in scored_text if not ch.isspace()]
     n_nws = len(non_ws)
     if n_nws == 0:
         return 0.0
@@ -224,8 +311,8 @@ def text_quality_score(text: str) -> float:
     score = min(1.0, alnum_ratio / 0.80) * 65.0
 
     # Word structure density (0..35)
-    words = _WORD_RE.findall(raw)
-    ws_tokens = [tok for tok in raw.split() if tok]
+    words = _WORD_RE.findall(scored_text)
+    ws_tokens = [tok for tok in scored_text.split() if tok]
     if ws_tokens:
         multi_words = sum(1 for w in words if len(w) >= 2)
         word_density = min(1.0, (multi_words / max(1, len(ws_tokens))) / 0.70)
@@ -234,16 +321,17 @@ def text_quality_score(text: str) -> float:
         score += 15.0
 
     # Mojibake penalty
+    raw_nws_count = max(1, sum(1 for ch in raw if not ch.isspace()))
     mojibake_hits = len(_MOJIBAKE_RE.findall(raw))
     if mojibake_hits:
-        mojibake_ratio = mojibake_hits / max(1.0, n_nws / 2.0)
+        mojibake_ratio = mojibake_hits / max(1.0, raw_nws_count / 2.0)
         score -= min(55.0, mojibake_hits * 4.5 + mojibake_ratio * 45.0)
 
     # Garbled / control-character penalty
     garbled = sum(1 for ch in raw if ch in _GARBLED_CHARS)
     ctrl = sum(1 for ch in raw if ord(ch) < 32 and ch not in "\n\r\t")
     if garbled or ctrl:
-        bad_ratio = (garbled + ctrl) / max(1, n_nws)
+        bad_ratio = (garbled + ctrl) / max(1, raw_nws_count)
         score -= min(65.0, (garbled + ctrl) * 3.0 + bad_ratio * 80.0)
 
     # Isolated 1-char ASCII noise penalty (ignore digits, a/A/I, punctuation-only tokens)
@@ -382,10 +470,12 @@ def extract_pdf_native_text_and_blocks(
                     pw, ph = page.get_size()
                     pw = float(pw or 0.0)
                     ph = float(ph or 0.0)
+                    rot = int(page.get_rotation() or 0) % 360
+                    uw, uh = (ph, pw) if rot in {90, 270} else (pw, ph)
                     tp = page.get_textpage()
                     full_text = str(tp.get_text_range() or "")
                     raw_blocks: list[dict[str, Any]] = []
-                    if pw > 0.0 and ph > 0.0:
+                    if uw > 0.0 and uh > 0.0:
                         n_rects = int(tp.count_rects() or 0)
                         for r_idx in range(n_rects):
                             try:
@@ -421,12 +511,18 @@ def extract_pdf_native_text_and_blocks(
                                                     fs = float(fs_out.value or 0.0)
                                 except Exception:
                                     fs = 0.0
-                                bbox = _norm_bbox(
-                                    left / pw,
-                                    (ph - top) / ph,
-                                    right / pw,
-                                    (ph - bottom) / ph,
-                                )
+                                u_x0 = left / uw
+                                u_y0 = (uh - top) / uh
+                                u_x1 = right / uw
+                                u_y1 = (uh - bottom) / uh
+                                if rot == 90:
+                                    bbox = _norm_bbox(1.0 - u_y1, u_x0, 1.0 - u_y0, u_x1)
+                                elif rot == 180:
+                                    bbox = _norm_bbox(1.0 - u_x1, 1.0 - u_y1, 1.0 - u_x0, 1.0 - u_y0)
+                                elif rot == 270:
+                                    bbox = _norm_bbox(u_y0, 1.0 - u_x1, u_y1, 1.0 - u_x0)
+                                else:
+                                    bbox = _norm_bbox(u_x0, u_y0, u_x1, u_y1)
                                 raw_blocks.append({"text": clean_seg, "bbox": bbox, "font_size": round(max(0.0, fs), 2)})
                             except Exception:
                                 continue
@@ -492,6 +588,23 @@ def choose_best_page_text(
             "ocr_loop_detected": True,
             "loop_reason": loop_reason,
             "needs_vlm_ocr_override": True,
+        }
+
+    if (
+        not ocr_looped
+        and has_markdown_pipe_table(ocr)
+        and not has_markdown_pipe_table(nat)
+        and ocr_score >= 55.0
+    ):
+        return {
+            "text": ocr,
+            "source": "ocr",
+            "quality_score": ocr_score,
+            "native_score": nat_score,
+            "ocr_score": ocr_score,
+            "ocr_loop_detected": False,
+            "loop_reason": loop_reason,
+            "needs_vlm_ocr_override": None,
         }
 
     if (
@@ -576,6 +689,28 @@ def _ensure_apple_vision_binary(cache_dir: Path, timeout_sec: float = 60.0) -> t
                 if tmp_bin.exists():
                     tmp_bin.unlink(missing_ok=True)
                 return None, "swiftc_error"
+
+
+def _parse_vision_blocks(raw_list: Any) -> tuple[str, list[dict[str, Any]]]:
+    blocks: list[dict[str, Any]] = []
+    lines: list[str] = []
+    if not isinstance(raw_list, list):
+        return "", blocks
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text") or "").strip()
+        if not txt:
+            continue
+        raw_bb = item.get("bbox")
+        if isinstance(raw_bb, list) and len(raw_bb) == 4:
+            bb = _norm_bbox(float(raw_bb[0]), float(raw_bb[1]), float(raw_bb[2]), float(raw_bb[3]))
+        else:
+            bb = []
+        conf = round(_clamp01(float(item.get("confidence") or 0.0)), 4)
+        blocks.append({"text": txt, "bbox": bb, "confidence": conf})
+        lines.append(txt)
+    return "\n".join(lines).strip(), blocks
 
 
 def run_apple_vision_ocr(
@@ -666,24 +801,7 @@ def run_apple_vision_ocr(
         )
         return {"ok": False, "reason": "vision_bad_json"}
 
-    blocks: list[dict[str, Any]] = []
-    lines: list[str] = []
-    for item in parsed:
-        if not isinstance(item, dict):
-            continue
-        txt = str(item.get("text") or "").strip()
-        if not txt:
-            continue
-        raw_bb = item.get("bbox")
-        if isinstance(raw_bb, list) and len(raw_bb) == 4:
-            bb = _norm_bbox(float(raw_bb[0]), float(raw_bb[1]), float(raw_bb[2]), float(raw_bb[3]))
-        else:
-            bb = []
-        conf = round(_clamp01(float(item.get("confidence") or 0.0)), 4)
-        blocks.append({"text": txt, "bbox": bb, "confidence": conf})
-        lines.append(txt)
-
-    text_out = "\n".join(lines).strip()
+    text_out, blocks = _parse_vision_blocks(parsed)
     log_stage(
         logs_dir,
         "ocr",
@@ -696,5 +814,125 @@ def run_apple_vision_ocr(
         "ok": True,
         "text": text_out,
         "blocks": blocks,
+        "duration_ms": round(dur_ms, 2),
+    }
+
+
+def run_apple_vision_ocr_frames(
+    image_bytes: bytes,
+    *,
+    max_frames: int = 100,
+    cache_dir: Path | None = None,
+    languages: list[str] | None = None,
+    timeout_sec: float = 45.0,
+    logs_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run macOS Apple Vision OCR across all frames of a multi-page image (e.g. multi-page TIFF)."""
+    t0 = time.perf_counter()
+    if sys.platform != "darwin":
+        log_stage(logs_dir, "ocr", "apple_vision_ocr_frames", "fallback", details={"reason_code": "unsupported_os"})
+        return {"ok": False, "reason": "unsupported_os"}
+    if not image_bytes:
+        log_stage(logs_dir, "ocr", "apple_vision_ocr_frames", "fallback", details={"reason_code": "empty_image"})
+        return {"ok": False, "reason": "empty_image"}
+
+    eff_cache = Path(cache_dir) if cache_dir is not None else _default_vision_cache_dir()
+    bin_path, err_code = _ensure_apple_vision_binary(eff_cache)
+    if bin_path is None:
+        log_stage(
+            logs_dir,
+            "ocr",
+            "apple_vision_ocr_frames",
+            "fallback",
+            details={"reason_code": err_code or "helper_unavailable"},
+        )
+        return {"ok": False, "reason": err_code or "helper_unavailable"}
+
+    langs = [str(x).strip() for x in (languages or _DEFAULT_VISION_LANGS) if str(x).strip()]
+    langs_csv = ",".join(langs) if langs else ",".join(_DEFAULT_VISION_LANGS)
+    eff_max = max(1, int(max_frames or 100))
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "input.tiff"
+            img_path.write_bytes(image_bytes)
+            proc = subprocess.run(
+                [str(bin_path), str(img_path), langs_csv, "--all-frames", str(eff_max)],
+                capture_output=True,
+                text=True,
+                timeout=max(2.0, float(timeout_sec)),
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        log_stage(
+            logs_dir,
+            "ocr",
+            "apple_vision_ocr_frames",
+            "fallback",
+            duration_ms=dur_ms,
+            details={"reason_code": "vision_timeout"},
+        )
+        return {"ok": False, "reason": "vision_timeout"}
+    except Exception:
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        log_stage(
+            logs_dir,
+            "ocr",
+            "apple_vision_ocr_frames",
+            "fallback",
+            duration_ms=dur_ms,
+            details={"reason_code": "vision_exec_error"},
+        )
+        return {"ok": False, "reason": "vision_exec_error"}
+
+    dur_ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        rc_reason = f"vision_rc_{proc.returncode}"
+        log_stage(
+            logs_dir,
+            "ocr",
+            "apple_vision_ocr_frames",
+            "fallback",
+            duration_ms=dur_ms,
+            details={"reason_code": rc_reason},
+        )
+        return {"ok": False, "reason": rc_reason}
+
+    try:
+        parsed = json.loads(proc.stdout or "{}")
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("frames"), list):
+            raise ValueError("invalid_json")
+    except Exception:
+        log_stage(
+            logs_dir,
+            "ocr",
+            "apple_vision_ocr_frames",
+            "fallback",
+            duration_ms=dur_ms,
+            details={"reason_code": "vision_bad_json"},
+        )
+        return {"ok": False, "reason": "vision_bad_json"}
+
+    raw_frames = parsed.get("frames") or []
+    total_frames = int(parsed.get("total_frames") or len(raw_frames))
+    frames_out: list[dict[str, Any]] = []
+    for idx, frame_blocks in enumerate(raw_frames, start=1):
+        txt, blocks = _parse_vision_blocks(frame_blocks)
+        frames_out.append({"page_num": idx, "text": txt, "blocks": blocks})
+
+    log_stage(
+        logs_dir,
+        "ocr",
+        "apple_vision_ocr_frames",
+        "ok",
+        duration_ms=dur_ms,
+        details={"frames": len(frames_out), "total_frames": total_frames},
+    )
+    return {
+        "ok": True,
+        "total_frames": total_frames,
+        "truncated": total_frames > eff_max,
+        "frames": frames_out,
         "duration_ms": round(dur_ms, 2),
     }

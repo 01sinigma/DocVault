@@ -1,11 +1,11 @@
 ---
 name: docvault-mcp
-description: Operate DocVault v1.4 via MCP across macOS, Windows, and Linux: inspect archive status, triage review queues in batches, read long documents with map-reduce sections/chunks/context_pack, transcribe complex scan pages with VLM OCR, run archive-only PDF ops, manage Trash/dossiers/linting, audit graph edges and tags, search with AST filters and bbox evidence citations, and manage memory/todos/events safely under indirect prompt-injection guardrails.
+description: Operate DocVault v1.5 via MCP across macOS, Windows, and Linux: inspect archive status, triage review queues in batches, read long documents with map-reduce sections/chunks/context_pack, transcribe complex scan pages with VLM OCR, run archive-only PDF ops, manage Trash/dossiers/linting, audit graph edges and tags, search with AST filters and bbox evidence citations, and manage memory/todos/events safely under indirect prompt-injection guardrails.
 ---
 
 # DocVault MCP Agent Skill
 
-Use this skill whenever interacting with the local **DocVault v1.4** archive (`portable-doc-harness`, **45 MCP tools, 4 resources, 4 prompts**). Canonical protocol: [AGENTS.md](../../../AGENTS.md).
+Use this skill whenever interacting with the local **DocVault v1.5** archive (`portable-doc-harness`, **45 MCP tools, 4 resources, 4 prompts**). Canonical protocol: [AGENTS.md](../../../AGENTS.md).
 
 ## 1. Environment, Transports & Security Boundaries
 - Call `get_harness_status()` first to read `os`, `machine`, `root_dir`, `archive_dir`, `originals_dir`, `inbox_dirs`, `topic_categories`, `topic_display_names`, `ui_language`, `ui_url`, `auto_open_ui`, `app_version`, `update_available`, `restart_required`, `upgrade_pending`, and live `stats` (or inspect `docvault://status`).

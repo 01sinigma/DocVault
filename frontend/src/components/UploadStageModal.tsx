@@ -721,7 +721,7 @@ export function UploadStageModal({
               disabled={uploading || pendingQueueCount === 0}
               onClick={() => void startUpload()}
               className="inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               <Upload className="h-3.5 w-3.5" />
               {uploading ? t('scanningBtnBusy') : t('confirmScanBtn', { count: pendingQueueCount })}

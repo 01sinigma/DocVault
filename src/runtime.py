@@ -114,6 +114,10 @@ class ModelManager:
             str(cfg.ocria_cache_dir.resolve()),
             int(cfg.max_pages),
             int(cfg.min_chars_per_page),
+            bool(cfg.apple_vision_enabled),
+            bool(cfg.preserve_better_native_text),
+            bool(cfg.detect_repetition_loops),
+            bool(cfg.extract_pdf_exhibits),
         )
         key = (
             *slot,
@@ -133,9 +137,17 @@ class ModelManager:
                     ttl_seconds=cfg.model_idle_ttl_sec,
                     num_workers=plan.ocr_workers,
                     pool_size=plan.ocr_pool_size if plan.ocr_pool_size > 0 else None,
-                    parse_timeout=plan.parse_timeout_sec if plan.ocr_pool_size > 0 else None,
+                    parse_timeout=plan.parse_timeout_sec,
+                    apple_vision_enabled=cfg.apple_vision_enabled,
+                    preserve_better_native_text=cfg.preserve_better_native_text,
+                    detect_repetition_loops=cfg.detect_repetition_loops,
+                    extract_pdf_exhibits_enabled=cfg.extract_pdf_exhibits,
+                    logs_dir=cfg.logs_dir,
+                    audio_cfg=cfg,
                 )
                 self._parsers[key] = inst
+            inst.logs_dir = cfg.logs_dir
+            inst.audio_cfg = cfg
             return inst
 
     def get_reranker(self, cfg: HarnessConfig) -> LocalReranker:

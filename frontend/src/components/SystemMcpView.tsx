@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArchiveRestore,
+  Check,
   CheckCircle2,
   Copy,
   Cpu,
   DatabaseBackup,
   Download,
+  ExternalLink,
   FolderOpen,
   FolderPlus,
   FolderSync,
@@ -15,6 +17,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Power,
   RefreshCw,
   Server,
   Shield,
@@ -43,6 +46,7 @@ import type {
   HardwareProfileInfo,
   IntakeLogEntry,
   JobStatus,
+  NotifyFn,
   StatusInfo,
   SystemUpdateInfo,
   UpgradeHistoryItem,
@@ -52,6 +56,7 @@ import type {
 } from '../types';
 import { DocVaultLogo } from './DocVaultLogo';
 import { Modal } from './Modal';
+import { ModulesSettingsCard } from './modules/ModulesSettingsCard';
 
 interface DoctorReport {
   ok: boolean;
@@ -106,9 +111,13 @@ interface Props {
   hwRevision?: number;
   activeJobs?: JobStatus[];
   restartBusy?: boolean;
+  shutdownBusy?: boolean;
   onTriggerRestart?: () => Promise<void>;
+  onTriggerShutdown?: () => Promise<void>;
+  onOpenDoc?: (docId: string, page?: number) => void;
+  onOpenRecoveryKey?: () => void;
   onRefresh: () => Promise<void>;
-  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
+  notify: NotifyFn;
 }
 
 const CLIENT_LABELS: Record<string, string> = {
@@ -117,6 +126,7 @@ const CLIENT_LABELS: Record<string, string> = {
   windsurf: 'Windsurf',
   codex: 'Codex CLI',
   vscode: 'VS Code',
+  'gemini-cli': 'Gemini CLI',
   'claude-desktop': 'Claude Desktop',
   'claude-code': 'Claude Code',
 };
@@ -164,6 +174,27 @@ function formatCalibrationSkipReason(reason: string | undefined, t: ReturnType<t
   }
 }
 
+function formatLintCheckLabel(check: string | undefined, t: ReturnType<typeof useI18n>['t']): string {
+  switch (check) {
+    case 'contradicting_amounts':
+      return t('lintCheckContradictingAmounts');
+    case 'expired_active_contracts':
+      return t('lintCheckExpiredContracts');
+    case 'overdue_invoices':
+      return t('lintCheckOverdueInvoices');
+    case 'orphan_documents':
+      return t('lintCheckOrphanDocs');
+    case 'stale_memories':
+      return t('lintCheckStaleMemories');
+    case 'stale_dossiers':
+      return t('lintCheckStaleDossiers');
+    case 'prompt_injection_flagged':
+      return t('lintCheckPromptInjection');
+    default:
+      return check || 'info';
+  }
+}
+
 export function SystemMcpView({
   status,
   vaultStatus,
@@ -172,7 +203,11 @@ export function SystemMcpView({
   hwRevision,
   activeJobs,
   restartBusy,
+  shutdownBusy,
   onTriggerRestart,
+  onTriggerShutdown,
+  onOpenDoc,
+  onOpenRecoveryKey,
   onRefresh,
   notify,
 }: Props) {
@@ -194,6 +229,7 @@ export function SystemMcpView({
   const [imapBusy, setImapBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
+  const [resettingStuck, setResettingStuck] = useState(false);
   const [includeQuarantine, setIncludeQuarantine] = useState(false);
   const [confirmAllOpen, setConfirmAllOpen] = useState(false);
   const prevHadUpgradeJobRef = useRef(false);
@@ -208,12 +244,15 @@ export function SystemMcpView({
   const [shortcutMode, setShortcutMode] = useState<'smart' | 'url'>('smart');
 
   const [restoreTarget, setRestoreTarget] = useState<BackupItem | null>(null);
+  const [stopServerConfirmOpen, setStopServerConfirmOpen] = useState(false);
 
   const [rekeyModalOpen, setRekeyModalOpen] = useState(false);
   const [rekeyOldPass, setRekeyOldPass] = useState('');
   const [rekeyNewPass, setRekeyNewPass] = useState('');
   const [rekeyRemember, setRekeyRemember] = useState(true);
   const [rekeyErr, setRekeyErr] = useState('');
+  const [rekeyFillBusy, setRekeyFillBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState('');
 
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resetConfirmText, setResetConfirmText] = useState('');
@@ -221,43 +260,37 @@ export function SystemMcpView({
 
   const loadAll = useCallback(async () => {
     if (vaultStatus?.vault_locked) return;
-    const [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes, ilRes] = await Promise.allSettled([
-      apiGet<ConnectInfo>('/api/connect-info'),
-      apiGet<DoctorReport>('/api/doctor'),
-      apiGet<VaultRecoveryStatus>('/api/vault/recovery-status'),
-      apiGet<BackupItem[]>('/api/backups'),
-      apiGet<SystemUpdateInfo>('/api/system/update-check?fetch=0'),
-      apiGet<UpgradePlanInfo>('/api/system/upgrade-plan').catch(() => null),
-      apiGet<UpgradeHistoryItem[]>('/api/system/upgrade-history?limit=8').catch(() => []),
-      apiGet<WatchedFolderRule[]>('/api/watched-folders'),
-      apiGet<HardwareResponse>('/api/system/hardware'),
-      apiGet<{ lines: string[] }>('/api/logs?file=harness.log&limit=80'),
-      apiGet<{ items: IntakeLogEntry[]; total?: number } | IntakeLogEntry[]>('/api/intake-log?limit=50').catch(() => []),
-    ]);
-    if (ciRes.status === 'fulfilled') setConnectInfo(ciRes.value);
-    if (drRes.status === 'fulfilled') setDoctor(drRes.value);
-    if (rsRes.status === 'fulfilled') setRecoveryStatus(rsRes.value);
-    if (bkRes.status === 'fulfilled') setBackups(bkRes.value);
-    if (upRes.status === 'fulfilled') setUpdateInfo(upRes.value);
-    if (uplanRes.status === 'fulfilled') setUpgradePlan(uplanRes.value);
-    if (uhRes.status === 'fulfilled') setUpgradeHistory(uhRes.value || []);
-    if (wfRes.status === 'fulfilled') setWatchedFolders(wfRes.value);
-    if (hwRes.status === 'fulfilled') {
-      setHwInfo(hwRes.value);
-      setScanIntervalInput(String(hwRes.value.fallback_scan_interval_sec ?? 30));
-    }
-    if (lgRes.status === 'fulfilled') setLogs(lgRes.value.lines || []);
-    if (ilRes.status === 'fulfilled') {
-      const raw = ilRes.value;
-      setIntakeLog(Array.isArray(raw) ? raw : raw?.items || []);
-    }
+    let firstError: unknown = null;
+    const track = <T,>(p: Promise<T>, onOk: (val: T) => void, ignoreErr = false) =>
+      p.then(onOk).catch((err) => {
+        if (!ignoreErr && firstError === null && !(err instanceof VaultLockedError)) {
+          firstError = err;
+        }
+      });
 
-    const results = [ciRes, drRes, rsRes, bkRes, upRes, uplanRes, uhRes, wfRes, hwRes, lgRes];
-    const firstErr = results.find(
-      (r): r is PromiseRejectedResult => r.status === 'rejected' && !(r.reason instanceof VaultLockedError),
-    );
-    if (firstErr) {
-      notify(firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason), 'err');
+    await Promise.all([
+      track(apiGet<ConnectInfo>('/api/connect-info'), setConnectInfo),
+      track(apiGet<VaultRecoveryStatus>('/api/vault/recovery-status'), setRecoveryStatus),
+      track(apiGet<BackupItem[]>('/api/backups'), setBackups),
+      track(apiGet<SystemUpdateInfo>('/api/system/update-check?fetch=0'), setUpdateInfo),
+      track(apiGet<UpgradePlanInfo>('/api/system/upgrade-plan'), setUpgradePlan, true),
+      track(apiGet<UpgradeHistoryItem[]>('/api/system/upgrade-history?limit=8'), (v) => setUpgradeHistory(v || []), true),
+      track(apiGet<WatchedFolderRule[]>('/api/watched-folders'), setWatchedFolders),
+      track(apiGet<HardwareResponse>('/api/system/hardware'), (hw) => {
+        setHwInfo(hw);
+        setScanIntervalInput(String(hw.fallback_scan_interval_sec ?? 30));
+      }),
+      track(apiGet<{ lines: string[] }>('/api/logs?file=harness.log&limit=80'), (lg) => setLogs(lg.lines || [])),
+      track(
+        apiGet<{ items: IntakeLogEntry[]; total?: number } | IntakeLogEntry[]>('/api/intake-log?limit=50'),
+        (raw) => setIntakeLog(Array.isArray(raw) ? raw : raw?.items || []),
+        true,
+      ),
+      track(apiGet<DoctorReport>('/api/doctor'), setDoctor),
+    ]);
+
+    if (firstError !== null) {
+      notify(firstError instanceof Error ? firstError.message : String(firstError), 'err');
     }
   }, [notify, vaultStatus?.vault_locked]);
 
@@ -311,10 +344,16 @@ export function SystemMcpView({
     prevHadUpgradeJobRef.current = hasNow;
   }, [activeUpgradeJob, loadAll, onRefresh]);
 
-  async function copyText(label: string, text: string) {
+  async function copyText(label: string, text: string, id = '') {
     try {
       await navigator.clipboard.writeText(text);
       notify(t('copiedToast', { label }), 'ok');
+      if (id) {
+        setCopiedId(id);
+        globalThis.setTimeout(() => {
+          setCopiedId((cur) => (cur === id ? '' : cur));
+        }, 1800);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'err');
     }
@@ -568,7 +607,14 @@ export function SystemMcpView({
     if (imapBusy) return;
     setImapBusy(true);
     try {
-      const res = await apiPost<{ processed?: number; count?: number; ingested?: number }>('/api/imap/sync', {});
+      const res = await apiPost<{ enabled?: boolean; processed?: number; count?: number; ingested?: number }>(
+        '/api/imap/sync',
+        {},
+      );
+      if (res.enabled === false) {
+        notify(t('imapDisabledWarn'), 'info');
+        return;
+      }
       const cnt = res.processed ?? res.ingested ?? res.count ?? 0;
       notify(t('imapSyncOk', { count: cnt }), 'ok');
       await onRefresh();
@@ -591,6 +637,23 @@ export function SystemMcpView({
       notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleResetStuck() {
+    if (resettingStuck) return;
+    setResettingStuck(true);
+    try {
+      const res = await apiPost<{ ok: boolean; reset_jobs?: number }>('/api/system/reset-stuck', {});
+      setBusy(false);
+      setCalibrating(false);
+      notify(t('resetStuckOk', { count: res.reset_jobs ?? 0 }), 'ok');
+      await onRefresh();
+      await loadAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setResettingStuck(false);
     }
   }
 
@@ -738,6 +801,18 @@ export function SystemMcpView({
                   {t('desktopAutoOpenSectionDesc')}
                 </p>
               </div>
+              {onTriggerShutdown && (
+                <button
+                  type="button"
+                  disabled={busy || shutdownBusy || restartBusy}
+                  onClick={() => setStopServerConfirmOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-40"
+                  style={{ borderColor: 'var(--border)', color: 'var(--danger)', background: 'var(--surface-alt)' }}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  <span>{t('stopServerBtn')}</span>
+                </button>
+              )}
             </div>
 
             <div className="grid gap-4 lg:grid-cols-2">
@@ -833,12 +908,12 @@ export function SystemMcpView({
           <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold">{t('mcpClientsTitle')}</h3>
+                <h3 className="text-sm font-semibold">{t('mcpWorkspaceTitle')}</h3>
                 <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {t('mcpClientsDesc')}
+                  {t('mcpWorkspaceDesc')}
                 </p>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   disabled={busy}
@@ -848,19 +923,113 @@ export function SystemMcpView({
                 >
                   {t('resyncMcpBtn')}
                 </button>
+                {(connectInfo?.antigravity_json || connectInfo?.cursor_json) && (
+                  <button
+                    type="button"
+                    aria-label={t('copyMcpJsonBtn')}
+                    onClick={() =>
+                      void copyText(
+                        '.mcp.json',
+                        connectInfo.antigravity_json || connectInfo.cursor_json,
+                        'mcp-json',
+                      )
+                    }
+                    className="inline-flex min-h-6 min-w-6 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                  >
+                    {copiedId === 'mcp-json' ? (
+                      <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                    )}
+                    {copiedId === 'mcp-json' ? t('copiedShortLabel') : t('copyMcpJsonBtn')}
+                  </button>
+                )}
                 {connectInfo?.agent_prompt && (
                   <button
                     type="button"
-                    onClick={() => void copyText(t('agentPromptLabel'), connectInfo.agent_prompt)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
+                    aria-label={t('copyPromptBtn')}
+                    onClick={() => void copyText(t('agentPromptLabel'), connectInfo.agent_prompt, 'agent-prompt')}
+                    className="inline-flex min-h-6 min-w-6 items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white"
                     style={{ background: 'var(--accent-solid)' }}
                   >
-                    <Copy className="h-3.5 w-3.5" />
-                    {t('copyPromptBtn')}
+                    {copiedId === 'agent-prompt' ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copiedId === 'agent-prompt' ? t('copiedShortLabel') : t('copyPromptBtn')}
                   </button>
                 )}
               </div>
             </div>
+
+            {connectInfo?.workspace_clients && Object.keys(connectInfo.workspace_clients).length > 0 && (
+              <div className="mb-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                {Object.entries(connectInfo.workspace_clients).map(([client, info]) => {
+                  const ok = Boolean(info.registered && info.paths_current);
+                  return (
+                    <div
+                      key={client}
+                      className="rounded-lg border p-2.5 text-xs"
+                      style={{ borderColor: ok ? 'var(--ok)' : 'var(--border)', background: 'var(--bg)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-semibold">
+                        <span>{CLIENT_LABELS[client] || client}</span>
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{
+                            background: ok ? 'var(--ok-bg)' : 'var(--warn-bg)',
+                            color: ok ? 'var(--ok)' : 'var(--warn)',
+                          }}
+                        >
+                          {ok ? t('mcpWorkspaceReadyBadge') : t('mcpWorkspaceStaleBadge')}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-1 truncate font-mono text-[10px]"
+                        style={{ color: 'var(--text-muted)' }}
+                        title={info.path}
+                      >
+                        {info.rel_path}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {connectInfo?.any_global_registered && (
+              <div
+                className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)' }}
+              >
+                <span className="min-w-0 flex-1 text-[11px]" style={{ color: 'var(--text)' }}>
+                  {t('mcpGlobalCleanupNotice')}
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await apiPost<{ removed_count?: number }>('/api/connect-unregister-all', {});
+                      notify(t('mcpUnregisterAllGlobalOk', { count: res.removed_count ?? 0 }), 'ok');
+                      await onRefresh();
+                      await loadAll();
+                    } catch (err) {
+                      notify(err instanceof Error ? err.message : String(err), 'err');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="shrink-0 rounded-md px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-40"
+                  style={{ background: 'var(--danger-solid)' }}
+                >
+                  {t('mcpUnregisterAllGlobalBtn')}
+                </button>
+              </div>
+            )}
 
             {(connectInfo?.http_mcp_url ||
               status?.http_mcp_url ||
@@ -899,7 +1068,7 @@ export function SystemMcpView({
                           )
                         }
                         aria-label={t('copyBtn')}
-                        className="shrink-0 rounded p-1 hover:bg-black/10"
+                        className="shrink-0 rounded p-1 dv-hover"
                       >
                         <Copy className="h-3 w-3" style={{ color: 'var(--accent)' }} />
                       </button>
@@ -924,59 +1093,64 @@ export function SystemMcpView({
             )}
 
             {connectInfo && (
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {Object.entries(connectInfo.registered_clients).map(([client, reg]) => (
-                  <div
-                    key={client}
-                    className="flex flex-col justify-between gap-2 rounded-lg border p-3 text-xs"
-                    style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between font-semibold">
-                        <span>{CLIENT_LABELS[client] || client}</span>
-                        <span style={{ color: reg ? 'var(--ok)' : 'var(--text-muted)' }}>
-                          {reg ? t('mcpConnectedBadge') : t('mcpUnconfiguredBadge')}
-                        </span>
+              <details className="rounded-lg border p-2.5 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                <summary className="cursor-pointer font-medium" style={{ color: 'var(--text-muted)' }}>
+                  {t('mcpGlobalSectionSummary')}
+                </summary>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {Object.entries(connectInfo.registered_clients).map(([client, reg]) => (
+                    <div
+                      key={client}
+                      className="flex flex-col justify-between gap-2 rounded-lg border p-3 text-xs"
+                      style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between font-semibold">
+                          <span>{CLIENT_LABELS[client] || client}</span>
+                          <span style={{ color: reg ? 'var(--ok)' : 'var(--text-muted)' }}>
+                            {reg ? t('mcpConnectedBadge') : t('mcpUnconfiguredBadge')}
+                          </span>
+                        </div>
+                        <div className="mt-1 truncate text-[11px]" style={{ color: 'var(--text-muted)' }} title={connectInfo.client_paths[client]}>
+                          {connectInfo.client_paths[client]}
+                        </div>
                       </div>
-                      <div className="mt-1 truncate text-[11px]" style={{ color: 'var(--text-muted)' }} title={connectInfo.client_paths[client]}>
-                        {connectInfo.client_paths[client]}
-                      </div>
-                    </div>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void handleAction(
-                            () => apiPost('/api/connect-register', { client }),
-                            t('mcpRegisteredOk', { client: CLIENT_LABELS[client] || client }),
-                          )
-                        }
-                        className="flex-1 rounded border px-2 py-1 text-[11px] font-medium"
-                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
-                      >
-                        {reg ? t('mcpUpdateBtn') : t('mcpRegisterBtn')}
-                      </button>
-                      {reg && (
+                      <div className="flex gap-1.5">
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() =>
                             void handleAction(
-                              () => apiPost('/api/connect-unregister', { client }),
-                              t('mcpRemovedOk', { client: CLIENT_LABELS[client] || client }),
+                              () => apiPost('/api/connect-register', { client }),
+                              t('mcpRegisteredOk', { client: CLIENT_LABELS[client] || client }),
                             )
                           }
-                          className="rounded border px-2 py-1 text-[11px]"
-                          style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
+                          className="flex-1 rounded border px-2 py-1 text-[11px] font-medium"
+                          style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                         >
-                          {t('mcpRemoveBtn')}
+                          {reg ? t('mcpUpdateBtn') : t('mcpRegisterBtn')}
                         </button>
-                      )}
+                        {reg && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleAction(
+                                () => apiPost('/api/connect-unregister', { client }),
+                                t('mcpRemovedOk', { client: CLIENT_LABELS[client] || client }),
+                              )
+                            }
+                            className="rounded border px-2 py-1 text-[11px]"
+                            style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
+                          >
+                            {t('mcpRemoveBtn')}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              </details>
             )}
 
             {connectInfo?.claude_code_command && (
@@ -1398,6 +1572,17 @@ export function SystemMcpView({
                     >
                       AES-256-GCM: {recoveryStatus.enc_db_exists ? t('vaultEnabledWord') : t('vaultDisabledWord')}
                     </span>
+                    <span
+                      className="rounded px-1.5 py-0.5"
+                      style={{
+                        background: vaultStatus?.recovery_key_backed_up ? 'var(--ok-bg)' : 'var(--warn-bg)',
+                        color: vaultStatus?.recovery_key_backed_up ? 'var(--ok)' : 'var(--warn)',
+                      }}
+                    >
+                      {vaultStatus?.recovery_key_backed_up
+                        ? t('recoveryKeyBackedUpBadge')
+                        : t('recoveryKeyNotBackedUpBadge')}
+                    </span>
                   </div>
                   {recoveryStatus.vault_id && (
                     <div className="mt-1.5 font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
@@ -1408,6 +1593,18 @@ export function SystemMcpView({
               )}
 
               <div className="mt-3 flex flex-wrap items-center gap-2 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                {isVaultEncrypted && onOpenRecoveryKey && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onOpenRecoveryKey}
+                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white"
+                    style={{ background: 'var(--accent-solid)' }}
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    {t('recoveryKeyOpenBtn')}
+                  </button>
+                )}
                 {isVaultEncrypted && (
                   <button
                     type="button"
@@ -1433,51 +1630,100 @@ export function SystemMcpView({
                   <Trash2 className="h-3 w-3" />
                   {t('vaultResetBtn')}
                 </button>
+                {onTriggerShutdown && (
+                  <button
+                    type="button"
+                    disabled={busy || shutdownBusy || restartBusy}
+                    onClick={() => setStopServerConfirmOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-40"
+                    style={{ borderColor: 'var(--border)', color: 'var(--danger)', background: 'var(--surface-alt)' }}
+                  >
+                    <Power className="h-3 w-3" />
+                    {t('stopServerBtn')}
+                  </button>
+                )}
               </div>
             </div>
           </div>
 
           <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <DatabaseBackup className="h-4 w-4" style={{ color: 'var(--accent)' }} />
                 {t('backupsTitle', { count: backups.length })}
               </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleAction(() => apiPost('/api/backup'), t('backupCreatedOk'))}
-                className="rounded-lg px-2.5 py-1 text-xs font-medium text-white"
-                style={{ background: 'var(--accent-solid)' }}
-              >
-                {t('backupNowBtn')}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleAction(() => apiPost('/api/backup'), t('backupCreatedOk'))}
+                  className="rounded-lg border px-2.5 py-1 text-xs font-medium disabled:opacity-40"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)' }}
+                >
+                  {t('backupNowBtn')}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleAction(() => apiPost('/api/backups/full'), t('fullBackupCreatedOk'))}
+                  className="rounded-lg px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40"
+                  style={{ background: 'var(--accent-solid)' }}
+                >
+                  {t('fullBackupNowBtn')}
+                </button>
+              </div>
             </div>
             <div className="max-h-72 space-y-1.5 overflow-auto text-xs">
-              {backups.map((b) => (
-                <div
-                  key={b.name}
-                  className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2"
-                  style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium">{b.name}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      {(b.size_bytes / 1024).toFixed(0)} KB · {b.encrypted ? 'AES-GCM' : 'SQLite'} · {b.modified_at.slice(0, 16)}
+              {backups.map((b) => {
+                const isBundle = b.kind === 'full_bundle' || b.name.endsWith('.zip');
+                return (
+                  <div
+                    key={b.name}
+                    className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2"
+                    style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium">{b.name}</span>
+                        {isBundle && (
+                          <span
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                          >
+                            {t('backupKindFullZip')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        {(b.size_bytes / 1024).toFixed(0)} KB · {b.encrypted ? 'AES-GCM' : 'SQLite'} · {b.modified_at.slice(0, 16)}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        aria-label={t('backupDownloadBtn')}
+                        title={t('backupDownloadBtn')}
+                        onClick={() => void handleDownload(`/api/backups/${encodeURIComponent(b.name)}/download`, b.name)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                      >
+                        <Download className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setRestoreTarget(b)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                      >
+                        <ArchiveRestore className="h-3 w-3" />
+                        {t('backupRestoreBtn')}
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setRestoreTarget(b)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium"
-                    style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
-                  >
-                    <ArchiveRestore className="h-3 w-3" />
-                    {t('backupRestoreBtn')}
-                  </button>
-                </div>
-              ))}
+                );
+              })}
               {backups.length === 0 && (
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                   {t('backupsEmpty')}
@@ -1491,6 +1737,14 @@ export function SystemMcpView({
       {/* Sub-Tab 4: Diagnostics & Logs */}
       {subTab === 'diagnostics' && (
         <div className="space-y-4">
+          <ModulesSettingsCard
+            vaultLocked={vaultStatus?.vault_locked}
+            onChanged={async () => {
+              await onRefresh();
+              await loadAll();
+            }}
+            notify={notify}
+          />
           {hwInfo && (
             <div className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1710,6 +1964,16 @@ export function SystemMcpView({
                     <ShieldCheck className="h-3 w-3" />
                     <span>{t('archiveLintBtn')}</span>
                   </button>
+                  <button
+                    type="button"
+                    disabled={resettingStuck}
+                    onClick={() => void handleResetStuck()}
+                    className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium disabled:opacity-50"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--warn)' }}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${resettingStuck ? 'animate-spin' : ''}`} />
+                    <span>{t('resetStuckBtn')}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1786,6 +2050,22 @@ export function SystemMcpView({
                       {t('updateNowBtn')}
                     </button>
                   )}
+                  {updateInfo?.update_available && !updateInfo?.can_auto_update && updateInfo?.can_autostash_update && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleAction(
+                          () => apiPost('/api/system/update-apply', { autostash: true }),
+                          t('updateAutostashOk'),
+                        )
+                      }
+                      className="rounded-md px-2.5 py-1 font-medium text-white"
+                      style={{ background: 'var(--accent-solid)' }}
+                    >
+                      {t('updateAutostashBtn')}
+                    </button>
+                  )}
                   {updateInfo?.restart_required && onTriggerRestart && (
                     <button
                       type="button"
@@ -1812,13 +2092,84 @@ export function SystemMcpView({
                   )}
                   {updateInfo?.branch && <span> ({updateInfo.branch})</span>}
                 </div>
+                {(updateInfo?.remote_commit || updateInfo?.remote_version) && (
+                  <div
+                    className="rounded-md border px-2 py-1 font-mono text-[11px]"
+                    style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+                  >
+                    {t('updateLocalVsRemote', {
+                      localVer: updateInfo.current_version || '?',
+                      localCommit: updateInfo.current_commit || '—',
+                      remoteVer: updateInfo.remote_version ? `v${updateInfo.remote_version.replace(/^v/i, '')}` : 'GitHub',
+                      remoteCommit: updateInfo.remote_commit || '—',
+                    })}
+                  </div>
+                )}
+                {updateInfo?.knowledge_base_protected !== false && (
+                  <div
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+                    style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t('updateKbProtectedBadge')}</span>
+                  </div>
+                )}
                 {updateInfo?.message && <p>{updateInfo.message}</p>}
-                {updateInfo?.suggest_reanalyze && (
+                {updateInfo?.update_kind === 'software_only' && !effectiveUpgradePlan?.needs_upgrade && (
+                  <p
+                    className="rounded-md px-2 py-1 text-[11px] font-medium"
+                    style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}
+                  >
+                    {t('updateSoftwareOnlyBadge')}
+                  </p>
+                )}
+                {updateInfo?.pipeline_changes && updateInfo.pipeline_changes.length > 0 && (
                   <p
                     className="rounded-md px-2 py-1 text-[11px]"
                     style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
-                    {t('suggestReanalyzeHint')}
+                    {t('updatePipelineChangedBadge', { changes: updateInfo.pipeline_changes.join(', ') })}
+                  </p>
+                )}
+                {(updateInfo?.suggest_reanalyze || effectiveUpgradePlan?.needs_upgrade) && (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[11px]"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                  >
+                    <span>{t('suggestReanalyzeHint')}</span>
+                    {effectiveUpgradePlan?.needs_upgrade && (
+                      <button
+                        type="button"
+                        disabled={busy || Boolean(activeUpgradeJob)}
+                        onClick={() => void handleStartUpgrade('missing_only')}
+                        className="shrink-0 rounded px-2 py-0.5 text-[11px] font-medium text-white disabled:opacity-40"
+                        style={{ background: 'var(--accent-solid)' }}
+                      >
+                        {t('updateAnalyzeNewOnlyBtn', { count: effectiveUpgradePlan.total_affected_docs })}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {updateInfo?.dirty_files && updateInfo.dirty_files.length > 0 && (
+                  <p
+                    className="rounded-md px-2 py-1 text-[11px]"
+                    style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
+                  >
+                    {t('updateDirtyFilesNotice', {
+                      count: updateInfo.dirty_files.length,
+                      files: updateInfo.dirty_files.slice(0, 6).join(', '),
+                    })}
+                  </p>
+                )}
+                {updateInfo?.conflicting_files && updateInfo.conflicting_files.length > 0 && (
+                  <p
+                    className="rounded-md px-2 py-1 text-[11px]"
+                    style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
+                  >
+                    {t('updateConflictsNotice', {
+                      count: updateInfo.conflicting_files.length,
+                      files: updateInfo.conflicting_files.slice(0, 6).join(', '),
+                    })}
                   </p>
                 )}
                 {updateInfo?.changelog && updateInfo.changelog.length > 0 && (
@@ -2109,31 +2460,47 @@ export function SystemMcpView({
                       className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
                       style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                     >
-                      {k}: {v}
+                      {formatLintCheckLabel(k, t)}: {v}
                     </span>
                   ))}
                 </div>
                 {lintResult.findings.length > 0 && (
                   <div className="max-h-48 space-y-1 overflow-auto">
-                    {lintResult.findings.slice(0, 50).map((f, idx) => (
-                      <div
-                        key={idx}
-                        className="flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-[11px]"
-                        style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
-                      >
-                        <span
-                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-                          style={{
-                            background: f.severity === 'error' ? 'var(--danger-bg)' : 'var(--warn-bg)',
-                            color: f.severity === 'error' ? 'var(--danger)' : 'var(--warn)',
-                          }}
+                    {lintResult.findings.slice(0, 50).map((f, idx) => {
+                      const targetDocId = f.doc_id || f.ev?.d || '';
+                      const targetPage = f.ev?.p && f.ev.p > 0 ? f.ev.p : 1;
+                      const checkText = formatLintCheckLabel(f.check || f.code || f.kind, t);
+                      return (
+                        <div
+                          key={idx}
+                          className="flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 text-[11px]"
+                          style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
                         >
-                          {f.severity || f.code || f.kind || 'info'}
-                        </span>
-                        {f.path && <code className="text-[10px]">{f.path}</code>}
-                        <span className="min-w-0 flex-1">{f.message}</span>
-                      </div>
-                    ))}
+                          <span
+                            className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              background: f.severity === 'error' || f.severity === 'high' ? 'var(--danger-bg)' : 'var(--warn-bg)',
+                              color: f.severity === 'error' || f.severity === 'high' ? 'var(--danger)' : 'var(--warn)',
+                            }}
+                          >
+                            {checkText}
+                          </span>
+                          {f.path && <code className="text-[10px]">{f.path}</code>}
+                          <span className="min-w-0 flex-1">{f.message}</span>
+                          {targetDocId && onOpenDoc && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDoc(targetDocId, targetPage)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium"
+                              style={{ borderColor: 'var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                            >
+                              <ExternalLink className="h-2.5 w-2.5" />
+                              {t('openDocJumpBtn')}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2292,7 +2659,31 @@ export function SystemMcpView({
       >
         <form onSubmit={handleRekeyVault} className="space-y-3 p-4 text-xs">
           <div>
-            <label className="mb-1 block font-medium">{t('rekeyOldPass')}</label>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label className="font-medium">{t('rekeyOldPass')}</label>
+              <button
+                type="button"
+                disabled={rekeyFillBusy || busy}
+                onClick={async () => {
+                  setRekeyFillBusy(true);
+                  setRekeyErr('');
+                  try {
+                    const res = await apiPost<{ recovery_key?: string }>('/api/vault/recovery-key', {});
+                    if (res.recovery_key) {
+                      setRekeyOldPass(res.recovery_key);
+                    }
+                  } catch (err) {
+                    setRekeyErr(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setRekeyFillBusy(false);
+                  }
+                }}
+                className="text-[11px] font-medium underline disabled:opacity-40"
+                style={{ color: 'var(--accent)' }}
+              >
+                {t('rekeyUseCurrentBtn')}
+              </button>
+            </div>
             <input
               type="password"
               autoFocus
@@ -2444,6 +2835,41 @@ export function SystemMcpView({
               style={{ background: 'var(--accent-solid)' }}
             >
               {t('upgradeConfirmAllSubmit')}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Stop Server Confirmation Modal */}
+      <Modal
+        open={stopServerConfirmOpen}
+        onClose={() => setStopServerConfirmOpen(false)}
+        title={t('stopServerConfirmTitle')}
+      >
+        <div className="space-y-4 p-4 text-xs">
+          <p className="leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            {t('stopServerConfirmBody')}
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setStopServerConfirmOpen(false)}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            <button
+              type="button"
+              disabled={busy || shutdownBusy}
+              onClick={() => {
+                setStopServerConfirmOpen(false);
+                void onTriggerShutdown?.();
+              }}
+              className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+              style={{ background: 'var(--danger-solid)' }}
+            >
+              {t('stopServerConfirmSubmit')}
             </button>
           </div>
         </div>

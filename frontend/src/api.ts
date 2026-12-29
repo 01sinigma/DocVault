@@ -38,8 +38,12 @@ export class ApiError extends Error {
   }
 }
 
-function getSessionToken(): string {
-  if (typeof document === 'undefined' || !document.cookie) return '';
+export function getSessionToken(): string {
+  if (typeof document === 'undefined') return '';
+  const metaEl = document.querySelector('meta[name="dv-session-token"]');
+  const metaTok = metaEl?.getAttribute('content')?.trim() || '';
+  if (metaTok) return metaTok;
+  if (!document.cookie) return '';
   for (const part of document.cookie.split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
@@ -67,12 +71,42 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
   return headers;
 }
 
+const DEFAULT_GET_TIMEOUT_MS = 30_000;
+const DEFAULT_MUTATION_TIMEOUT_MS = 45_000;
+const DEFAULT_LONG_TIMEOUT_MS = 180_000;
+
+function resolveDefaultTimeoutMs(url: string, method: string): number {
+  const path = url.split('?')[0];
+  if (
+    path.startsWith('/api/upload') ||
+    path.startsWith('/api/documents/download-zip') ||
+    path.startsWith('/api/documents/merge') ||
+    path.endsWith('/split') ||
+    path.endsWith('/make-searchable') ||
+    path.startsWith('/api/system/update-apply') ||
+    path.startsWith('/api/system/hardware/calibrate') ||
+    path.startsWith('/api/system/pick-folder') ||
+    path.startsWith('/api/quarantine/retry') ||
+    path.startsWith('/api/imap/sync') ||
+    path.startsWith('/api/export/obsidian') ||
+    path.startsWith('/api/system/upgrade-archive') ||
+    path.startsWith('/api/doctor')
+  ) {
+    return DEFAULT_LONG_TIMEOUT_MS;
+  }
+  return method === 'GET' ? DEFAULT_GET_TIMEOUT_MS : DEFAULT_MUTATION_TIMEOUT_MS;
+}
+
 async function fetchWithOptions(url: string, init: RequestInit, opts?: ApiOptions): Promise<Response> {
-  const { signal: externalSignal, timeoutMs } = opts || {};
+  const { signal: externalSignal } = opts || {};
+  const method = (init.method || 'GET').toUpperCase();
+  const timeoutMs =
+    opts?.timeoutMs === undefined ? resolveDefaultTimeoutMs(url, method) : opts.timeoutMs;
   if (!timeoutMs || timeoutMs <= 0) {
     return fetch(url, { ...init, credentials: 'same-origin', signal: externalSignal });
   }
   const ctrl = new AbortController();
+  let timedOut = false;
   const onExternalAbort = () => ctrl.abort(externalSignal?.reason);
   if (externalSignal) {
     if (externalSignal.aborted) {
@@ -81,9 +115,17 @@ async function fetchWithOptions(url: string, init: RequestInit, opts?: ApiOption
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
-  const timer = globalThis.setTimeout(() => ctrl.abort(new DOMException('Request timed out', 'TimeoutError')), timeoutMs);
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    ctrl.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, credentials: 'same-origin', signal: ctrl.signal });
+  } catch (err) {
+    if (timedOut || (err instanceof DOMException && err.name === 'TimeoutError')) {
+      throw new ApiError(408, `Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
   } finally {
     globalThis.clearTimeout(timer);
     if (externalSignal) {
@@ -227,7 +269,7 @@ export async function apiDownloadZip(docIds: string[], topic = '', includeMarkdo
 }
 
 export async function apiDownloadFile(url: string, filename?: string, opts?: ApiOptions): Promise<void> {
-  const res = await fetchWithOptions(url, { headers: buildHeaders() }, opts);
+  const res = await fetchWithOptions(url, { headers: buildHeaders() }, { timeoutMs: DEFAULT_LONG_TIMEOUT_MS, ...opts });
   await assertOkResponse(res);
   const resolvedName =
     filename ||

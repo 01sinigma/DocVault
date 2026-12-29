@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import atexit
 import copy
 import email
 import email.policy
 import hmac
+import html
 import importlib
+import json
 import os
 import re
 import secrets
 import socket
+import ssl
 import tempfile
 import threading
+import weakref
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
 from .logging_utils import log_stage, opaque_file_ref
@@ -260,6 +267,22 @@ _PROFILE_PRIORITY = (
 )
 
 
+def _compile_profile_kw(kw: str) -> re.Pattern[str]:
+    low = kw.casefold()
+    start_b = r"(?<!\w)" if low and low[0].isalnum() else ""
+    end_b = r"(?!\w)" if low and low[-1].isalnum() else ""
+    return re.compile(rf"{start_b}{re.escape(low)}{end_b}", re.UNICODE)
+
+
+_PROFILE_COMPILED_PATTERNS: dict[str, tuple[list[re.Pattern[str]], list[re.Pattern[str]]]] = {
+    key: (
+        [_compile_profile_kw(tok) for tok in key.split("_") if len(tok) >= 4],
+        [_compile_profile_kw(kw) for kw in prof["keywords"]],
+    )
+    for key, prof in EXTRACTION_PROFILES.items()
+}
+
+
 def match_extraction_profile(topic: str = "", doc_type: str = "", text: str = "") -> str:
     """Deterministically match a document to an extraction profile key (or '' if none)."""
     dt_low = str(doc_type or "").strip().casefold()
@@ -274,21 +297,19 @@ def match_extraction_profile(topic: str = "", doc_type: str = "", text: str = ""
     best_key = ""
     best_score = 0
     for key in _PROFILE_PRIORITY:
-        prof = EXTRACTION_PROFILES[key]
+        key_pats, kw_pats = _PROFILE_COMPILED_PATTERNS[key]
         score = 0
-        # Direct partial match on canonical profile key stem
-        key_tokens = [tok for tok in key.split("_") if len(tok) >= 4]
-        if any(tok in dt_low for tok in key_tokens):
+        # Direct word-boundary match on canonical profile key stem
+        if dt_low and any(pat.search(dt_low) for pat in key_pats):
             score += 4
-        if any(tok in tp_low for tok in key_tokens):
+        if tp_low and any(pat.search(tp_low) for pat in key_pats):
             score += 3
-        for kw in prof["keywords"]:
-            kw_low = kw.casefold()
-            if dt_low and kw_low in dt_low:
+        for pat in kw_pats:
+            if dt_low and pat.search(dt_low):
                 score += 4
-            if tp_low and kw_low in tp_low:
+            if tp_low and pat.search(tp_low):
                 score += 3
-            if tx_low and kw_low in tx_low:
+            if tx_low and pat.search(tx_low):
                 score += 1
         if score > best_score:
             best_score = score
@@ -343,7 +364,7 @@ def get_taxonomy_constraints(db: Any, cfg: Any, *, max_items: int = 100) -> dict
                       AND COALESCE(d.deleted_at, '') = ''
                       AND COALESCE(d.is_active, 1) = 1
                       AND TRIM(t.value) != ''
-                    GROUP BY LOWER(TRIM(t.normalized_value))
+                    GROUP BY u_lower(TRIM(t.normalized_value))
                     ORDER BY cnt DESC, t.value ASC
                     LIMIT ?
                     """,
@@ -398,9 +419,16 @@ def get_taxonomy_constraints(db: Any, cfg: Any, *, max_items: int = 100) -> dict
     }
 
 
+_REF_STOP_WORDS = (
+    r"от|до|на|по|за|из|для|при|без|или|и|в|к|с|о"
+    r"|vom|von|zum|zur|für|fur|bis|am|im|mit|und"
+    r"|for|from|dated|due|of|on|to|in|at|by|and|the"
+    r"|du|au|aux|des|les|par|sur|avec|pour"
+    r"|del|de|al|con|por|para"
+)
 _REF_VALUE_TAIL = (
     r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9/\-_.]*"
-    r"(?:[ \t]+[A-Za-zА-Яа-яЁё]{1,4}[ \t]+\d{1,6}(?:[/\-]\d{2,4})?)?"
+    rf"(?:[ \t]+(?!(?:{_REF_STOP_WORDS})(?!\w))[A-Za-zА-Яа-яЁё]{{1,4}}[ \t]+\d{{1,6}}(?:[/\-]\d{{2,4}})?)?"
 )
 _REF_SEP = r"[ \t]*(?:[:\-][ \t]*)?"
 
@@ -681,14 +709,35 @@ def sync_imap_accounts(
             acct_results.append(acct_stats)
             continue
 
+        allow_insecure_plain = bool(acct.get("allow_insecure_plain", False))
+        try:
+            max_msg_bytes = max(1, int(acct.get("max_message_mb", 50) or 50)) * 1024 * 1024
+        except Exception:
+            max_msg_bytes = 50 * 1024 * 1024
+
         conn = None
         try:
             if callable(imap_factory):
                 conn = imap_factory(host, port, use_ssl)
             elif use_ssl:
-                conn = imaplib.IMAP4_SSL(host, port)
+                try:
+                    conn = imaplib.IMAP4_SSL(host, port, timeout=15.0)
+                except TypeError:
+                    conn = imaplib.IMAP4_SSL(host, port)
             else:
-                conn = imaplib.IMAP4(host, port)
+                try:
+                    conn = imaplib.IMAP4(host, port, timeout=15.0)
+                except TypeError:
+                    conn = imaplib.IMAP4(host, port)
+
+            if not use_ssl and not allow_insecure_plain:
+                starttls_fn = getattr(conn, "starttls", None)
+                if not callable(starttls_fn):
+                    raise RuntimeError("imap_starttls_required")
+                try:
+                    starttls_fn(ssl_context=ssl.create_default_context())
+                except TypeError:
+                    starttls_fn()
 
             conn.login(username, secret)
             sel_status, _ = conn.select(mailbox)
@@ -707,11 +756,38 @@ def sync_imap_accounts(
                     mid_str = mid.decode("ascii", "replace") if isinstance(mid, (bytes, bytearray)) else str(mid)
                     file_ref = opaque_file_ref(f"{cur_id}:{mid_str}.eml")
                     try:
-                        f_status, f_data = conn.fetch(mid, "(RFC822)")
+                        # Pre-check RFC822.SIZE without altering \Seen flag
+                        try:
+                            sz_status, sz_data = conn.fetch(mid, "(RFC822.SIZE)")
+                            if sz_status in ("OK", b"OK") and isinstance(sz_data, (list, tuple)):
+                                meta_blob = b" ".join(
+                                    (p[0] if isinstance(p, (tuple, list)) and p else p)
+                                    for p in sz_data
+                                    if isinstance(p, (bytes, bytearray))
+                                    or (isinstance(p, (tuple, list)) and p and isinstance(p[0], (bytes, bytearray)))
+                                )
+                                sz_m = re.search(rb"RFC822\.SIZE\s+(\d+)", meta_blob, re.IGNORECASE)
+                                if sz_m and int(sz_m.group(1)) > max_msg_bytes:
+                                    acct_stats["skipped"] += 1
+                                    _record_intake_safe(
+                                        db, "imap", "skipped", file_ref, ext=".eml", reason_code="message_too_large"
+                                    )
+                                    continue
+                        except Exception:
+                            pass
+
+                        # BODY.PEEK[] fetches message bytes WITHOUT setting \Seen flag on the mailbox
+                        f_status, f_data = conn.fetch(mid, "(BODY.PEEK[])")
                         raw_bytes = _extract_raw_rfc822(f_data) if f_status in ("OK", b"OK") else None
                         if not raw_bytes:
                             acct_stats["errors"] += 1
                             _record_intake_safe(db, "imap", "error", file_ref, ext=".eml", reason_code="fetch_empty")
+                            continue
+                        if len(raw_bytes) > max_msg_bytes:
+                            acct_stats["skipped"] += 1
+                            _record_intake_safe(
+                                db, "imap", "skipped", file_ref, ext=".eml", reason_code="message_too_large"
+                            )
                             continue
 
                         acct_stats["fetched"] += 1
@@ -1162,13 +1238,110 @@ def _detect_lan_ipv4() -> str:
     return "127.0.0.1"
 
 
-class MobileUploadManager:
-    """Thread-safe ephemeral LAN upload session manager with QR SVG generation."""
+_MOBILE_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_MOBILE_PATH_RE = re.compile(r"^/mobile-upload/([^/?#]+)$")
 
-    def __init__(self, logs_dir: Path | None = None) -> None:
+
+def _parse_multipart_file_uploads(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
+    if "multipart/form-data" not in (content_type or "").lower():
+        return []
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore")
+    msg = email.message_from_bytes(header + body, policy=email.policy.HTTP)
+    if not msg.is_multipart():
+        return []
+    primary: list[tuple[str, bytes]] = []
+    fallback: list[tuple[str, bytes]] = []
+    for part in msg.iter_parts():
+        disp_name = str(part.get_param("name", header="content-disposition") or "").strip().lower()
+        fname = part.get_filename()
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        if disp_name == "file" or fname:
+            safe_name = os.path.basename(str(fname or "scan.jpg").replace("\\", "/")).strip() or "scan.jpg"
+            if disp_name == "file":
+                primary.append((safe_name, bytes(payload)))
+            else:
+                fallback.append((safe_name, bytes(payload)))
+    return primary if primary else fallback
+
+
+def _parse_multipart_file_upload(content_type: str, body: bytes) -> tuple[str, bytes] | None:
+    uploads = _parse_multipart_file_uploads(content_type, body)
+    return uploads[0] if uploads else None
+
+
+class _IsolatedMobileHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 16
+
+
+def _render_mobile_upload_html(token: str, sess: dict[str, Any], *, notice: str = "") -> bytes:
+    from .parser import SUPPORTED_EXTENSIONS
+
+    remaining = max(0, int(sess.get("max_files", 0)) - int(sess.get("used_count", 0)))
+    topic_label = html.escape(str(sess.get("target_topic") or "Auto"))
+    accept_attr = html.escape(",".join(sorted(SUPPORTED_EXTENSIONS)))
+    safe_tok = html.escape(token)
+    notice_html = (
+        f"<div style='background:#ecfdf5;border:1px solid #10b981;color:#065f46;border-radius:8px;padding:10px 12px;margin:12px 0;font-weight:600'>"
+        f"{html.escape(notice)}</div>"
+        if notice
+        else ""
+    )
+    form_html = (
+        f"<form method='post' action='/mobile-upload/{safe_tok}' enctype='multipart/form-data'>"
+        f"<input type='file' name='file' accept='{accept_attr}' multiple required>"
+        f"<button type='submit'>{'Upload more files' if notice else 'Upload to DocVault'}</button></form>"
+        if remaining > 0
+        else "<p>Upload slot limit reached for this QR session.</p>"
+    )
+    body = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>DocVault Mobile Upload</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:24px auto;padding:16px;"
+        "background:#f8fafc;color:#0f172a}.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px}"
+        "button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:12px 18px;font-size:16px;width:100%;margin-top:12px}"
+        "input[type=file]{width:100%;margin-top:8px}</style></head><body><div class='card'>"
+        f"<h1>DocVault Upload</h1>{notice_html}"
+        f"<p>Folder: <strong>{topic_label}</strong><br>Remaining slots: {remaining}</p>"
+        f"{form_html}</div></body></html>"
+    )
+    return body.encode("utf-8")
+
+
+class MobileUploadManager:
+    """Thread-safe ephemeral LAN upload session manager with isolated single-route HTTP server & QR SVG."""
+
+    def __init__(
+        self,
+        logs_dir: Path | None = None,
+        upload_callback: Callable[[str, str, bytes, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._session: dict[str, Any] | None = None
         self._logs_dir = logs_dir
+        self._upload_callback = upload_callback
+        self._lan_server: _IsolatedMobileHTTPServer | None = None
+        self._lan_thread: threading.Thread | None = None
+        self._expiry_timer: threading.Timer | None = None
+        weak_self = weakref.ref(self)
+
+        def _atexit_cleanup() -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst.shutdown()
+
+        atexit.register(_atexit_cleanup)
+
+    def set_upload_callback(
+        self,
+        callback: Callable[[str, str, bytes, dict[str, Any]], dict[str, Any]] | None,
+    ) -> None:
+        with self._lock:
+            self._upload_callback = callback
 
     def _is_expired(self, session: dict[str, Any], now: datetime) -> bool:
         return now >= session["_expires_dt"]
@@ -1176,19 +1349,225 @@ class MobileUploadManager:
     def _public_copy(self, session: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in session.items() if not k.startswith("_")}
 
+    def _detach_lan_server_locked(self) -> tuple[_IsolatedMobileHTTPServer | None, threading.Timer | None]:
+        srv = self._lan_server
+        timer = self._expiry_timer
+        self._lan_server = None
+        self._lan_thread = None
+        self._expiry_timer = None
+        return srv, timer
+
+    @staticmethod
+    def _close_server_async_safe(srv: _IsolatedMobileHTTPServer | None, timer: threading.Timer | None) -> None:
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
+    def _start_isolated_lan_server(self) -> tuple[_IsolatedMobileHTTPServer, threading.Thread, int]:
+        manager = self
+
+        class _MobileOnlyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _write_response(self, status: int, content_type: str, payload: bytes) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                )
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _write_json(self, status: int, data: dict[str, Any]) -> None:
+                self._write_response(
+                    status,
+                    "application/json; charset=utf-8",
+                    json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                )
+
+            def _extract_token(self) -> str | None:
+                path_only = urlsplit(self.path).path
+                m = _MOBILE_PATH_RE.match(path_only)
+                return m.group(1) if m else None
+
+            def do_GET(self) -> None:  # noqa: N802
+                tok = self._extract_token()
+                if tok is None:
+                    self._write_json(404, {"detail": "Not found"})
+                    return
+                sess = manager.validate_token(tok)
+                if sess is None:
+                    self._write_json(403, {"detail": "Invalid or expired mobile upload session"})
+                    return
+                self._write_response(200, "text/html; charset=utf-8", _render_mobile_upload_html(tok, sess))
+
+            def do_POST(self) -> None:  # noqa: N802
+                from .crypto_vault import VaultKeyError
+                from .parser import SUPPORTED_EXTENSIONS
+
+                tok = self._extract_token()
+                if tok is None:
+                    self._write_json(404, {"detail": "Not found"})
+                    return
+                sess = manager.validate_token(tok)
+                if sess is None:
+                    self._write_json(403, {"detail": "Invalid or expired mobile upload session"})
+                    return
+
+                raw_cl = self.headers.get("Content-Length", "")
+                try:
+                    content_length = int(raw_cl)
+                except (TypeError, ValueError):
+                    self._write_json(400, {"detail": "Missing or invalid Content-Length"})
+                    return
+                if content_length <= 0:
+                    self._write_json(400, {"detail": "Empty upload body"})
+                    return
+                if content_length > _MOBILE_MAX_UPLOAD_BYTES:
+                    self._write_json(413, {"detail": "Uploaded file exceeds 200 MB limit"})
+                    return
+
+                try:
+                    self.connection.settimeout(30.0)
+                    chunks: list[bytes] = []
+                    remaining = content_length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    body = b"".join(chunks)
+                except Exception:
+                    self._write_json(400, {"detail": "Failed reading upload body"})
+                    return
+
+                uploads = _parse_multipart_file_uploads(self.headers.get("Content-Type", ""), body)
+                if not uploads:
+                    self._write_json(400, {"detail": "Expected multipart/form-data file upload"})
+                    return
+                for safe_name, file_bytes in uploads:
+                    if len(file_bytes) > _MOBILE_MAX_UPLOAD_BYTES:
+                        self._write_json(413, {"detail": "Uploaded file exceeds 200 MB limit"})
+                        return
+                    ext = Path(safe_name).suffix.lower()
+                    if ext not in SUPPORTED_EXTENSIONS:
+                        self._write_json(400, {"detail": f"Unsupported extension: {ext}"})
+                        return
+
+                with manager._lock:
+                    cb = manager._upload_callback
+                if cb is None:
+                    self._write_json(503, {"detail": "Mobile upload ingestion callback is not configured"})
+                    return
+
+                results: list[dict[str, Any]] = []
+                for safe_name, file_bytes in uploads:
+                    if not manager.consume_upload_slot(tok):
+                        if not results:
+                            self._write_json(429, {"detail": "Mobile upload session limit reached"})
+                            return
+                        break
+                    try:
+                        results.append(cb(tok, safe_name, file_bytes, sess))
+                    except VaultKeyError:
+                        self._write_json(423, {"detail": "Vault is locked"})
+                        return
+                    except Exception as exc:
+                        self._write_json(500, {"detail": f"Upload failed: {type(exc).__name__}"})
+                        return
+
+                last_res = results[-1]
+                payload_out = (
+                    {**last_res, "uploaded_count": len(results)}
+                    if len(results) == 1
+                    else {**last_res, "uploaded_count": len(results), "results": results}
+                )
+                accept = str(self.headers.get("Accept") or "").lower()
+                if "application/json" in accept or "text/html" not in accept:
+                    self._write_json(200, payload_out)
+                    return
+                updated = manager.validate_token(tok) or sess
+                notice_msg = (
+                    f"Uploaded {len(results)} file(s) to DocVault."
+                    if len(results) > 1
+                    else f"Uploaded: {last_res.get('status', 'ok')}"
+                )
+                self._write_response(
+                    200,
+                    "text/html; charset=utf-8",
+                    _render_mobile_upload_html(tok, updated, notice=notice_msg),
+                )
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._write_json(404, {"detail": "Not found"})
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                self._write_json(404, {"detail": "Not found"})
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self._write_json(404, {"detail": "Not found"})
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self._write_json(404, {"detail": "Not found"})
+
+        srv = _IsolatedMobileHTTPServer(("0.0.0.0", 0), _MobileOnlyHandler)
+        lan_port = int(srv.server_address[1])
+        thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.25}, name="dv-mobile-lan", daemon=True)
+        thr.start()
+        return srv, thr, lan_port
+
     def create_session(
         self,
         target_topic: str = "",
         ttl_sec: int = 600,
         max_files: int = 20,
         port: int = 8765,
+        *,
+        start_lan_server: bool = True,
     ) -> dict[str, Any]:
         eff_ttl = max(30, min(86400, int(ttl_sec or 600)))
         eff_max = max(1, min(200, int(max_files or 20)))
         eff_port = max(1, min(65535, int(port or 8765)))
         token = secrets.token_urlsafe(24)
         lan_ip = _detect_lan_ipv4()
-        url = f"http://{lan_ip}:{eff_port}/mobile-upload/{token}"
+
+        with self._lock:
+            old_srv, old_timer = self._detach_lan_server_locked()
+        self._close_server_async_safe(old_srv, old_timer)
+
+        new_srv: _IsolatedMobileHTTPServer | None = None
+        new_thr: threading.Thread | None = None
+        lan_port = eff_port
+        if start_lan_server:
+            try:
+                new_srv, new_thr, lan_port = self._start_isolated_lan_server()
+            except OSError:
+                new_srv = None
+                new_thr = None
+                lan_port = eff_port
+
+        url = f"http://{lan_ip}:{lan_port}/mobile-upload/{token}"
         now = datetime.now(timezone.utc)
         expires_dt = now + timedelta(seconds=eff_ttl)
         qr_svg = generate_qr_svg(url)
@@ -1196,6 +1575,8 @@ class MobileUploadManager:
             "token": token,
             "url": url,
             "lan_ip": lan_ip,
+            "lan_port": lan_port,
+            "isolated_lan_server": new_srv is not None,
             "expires_at": expires_dt.isoformat(timespec="seconds"),
             "ttl_sec": eff_ttl,
             "target_topic": str(target_topic or "").strip(),
@@ -1204,15 +1585,27 @@ class MobileUploadManager:
             "qr_svg": qr_svg,
             "_expires_dt": expires_dt,
         }
+        timer: threading.Timer | None = None
+        if new_srv is not None:
+            def _on_expire(exp_tok: str = token) -> None:
+                self.revoke_session(token=exp_tok)
+
+            timer = threading.Timer(eff_ttl + 1.0, _on_expire)
+            timer.daemon = True
+            timer.start()
+
         with self._lock:
             self._session = session
+            self._lan_server = new_srv
+            self._lan_thread = new_thr
+            self._expiry_timer = timer
             out = self._public_copy(session)
         log_stage(
             self._logs_dir,
             "mobile_upload",
             "session_create",
             "ok",
-            details={"ttl_sec": eff_ttl, "max_files": eff_max},
+            details={"ttl_sec": eff_ttl, "max_files": eff_max, "isolated": new_srv is not None},
         )
         return out
 
@@ -1221,38 +1614,62 @@ class MobileUploadManager:
         if not raw_tok:
             return None
         now = datetime.now(timezone.utc)
+        old_srv: _IsolatedMobileHTTPServer | None = None
+        old_timer: threading.Timer | None = None
         with self._lock:
             sess = self._session
             if sess is None:
                 return None
             if self._is_expired(sess, now):
                 self._session = None
+                old_srv, old_timer = self._detach_lan_server_locked()
+                result = None
+            elif not hmac.compare_digest(sess["token"], raw_tok):
                 return None
-            if not hmac.compare_digest(sess["token"], raw_tok):
-                return None
-            return self._public_copy(sess)
+            else:
+                return self._public_copy(sess)
+        if old_srv is not None or old_timer is not None:
+            threading.Thread(
+                target=self._close_server_async_safe,
+                args=(old_srv, old_timer),
+                daemon=True,
+            ).start()
+        return result
 
     def consume_upload_slot(self, token: str) -> bool:
         raw_tok = str(token or "").strip()
         if not raw_tok:
             return False
         now = datetime.now(timezone.utc)
+        old_srv: _IsolatedMobileHTTPServer | None = None
+        old_timer: threading.Timer | None = None
         with self._lock:
             sess = self._session
             if sess is None:
                 return False
             if self._is_expired(sess, now):
                 self._session = None
+                old_srv, old_timer = self._detach_lan_server_locked()
+                ok = False
+            elif not hmac.compare_digest(sess["token"], raw_tok):
                 return False
-            if not hmac.compare_digest(sess["token"], raw_tok):
+            elif int(sess["used_count"]) >= int(sess["max_files"]):
                 return False
-            if int(sess["used_count"]) >= int(sess["max_files"]):
-                return False
-            sess["used_count"] = int(sess["used_count"]) + 1
-            return True
+            else:
+                sess["used_count"] = int(sess["used_count"]) + 1
+                return True
+        if old_srv is not None or old_timer is not None:
+            threading.Thread(
+                target=self._close_server_async_safe,
+                args=(old_srv, old_timer),
+                daemon=True,
+            ).start()
+        return ok
 
     def revoke_session(self, token: str = "") -> bool:
         raw_tok = str(token or "").strip()
+        old_srv: _IsolatedMobileHTTPServer | None = None
+        old_timer: threading.Timer | None = None
         with self._lock:
             sess = self._session
             if sess is None:
@@ -1260,16 +1677,35 @@ class MobileUploadManager:
             if raw_tok and not hmac.compare_digest(sess["token"], raw_tok):
                 return False
             self._session = None
+            old_srv, old_timer = self._detach_lan_server_locked()
+        self._close_server_async_safe(old_srv, old_timer)
         log_stage(self._logs_dir, "mobile_upload", "session_revoke", "ok")
         return True
 
+    def shutdown(self) -> None:
+        with self._lock:
+            self._session = None
+            old_srv, old_timer = self._detach_lan_server_locked()
+        self._close_server_async_safe(old_srv, old_timer)
+
     def get_active_session(self) -> dict[str, Any] | None:
         now = datetime.now(timezone.utc)
+        old_srv: _IsolatedMobileHTTPServer | None = None
+        old_timer: threading.Timer | None = None
         with self._lock:
             sess = self._session
             if sess is None:
                 return None
             if self._is_expired(sess, now):
                 self._session = None
-                return None
-            return self._public_copy(sess)
+                old_srv, old_timer = self._detach_lan_server_locked()
+                result = None
+            else:
+                return self._public_copy(sess)
+        if old_srv is not None or old_timer is not None:
+            threading.Thread(
+                target=self._close_server_async_safe,
+                args=(old_srv, old_timer),
+                daemon=True,
+            ).start()
+        return result

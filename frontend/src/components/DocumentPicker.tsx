@@ -25,7 +25,7 @@ export function DocumentPicker({ documents, value, onChange, placeholder }: Prop
     if (!q) return documents.slice(0, 30);
     return documents
       .filter((d) => {
-        const hay = `${d.filename} ${d.original_filename || ''} ${d.topic} ${topicLabel(d.topic)} ${d.doc_date || ''}`.toLowerCase();
+        const hay = `${d.display_title || ''} ${d.filename} ${d.original_filename || ''} ${d.topic} ${topicLabel(d.topic)} ${d.doc_date || ''}`.toLowerCase();
         return hay.includes(q);
       })
       .slice(0, 40);
@@ -107,7 +107,7 @@ export function DocumentPicker({ documents, value, onChange, placeholder }: Prop
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
           >
             <FileText className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-            <span className="truncate font-medium">{selected.filename}</span>
+            <span className="truncate font-medium">{selected.display_title?.trim() || selected.filename}</span>
             <span className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
               ({topicLabel(selected.topic)})
             </span>
@@ -159,10 +159,13 @@ export function DocumentPicker({ documents, value, onChange, placeholder }: Prop
             type="button"
             role="option"
             aria-selected={value === ''}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              selectOption('');
+            onPointerDown={(e) => {
+              if (e.pointerType === 'mouse') {
+                e.preventDefault();
+                selectOption('');
+              }
             }}
+            onClick={() => selectOption('')}
             onMouseEnter={() => setActiveIndex(0)}
             className="w-full rounded px-2 py-1.5 text-left text-xs"
             style={{
@@ -181,17 +184,20 @@ export function DocumentPicker({ documents, value, onChange, placeholder }: Prop
                 type="button"
                 role="option"
                 aria-selected={value === d.doc_id}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  selectOption(d.doc_id);
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse') {
+                    e.preventDefault();
+                    selectOption(d.doc_id);
+                  }
                 }}
+                onClick={() => selectOption(d.doc_id)}
                 onMouseEnter={() => setActiveIndex(optionIdx)}
                 className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs"
                 style={{
                   background: isActive ? 'var(--accent-soft)' : 'transparent',
                 }}
               >
-                <span className="min-w-0 truncate font-medium">{d.filename}</span>
+                <span className="min-w-0 truncate font-medium">{d.display_title?.trim() || d.filename}</span>
                 <span className="shrink-0 truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   {topicLabel(d.topic)}
                   {d.doc_date ? ` · ${d.doc_date}` : ''}

@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import difflib
+import hmac
+import ipaddress
 import json
 import os
 import platform
+import sys
 import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
 from fastmcp.utilities.types import Image
@@ -71,7 +76,13 @@ from .logging_utils import log_event, log_stage
 from .model_lifecycle import get_loaded_models_status
 from .obsidian_export import export_obsidian_vault as run_export_obsidian_vault
 from .ocr_quality import is_apple_vision_available
-from .parser import VISUAL_OCR_EXTENSIONS, extract_entities, extract_markdown_tables, render_pdf_page_png
+from .parser import (
+    VISUAL_OCR_EXTENSIONS,
+    convert_heic_to_png_bytes,
+    extract_entities,
+    extract_markdown_tables,
+    render_pdf_page_png,
+)
 from .reranker import LocalReranker
 from .retrieval_filters import SearchTrace, parse_metadata_filter
 from .runtime import get_model_manager, get_shared_pipeline
@@ -408,6 +419,26 @@ def _cleanup_old_temp_vlm_images(
         pass
 
 
+def cleanup_all_temp_vlm_images() -> int:
+    """Remove all decrypted temporary VLM page images from the system temp directory."""
+    tmp_root = Path(tempfile.gettempdir())
+    removed = 0
+    try:
+        for f in tmp_root.glob("dv_vlm_*.png"):
+            if f.is_file():
+                try:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
+atexit.register(cleanup_all_temp_vlm_images)
+
+
 def _attach_detail_evidence(
     cfg: HarnessConfig,
     db: HarnessDB,
@@ -676,6 +707,7 @@ def _collect_status_payload(cfg: HarnessConfig, db: HarnessDB) -> dict[str, Any]
         "topic_display_names": {t_path: topic_display_name(t_path, loc) for t_path in cfg.topic_categories},
         "folders_count": len(folders),
         "reranker_enabled": cfg.reranker_enabled,
+        "modules": cfg.modules_flags,
         "loaded_models": get_loaded_models_status(),
         "stats": db.get_stats(),
         "recommended_workflow": "get_review_queue -> batch_get_passports -> plan_read / read_section / context_pack -> batch_update_document_analysis",
@@ -1223,6 +1255,20 @@ def get_page_image(
         if inline_image:
             return Image(data=src_abs.read_bytes(), format=_image_media_format(ext))
         return {"ok": True, "doc_id": doc_id, "page_num": 1, "image_path": str(src_abs), "evidence": ev}
+    if ext in {".heic", ".heif"}:
+        png_bytes = convert_heic_to_png_bytes(src_abs)
+        if not png_bytes:
+            return {"ok": False, "error": f"HEIC/HEIF conversion unavailable for {ext}"}
+        if inline_image:
+            return Image(data=png_bytes, format="png")
+        with tempfile.NamedTemporaryFile(prefix=f"dv_vlm_{doc_id[:8]}_p1_", suffix=".png", delete=False) as tf:
+            tmp_png = Path(tf.name)
+            tf.write(png_bytes)
+        try:
+            os.chmod(tmp_png, 0o600)
+        except OSError:
+            pass
+        return {"ok": True, "doc_id": doc_id, "page_num": 1, "image_path": str(tmp_png), "evidence": ev}
     if ext != ".pdf":
         return {"ok": False, "error": f"Page rendering is supported for PDF/images, got {ext}"}
 
@@ -1575,6 +1621,7 @@ def _apply_single_document_update(
     outline: list[OutlineItem] | list[dict[str, Any]] | None = None,
     doc_date: str | None = None,
     canonical_name: str | None = None,
+    display_title: str | None = None,
     tags: list[TagInputItem] | list[dict[str, Any]] | None = None,
     related_doc_ids: list[str] | None = None,
     force_overwrite_locked: bool = False,
@@ -1659,6 +1706,7 @@ def _apply_single_document_update(
         new_archive_path=new_rel_archive,
         new_filename=new_filename,
         doc_date=effective_date,
+        display_title=display_title,
         force_overwrite_locked=force_overwrite_locked,
     )
 
@@ -1706,6 +1754,7 @@ def update_document_analysis(
     outline: Annotated[list[OutlineItem] | None, Field(description="Verified section outline entries")] = None,
     doc_date: Annotated[str | None, Field(description="Normalized YYYY-MM-DD document date")] = None,
     canonical_name: Annotated[str | None, Field(description="Optional clean canonical filename stem")] = None,
+    display_title: Annotated[str | None, Field(description="Optional concise human-readable title ('what is this')")] = None,
     tags: Annotated[list[TagInputItem] | None, Field(description="Verified or proposed document tags")] = None,
     related_doc_ids: Annotated[list[str] | None, Field(description="Related document IDs to link via agent_related edges")] = None,
     force_overwrite_locked: Annotated[bool, Field(description="Override user-locked fields if explicitly requested")] = False,
@@ -1725,6 +1774,7 @@ def update_document_analysis(
         outline=outline,
         doc_date=doc_date,
         canonical_name=canonical_name,
+        display_title=display_title,
         tags=tags,
         related_doc_ids=related_doc_ids,
         force_overwrite_locked=force_overwrite_locked,
@@ -2094,6 +2144,10 @@ def update_page_markdown(
             write_protected_text(abs_md, res["full_markdown"], encrypt=cfg.encrypt_vault, passphrase=passphrase)
         _cleanup_old_temp_vlm_images(doc_id=doc_id, page_num=page_num)
         _seal_vault_if_needed(cfg, tool_name="update_page_markdown")
+        pi_risk = str(res.get("prompt_injection_risk") or "")
+        if pi_risk:
+            res["untrusted_content"] = True
+            res["security_notice"] = untrusted_envelope_notice(pi_risk)
     log_event(cfg.logs_dir, "mcp", "update_page_markdown", {"doc_id": doc_id[:12], "page_num": page_num, "ok": res.get("ok")})
     return res
 
@@ -3167,12 +3221,8 @@ def scan_pdf_operation(
             return {"ok": False, "error": "Archive PDF file not found"}
         page_count = max(1, int(passport.get("page_count") or 1))
         pages_data = db_rt.read_pages(doc_id, 1, page_count)
-        with tempfile.TemporaryDirectory(prefix="dv_searchable_") as td:
-            dst_tmp = Path(td) / arch_abs.name
-            res = write_searchable_pdf(arch_abs, pages_data, dst_tmp)
-            if dst_tmp.is_file():
-                with mark_archive_write(arch_abs):
-                    dst_tmp.replace(arch_abs)
+        with mark_archive_write(arch_abs):
+            res = write_searchable_pdf(arch_abs, pages_data, arch_abs)
         with db_rt._connect() as conn:
             conn.execute("UPDATE documents SET searchable_pdf_applied = 1 WHERE doc_id = ?", (doc_id,))
             conn.commit()
@@ -3409,9 +3459,144 @@ def lint_and_compile_dossiers(entity_key: str = "") -> str:
     )
 
 
+_MCP_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _mcp_parse_host(raw: str) -> tuple[str, int | None] | None:
+    val = (raw or "").strip().lower()
+    if not val or any(c.isspace() for c in val) or "/" in val or "@" in val:
+        return None
+    if val.startswith("["):
+        if val == "[::1]":
+            return ("::1", None)
+        if val.startswith("[::1]:"):
+            p = val[6:]
+            return ("::1", int(p)) if p.isdigit() and 1 <= int(p) <= 65535 else None
+        return None
+    if ":" in val:
+        h, p = val.split(":", 1)
+        return (h, int(p)) if h and p.isdigit() and 1 <= int(p) <= 65535 else None
+    return (val, None)
+
+
+def _mcp_parse_origin(raw: str) -> tuple[str, str, int | None] | None:
+    val = (raw or "").strip()
+    if not val or val == "null":
+        return None
+    try:
+        parsed = urlsplit(val)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        return (scheme, parsed.hostname.lower(), parsed.port)
+    except ValueError:
+        return None
+
+
+def _mcp_is_loopback_peer(scope: dict[str, Any]) -> bool:
+    client = scope.get("client")
+    if not isinstance(client, (tuple, list)) or len(client) < 1:
+        return False
+    raw_ip = str(client[0] or "").strip().split("%", 1)[0]
+    if not raw_ip:
+        return False
+    try:
+        return bool(ipaddress.ip_address(raw_ip).is_loopback)
+    except ValueError:
+        return False
+
+
+async def _mcp_send_json_error(send: Any, status_code: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"no-referrer"),
+    ]
+    await send({"type": "http.response.start", "status": status_code, "headers": headers})
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+class _McpHttpSecurityMiddleware:
+    """ASGI loopback, Host, Origin, and Bearer-token guard for standalone Streamable HTTP MCP."""
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        in_test_client = bool(
+            (os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+            and isinstance(client, (tuple, list))
+            and len(client) >= 1
+            and str(client[0]) == "testclient"
+        )
+        if not in_test_client and not _mcp_is_loopback_peer(scope):
+            await _mcp_send_json_error(send, 403, "Forbidden: DocVault HTTP MCP accepts loopback connections only")
+            return
+
+        headers_raw = scope.get("headers") or ()
+        raw_hosts = [v.decode("latin-1") for k, v in headers_raw if k.lower() == b"host"]
+        if len(raw_hosts) != 1:
+            await _mcp_send_json_error(send, 403, "Forbidden Host header")
+            return
+        host_pair = _mcp_parse_host(raw_hosts[0])
+        allowed_hosts = set(_MCP_LOOPBACK_HOSTS)
+        if in_test_client:
+            allowed_hosts.add("testserver")
+        if host_pair is None or host_pair[0] not in allowed_hosts:
+            await _mcp_send_json_error(send, 403, f"Forbidden Host header: {raw_hosts[0]}")
+            return
+
+        headers_ci = {k.lower(): v.decode("latin-1") for k, v in headers_raw}
+        req_scheme = str(scope.get("scheme") or "http").lower()
+        expected_origin = (req_scheme, host_pair[0], host_pair[1])
+        origin = headers_ci.get(b"origin")
+        if origin:
+            ori = _mcp_parse_origin(origin)
+            if ori is None or ori != expected_origin:
+                await _mcp_send_json_error(send, 403, f"CSRF protection: untrusted origin '{origin}'")
+                return
+
+        try:
+            cfg_mcp = _CFG if _CFG is not None else HarnessConfig.load_cached()
+        except Exception:
+            await _mcp_send_json_error(send, 500, "Failed to load DocVault configuration")
+            return
+        if not cfg_mcp.mcp_http_enabled:
+            await _mcp_send_json_error(send, 404, "HTTP MCP endpoint is disabled")
+            return
+        expected_tok = os.environ.get(cfg_mcp.mcp_http_token_env, "").strip()
+        if cfg_mcp.mcp_http_require_token or expected_tok:
+            auth_hdr = headers_ci.get(b"authorization", "").strip()
+            provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            if not expected_tok or not provided or not hmac.compare_digest(provided, expected_tok):
+                await _mcp_send_json_error(send, 401, "Missing or invalid HTTP MCP bearer token")
+                return
+
+        await self.app(scope, receive, send)
+
+
 def create_http_mcp_app(path: str = "/") -> Any:
     """Create a mountable FastMCP Streamable HTTP ASGI app sharing this server's tools, resources, and prompts."""
     return mcp.http_app(path=path)
+
+
+def create_secured_http_mcp_app(path: str = "/mcp") -> Any:
+    """Create a standalone loopback + Host + Origin + Bearer-token secured Streamable HTTP MCP ASGI app."""
+    from starlette.middleware import Middleware
+
+    return mcp.http_app(
+        path=path,
+        transport="streamable-http",
+        middleware=[Middleware(_McpHttpSecurityMiddleware)],
+    )
 
 
 def main() -> None:
@@ -3420,8 +3605,35 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
+    try:
+        cfg_boot = HarnessConfig.load()
+        from .setup_cli import generate_mcp_configs, get_workspace_mcp_status
+
+        ws_status = get_workspace_mcp_status(cfg_boot)
+        if not all(v.get("registered") and v.get("paths_current") for v in ws_status.values()):
+            generate_mcp_configs(cfg_boot)
+    except Exception:
+        pass
     if args.transport == "streamable-http":
-        mcp.run(transport="streamable-http", host=args.host, port=int(args.port), show_banner=False)
+        raw_host = str(args.host or "").strip().lower().strip("[]")
+        is_loop = raw_host == "localhost"
+        if not is_loop:
+            try:
+                is_loop = bool(ipaddress.ip_address(raw_host).is_loopback)
+            except ValueError:
+                is_loop = False
+        if not is_loop:
+            raise SystemExit(
+                f"Refusing to bind standalone HTTP MCP server to non-loopback host '{args.host}'."
+            )
+        import uvicorn
+
+        uvicorn.run(
+            create_secured_http_mcp_app(path="/mcp"),
+            host=args.host,
+            port=int(args.port),
+            log_level="warning",
+        )
     else:
         mcp.run(show_banner=False)
 

@@ -152,7 +152,7 @@ def pick_folder_dialog(prompt: str = "Select folder to watch") -> dict[str, Any]
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=120,
+                timeout=45,
                 check=False,
             )
             if proc.returncode != 0:
@@ -180,7 +180,7 @@ def pick_folder_dialog(prompt: str = "Select folder to watch") -> dict[str, Any]
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=120,
+                timeout=45,
                 check=False,
             )
             if proc.returncode != 0:
@@ -197,7 +197,7 @@ def pick_folder_dialog(prompt: str = "Select folder to watch") -> dict[str, Any]
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=120,
+                timeout=45,
                 check=False,
             )
             if proc.returncode != 0:
@@ -212,7 +212,7 @@ def pick_folder_dialog(prompt: str = "Select folder to watch") -> dict[str, Any]
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=120,
+                timeout=45,
                 check=False,
             )
             if proc.returncode != 0:

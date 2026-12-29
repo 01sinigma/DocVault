@@ -25,7 +25,7 @@ export function Modal({
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
-  const mouseDownOnBackdropRef = useRef(false);
+  const pointerDownOnBackdropRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -48,6 +48,9 @@ export function Modal({
     }, 0);
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.getElementById('vault-unlock-overlay')) {
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -94,14 +97,14 @@ export function Modal({
     <div
       ref={backdropRef}
       className="dv-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-      onMouseDown={(e) => {
-        mouseDownOnBackdropRef.current = e.target === backdropRef.current;
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === backdropRef.current;
       }}
       onClick={(e) => {
-        if (e.target === backdropRef.current && mouseDownOnBackdropRef.current) {
+        if (e.target === backdropRef.current && pointerDownOnBackdropRef.current) {
           onClose();
         }
-        mouseDownOnBackdropRef.current = false;
+        pointerDownOnBackdropRef.current = false;
       }}
     >
       <div

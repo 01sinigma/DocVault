@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.0] — 2026-12-29
+
+### Added
+- **Modular Toggleable Feature Packages (`src/modules/`, `frontend/src/components/modules/`, `config_version = 9`):** independently toggleable modules via `[modules]` and `/api/system/modules` (`smart_titles`, `orphan_triage`, `semantic_graph`, `audio_local`, `github_update_modal`) with `409` isolation when disabled.
+  - **Smart Titles & Safe Rename (`smart_titles`):** concise meaning-based display titles and safe `data/archive/` copy renaming without touching `data/originals/` (`/api/modules/titles/{doc_id}/rename`, `/api/modules/titles/auto-fill`).
+  - **Orphan File Triage (`orphan_triage`):** detects unlinked documents, diagnoses causes, proposes similarity links, and marks standalone keepers (`/api/modules/orphans`, `/api/modules/orphans/{doc_id}/standalone`).
+  - **Semantic & Entity Graph (`semantic_graph`):** multi-layer graph presets (`documents`, `entities`, `meanings`) with entity, dossier, and event hubs (`/api/modules/graph`) plus anti-collision label formatting (`frontend/src/utils/graphLabels.ts`).
+  - **Local Offline Audio (`audio_local`, 36 total supported extensions):** archives, plays (`AudioPlayerPane.tsx`), and optionally transcribes local audio (`.aac`, `.flac`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.wav`, `.webm`) with Whisper caching and fallback.
+  - **Header GitHub Update Modal & Release Pipeline Manifest (`github_update_modal`, `src/modules/release_manifest.py`):** embeds `<!-- docvault-pipeline: ... -->` and `.docvault_version.json` pipeline metadata in releases to distinguish `software_only` vs. `pipeline_upgrade` updates; adds CI `frontend/dist` sync check (`.github/workflows/ci.yml`).
+- **Workspace-Only MCP, Full ZIP Backups, Recovery Key & UI Workflows (`src/web_ui.py`, `src/setup_cli.py`, `frontend/src/`):** added workspace-only MCP helpers (`workspace_mcp_paths`, `unregister_all_global_mcp`), `/api/vault/recovery-key` & `RecoveryKeyModal`, `/api/backups/full` & download endpoint, `/api/documents/compare` & `CompareDocumentsModal`, `/api/documents/{doc_id}/supersede`, `DELETE /api/quarantine`, `/api/system/reset-stuck`, `/api/system/shutdown`, `DailyBriefModal`, `PdfMergeModal`, `ErrorBoundary`, `ResizableHandle`, and `usePaneSizes`.
+- **Regression Suites:** added `tests/test_stage1_reliability_updater.py`, `tests/test_stage2_security.py`, `tests/test_stage3_analysis_search_graph.py`, `tests/test_stage4_ui_workflows.py`, `tests/test_v15_ux_mcp_updater.py`, `tests/test_v16_modular_features.py`, and `tests/conftest.py`.
+
+### Changed & Hardened
+- **Pipeline Version Bump:** raised `PARSE_PIPELINE_VERSION`, `CHUNK_PIPELINE_VERSION`, and `TAG_RULES_VERSION` to `3` (`SCHEMA_VERSION = 6`, `config_version = 9`).
+- **Security & Reliability Hardening:** loopback peer IP enforcement, `HttpOnly` session cookie + meta token, isolated Mobile QR LAN HTTP server, secured standalone HTTP MCP middleware (`create_secured_http_mcp_app`), fail-closed Obsidian encryption, VLM temp cleanup (`cleanup_all_temp_vlm_images`), rekey rate limiting, IMAP `BODY.PEEK[]`/STARTTLS, NFKC prompt-injection rescan, SSE shutdown/restart termination, port-conflict identity checks, pre-migration snapshots, smart-diff `locked_fields` / unlock, and autostash-aware smart GitHub updater.
+- **Protected User Paths on Update:** expanded `_PROTECTED_PREFIXES` in `src/updater.py` and `.gitignore` to protect `.agents/plugins/docvault-workspace/`, `.gemini/settings.json`, `.codex/config.toml`, and `.config.toml.lock` alongside `data/`, `INBOX_DROP_HERE/`, `models/`, `.venv*`, `config.toml`, and IDE MCP configs.
+
 ## [1.4.1] — 2026-12-22
 
 ### Fixed

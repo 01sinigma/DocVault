@@ -268,14 +268,34 @@ class LocalEmbedder:
         return my_req.result or []
 
     def embed_passages(self, texts: Iterable[str]) -> list[np.ndarray]:
-        items = [t if t.strip() else "(пустая страница)" for t in texts]
-        if not items:
+        raw_items = [t if (t and t.strip()) else "(пустая страница)" for t in texts]
+        if not raw_items:
             return []
-        if self._is_e5():
-            items = [f"passage: {t[:2200]}" for t in items]
-        else:
-            items = [t[:2200] for t in items]
-        return self._embed_passages_coalesced(items)
+        use_e5 = self._is_e5()
+        flat_windows: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for txt in raw_items:
+            start_idx = len(flat_windows)
+            if len(txt) <= 1300:
+                flat_windows.append(f"passage: {txt}" if use_e5 else txt)
+            else:
+                for offset in (0, 1000, 2000):
+                    if offset >= len(txt):
+                        break
+                    chunk = txt[offset : offset + 1200]
+                    flat_windows.append(f"passage: {chunk}" if use_e5 else chunk)
+            spans.append((start_idx, len(flat_windows)))
+
+        all_vecs = self._embed_passages_coalesced(flat_windows)
+        out: list[np.ndarray] = []
+        for s_idx, e_idx in spans:
+            if e_idx - s_idx == 1:
+                out.append(all_vecs[s_idx])
+            else:
+                mean_vec = np.mean(np.stack(all_vecs[s_idx:e_idx], axis=0), axis=0).astype(np.float32)
+                norm = float(np.linalg.norm(mean_vec))
+                out.append((mean_vec / max(norm, 1e-9)).astype(np.float32))
+        return out
 
     def embed_query(self, query: str) -> np.ndarray:
         q_clean = str(query or "")[:1000]

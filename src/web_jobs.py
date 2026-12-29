@@ -11,10 +11,37 @@ from typing import Any, Callable
 from .web_events import event_bus
 
 _FINISHED_STATUSES = {"done", "error", "cancelled"}
+_STALLED_IDLE_SEC = 180.0
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _enrich_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    snap = dict(job)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    start_ts = _parse_iso_ts(snap.get("started_at") or snap.get("created_at"))
+    upd_ts = _parse_iso_ts(snap.get("updated_at") or snap.get("created_at"))
+    elapsed = max(0, int(now_ts - start_ts)) if start_ts is not None else 0
+    idle = max(0, int(now_ts - upd_ts)) if upd_ts is not None else 0
+    snap["elapsed_sec"] = elapsed
+    snap["idle_sec"] = idle
+    snap["stalled"] = bool(snap.get("status") == "running" and idle > _STALLED_IDLE_SEC)
+    return snap
 
 
 class JobManager:
@@ -61,6 +88,7 @@ class JobManager:
             "error": None,
             "result": None,
             "created_at": now,
+            "started_at": "",
             "updated_at": now,
         }
         with self._lock:
@@ -87,8 +115,10 @@ class JobManager:
                     self._cancel_callbacks.pop(job_id, None)
                     job["status"] = "running"
                     job["phase"] = "running"
-                    job["updated_at"] = _utc_now()
-                    running_copy = dict(job)
+                    ts_now = _utc_now()
+                    job["started_at"] = ts_now
+                    job["updated_at"] = ts_now
+                    running_copy = _enrich_snapshot(job)
                     cancelled_early = False
             if cancelled_early:
                 if cancel_cb is not None:
@@ -201,12 +231,47 @@ class JobManager:
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            return dict(job) if job is not None else None
+            return _enrich_snapshot(job) if job is not None else None
 
     def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
         lim = max(1, int(limit))
         with self._lock:
-            return [dict(j) for j in reversed(list(self._jobs.values()))][:lim]
+            return [_enrich_snapshot(j) for j in reversed(list(self._jobs.values()))][:lim]
+
+    def force_reset_active(self, *, stalled_only: bool = False) -> int:
+        """Mark active (or only stalled) jobs cancelled and signal cancel flags to unblock UI/restart."""
+        reset_snaps: list[dict[str, Any]] = []
+        cancel_cbs: list[Callable[[], None]] = []
+        with self._lock:
+            for jid, job in list(self._jobs.items()):
+                if job.get("status") not in {"queued", "running"}:
+                    continue
+                enriched = _enrich_snapshot(job)
+                if stalled_only and not enriched.get("stalled"):
+                    continue
+                flag = self._cancel_flags.get(jid)
+                if flag is not None:
+                    flag.set()
+                cb = self._cancel_callbacks.pop(jid, None)
+                if cb is not None:
+                    cancel_cbs.append(cb)
+                job["status"] = "cancelled"
+                job["phase"] = "cancelled"
+                job["detail"] = "force_reset"
+                job["updated_at"] = _utc_now()
+                reset_snaps.append(_enrich_snapshot(job))
+            if reset_snaps:
+                self._prune_locked()
+        for cb in cancel_cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+        for snap in reset_snaps:
+            event_bus.publish_sync("job_progress", snap)
+        if reset_snaps:
+            event_bus.publish_sync("state_changed", {"kind": "jobs_reset", "count": len(reset_snaps)})
+        return len(reset_snaps)
 
     def has_active_jobs(self) -> bool:
         with self._lock:

@@ -25,6 +25,7 @@ frontend/tsconfig.tsbuildinfo
 
 # Personal user documents, DB, local config, parsed files, logs, and generated local configs
 config.toml
+.config.toml.lock
 config.toml.user_bak
 data/
 !data/.gitkeep
@@ -34,6 +35,11 @@ generated_mcp_configs/
 .mcp.json
 .cursor/mcp.json
 .vscode/mcp.json
+.agents/plugins/docvault-workspace/
+.gemini/settings.json
+.gemini/settings.json.*
+.codex/config.toml
+.codex/config.toml.*
 *.tokenade-original
 .tokenade/
 .mcp.json.*

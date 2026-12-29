@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, BookOpen, CheckSquare, Eye, FileStack, Pencil, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, BookOpen, CheckSquare, Eye, FileStack, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { apiDelete, apiGet, apiPost } from '../api';
+import { usePersistedPaneSize } from '../hooks/usePaneSizes';
 import { useI18n } from '../i18n';
-import type { DocItem, DossierItem, NotebookItem, TodoItem } from '../types';
+import type { DocItem, DossierItem, NotebookItem, NotifyFn, TodoItem } from '../types';
 import { DocumentPicker } from './DocumentPicker';
 import { Modal } from './Modal';
+import { ResizableHandle } from './ResizableHandle';
 import { SafeMarkdown } from './SafeMarkdown';
 
 interface Props {
@@ -13,7 +15,7 @@ interface Props {
   documents: DocItem[];
   onOpenDoc: (docId: string, page?: number) => void;
   onRefresh: () => Promise<void>;
-  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
+  notify: NotifyFn;
 }
 
 type PendingNotebookNav = { kind: 'select'; nb: NotebookItem } | { kind: 'new' } | null;
@@ -62,15 +64,40 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
   const [compileEntityKey, setCompileEntityKey] = useState('');
   const [compileTitle, setCompileTitle] = useState('');
   const [compileBusy, setCompileBusy] = useState(false);
+  const [recompilingId, setRecompilingId] = useState<number | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
+  const splitPane = usePersistedPaneSize('tasks_split_pct', 50, 30, 70);
+  const nbEditorSplit = usePersistedPaneSize('nb_editor_split_pct', 50, 30, 70);
+  const [isDesktopLg, setIsDesktopLg] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+  const [isDesktopXl, setIsDesktopXl] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
+  );
+
+  useEffect(() => {
+    const mqLg = window.matchMedia('(min-width: 1024px)');
+    const mqXl = window.matchMedia('(min-width: 1280px)');
+    const sync = () => {
+      setIsDesktopLg(mqLg.matches);
+      setIsDesktopXl(mqXl.matches);
+    };
+    sync();
+    mqLg.addEventListener('change', sync);
+    mqXl.addEventListener('change', sync);
+    return () => {
+      mqLg.removeEventListener('change', sync);
+      mqXl.removeEventListener('change', sync);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    void apiGet<DossierItem[] | { items: DossierItem[] }>('/api/dossiers')
+    void apiGet<DossierItem[] | { dossiers?: DossierItem[]; items?: DossierItem[] }>('/api/dossiers')
       .then((res) => {
         if (cancelled) return;
-        const arr = Array.isArray(res) ? res : res?.items || [];
+        const arr = Array.isArray(res) ? res : res?.dossiers || res?.items || [];
         setExtraDossiers(
           arr.map((d) => ({
             id: d.id,
@@ -296,6 +323,29 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
     }
   }
 
+  async function handleRecompileDossier(nb: NotebookItem) {
+    const key = (nb.entity_key || nb.title || '').trim();
+    if (!key || recompilingId !== null) return;
+    setRecompilingId(nb.id);
+    try {
+      const res = await apiPost<Partial<DossierItem> & { ok?: boolean; dossier?: Partial<DossierItem> }>(
+        '/api/dossiers/compile',
+        {
+          entity_key: key,
+          title: nb.title || undefined,
+          save: true,
+        },
+      );
+      const compiledTitle = res.title || res.dossier?.title || nb.title || key;
+      notify(t('dossierCompiledOk', { title: compiledTitle }), 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setRecompilingId(null);
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!deleteTarget || busy) return;
     const target = deleteTarget;
@@ -319,9 +369,16 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
   }
 
   return (
-    <div className="grid gap-5 lg:grid-cols-2">
+    <div className="flex flex-col gap-4 lg:flex-row lg:items-stretch lg:gap-0">
       {/* Tasks / Todos Panel */}
-      <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+      <section
+        className="min-w-0 shrink-0 rounded-xl border p-4"
+        style={{
+          background: 'var(--surface)',
+          borderColor: 'var(--border)',
+          width: isDesktopLg ? `${splitPane.size}%` : '100%',
+        }}
+      >
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <CheckSquare className="h-4 w-4" style={{ color: 'var(--accent)' }} />
@@ -393,7 +450,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
             type="submit"
             disabled={busy || !title.trim()}
             className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-solid)' }}
           >
             <Plus className="h-3.5 w-3.5" />
             {t('addTodoBtn')}
@@ -491,8 +548,22 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
         </div>
       </section>
 
+      {isDesktopLg && (
+        <ResizableHandle
+          orientation="vertical"
+          unit="percent"
+          value={splitPane.size}
+          min={30}
+          max={70}
+          step={4}
+          onChange={splitPane.setSize}
+          onReset={splitPane.reset}
+          ariaLabel={t('resizeSplitAria')}
+        />
+      )}
+
       {/* Notebooks Panel */}
-      <section className="rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+      <section className="min-w-0 flex-1 rounded-xl border p-4" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <BookOpen className="h-4 w-4" style={{ color: 'var(--accent)' }} />
@@ -614,20 +685,46 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
             </div>
           </div>
 
-          <div className={editorMode === 'split' ? 'grid gap-2 xl:grid-cols-2' : ''}>
+          <div className={editorMode === 'split' && isDesktopXl ? 'flex items-stretch gap-0' : 'space-y-2'}>
             {(editorMode === 'write' || editorMode === 'split') && (
               <textarea
                 rows={6}
                 value={nbContent}
                 onChange={(e) => setNbContent(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                    e.preventDefault();
+                    if (!busy && nbTitle.trim()) {
+                      void saveNotebookCore();
+                    }
+                  }
+                }}
                 placeholder={t('notebookContentPlaceholder')}
-                className="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none"
-                style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+                className="min-w-0 shrink-0 rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none"
+                style={{
+                  borderColor: 'var(--border)',
+                  background: 'var(--surface)',
+                  color: 'var(--text)',
+                  width: editorMode === 'split' && isDesktopXl ? `${nbEditorSplit.size}%` : '100%',
+                }}
+              />
+            )}
+            {editorMode === 'split' && isDesktopXl && (
+              <ResizableHandle
+                orientation="vertical"
+                unit="percent"
+                value={nbEditorSplit.size}
+                min={30}
+                max={70}
+                step={5}
+                onChange={nbEditorSplit.setSize}
+                onReset={nbEditorSplit.reset}
+                ariaLabel={t('resizeSplitAria')}
               />
             )}
             {(editorMode === 'preview' || editorMode === 'split') && (
               <div
-                className="doc-prose min-h-[138px] max-h-64 overflow-auto rounded-md border p-3 text-xs"
+                className="doc-prose min-h-[138px] min-w-0 flex-1 max-h-64 overflow-auto rounded-md border p-3 text-xs"
                 style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
               >
                 <SafeMarkdown text={nbContent.trim() ? nbContent : t('noTextDetected')} />
@@ -639,7 +736,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
             type="submit"
             disabled={busy || !nbTitle.trim()}
             className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-solid)' }}
           >
             {activeNb ? t('notebookSaveChanges') : t('notebookCreateBtn')}
           </button>
@@ -676,13 +773,25 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
                       </span>
                     )}
                     {isDossier && isStale && (
-                      <span
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                        style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
-                      >
-                        <AlertTriangle className="h-2.5 w-2.5" />
-                        {t('dossierStaleBadge')}
-                      </span>
+                      <>
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                          {t('dossierStaleBadge')}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={recompilingId !== null}
+                          onClick={() => void handleRecompileDossier(nb)}
+                          className="inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium disabled:opacity-40"
+                          style={{ borderColor: 'var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                        >
+                          <RefreshCw className={`h-2.5 w-2.5 ${recompilingId === nb.id ? 'animate-spin' : ''}`} />
+                          {t('dossierRecompileBtn')}
+                        </button>
+                      </>
                     )}
                     <span
                       className="rounded px-1.5 py-0.5 text-[10px]"
@@ -725,6 +834,11 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
               </div>
             );
           })}
+          {visibleNotebooks.length === 0 && (
+            <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              {t('notebooksEmptyHint')}
+            </div>
+          )}
         </div>
       </section>
 
@@ -785,7 +899,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
               type="submit"
               disabled={busy || !editTodoTitle.trim()}
               className="rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-solid)' }}
             >
               {t('saveBtn')}
             </button>
@@ -826,7 +940,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
                   }
                 }}
                 className="rounded-lg px-3 py-1.5 font-medium text-white disabled:opacity-40"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-solid)' }}
               >
                 {t('saveBtn')}
               </button>
@@ -839,7 +953,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
                 applyNotebookNav(nav);
               }}
               className="rounded-lg px-3 py-1.5 font-medium text-white"
-              style={{ background: 'var(--danger)' }}
+              style={{ background: 'var(--danger-solid)' }}
             >
               {t('cancelEditBtn')}
             </button>
@@ -925,7 +1039,7 @@ export function TodosNotebooksView({ todos, notebooks, documents, onOpenDoc, onR
                 disabled={busy}
                 onClick={() => void handleConfirmDelete()}
                 className="inline-flex items-center gap-1 rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
-                style={{ background: 'var(--danger)' }}
+                style={{ background: 'var(--danger-solid)' }}
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 {t('deleteItem')}

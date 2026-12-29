@@ -79,6 +79,9 @@ _PROTECTED_PREFIXES = (
     ".mcp.json",
     ".cursor/mcp.json",
     ".vscode/mcp.json",
+    ".agents/plugins/docvault-workspace/",
+    ".gemini/settings.json",
+    ".codex/config.toml",
 )
 _ALLOWED_GITHUB_DOWNLOAD_HOSTS = frozenset({
     "github.com",
@@ -149,26 +152,155 @@ def _git_run(args: list[str], cwd: Path, timeout: int = 20) -> subprocess.Comple
     )
 
 
+_VER_CONST_RE = re.compile(
+    r"^(SCHEMA_VERSION|PARSE_PIPELINE_VERSION|CHUNK_PIPELINE_VERSION|TAG_RULES_VERSION)\s*=\s*(\d+)",
+    re.MULTILINE,
+)
+
+
+def _extract_version_constants(py_text: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for m in _VER_CONST_RE.finditer(py_text or ""):
+        out[m.group(1)] = int(m.group(2))
+    return out
+
+
+def _extract_pyproject_version(toml_text: str) -> str:
+    if not toml_text.strip():
+        return ""
+    try:
+        data = tomllib.loads(toml_text)
+        return str(data.get("project", {}).get("version", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _extract_pyproject_deps(path: Path) -> tuple[str, ...]:
+    if not path.is_file():
+        return ()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        deps = data.get("project", {}).get("dependencies", [])
+        if not isinstance(deps, list):
+            return ()
+        return tuple(sorted(str(d).strip() for d in deps if str(d).strip()))
+    except Exception:
+        return ()
+
+
+_URL_CRED_RE = re.compile(r"(https?://)([^/\s@'\"]+)@")
+
+
+def _redact_url_credentials(raw_url: str) -> str:
+    s = str(raw_url or "").strip()
+    if not s or "://" not in s:
+        return s
+    return _URL_CRED_RE.sub(r"\1", s)
+
+
+def _has_working_git(repo: Path) -> bool:
+    if not (repo / ".git").exists():
+        return False
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False
+    if sys.platform == "darwin" and git_bin == "/usr/bin/git":
+        try:
+            chk_clt = subprocess.run(["xcode-select", "-p"], capture_output=True, timeout=3, check=False)
+            if chk_clt.returncode != 0:
+                return False
+        except Exception:
+            return False
+    inside = _git_run(["rev-parse", "--is-inside-work-tree"], repo)
+    return inside.returncode == 0 and inside.stdout.strip().lower() == "true"
+
+
+def _untracked_code_files(repo: Path) -> list[str]:
+    proc = _git_run(
+        ["ls-files", "--others", "--exclude-standard", "--", "src", "frontend/dist", "tests", "assets"],
+        repo,
+        timeout=15,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    out: list[str] = []
+    for raw in proc.stdout.splitlines():
+        rel = raw.strip().replace("\\", "/")
+        if not rel:
+            continue
+        if any(rel == p.rstrip("/") or rel.startswith(p) for p in _PROTECTED_PREFIXES):
+            continue
+        out.append(rel)
+    return out
+
+
+def _local_pipeline_versions(repo: Path) -> dict[str, int]:
+    vals: dict[str, int] = {}
+    for rel in ("src/parser.py", "src/db.py"):
+        p = repo / rel
+        if p.is_file():
+            try:
+                vals.update(_extract_version_constants(p.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                pass
+    return {
+        "schema_version": vals.get("SCHEMA_VERSION", 0),
+        "parse_version": vals.get("PARSE_PIPELINE_VERSION", 0),
+        "chunk_version": vals.get("CHUNK_PIPELINE_VERSION", 0),
+        "tag_version": vals.get("TAG_RULES_VERSION", 0),
+    }
+
+
+def _remote_pipeline_versions(repo: Path, upstream: str) -> dict[str, int]:
+    vals: dict[str, int] = {}
+    for rel in ("src/parser.py", "src/db.py"):
+        p = _git_run(["show", f"{upstream}:{rel}"], repo, timeout=15)
+        if p.returncode == 0 and p.stdout:
+            vals.update(_extract_version_constants(p.stdout))
+    if not vals:
+        return {}
+    return {
+        "schema_version": vals.get("SCHEMA_VERSION", 0),
+        "parse_version": vals.get("PARSE_PIPELINE_VERSION", 0),
+        "chunk_version": vals.get("CHUNK_PIPELINE_VERSION", 0),
+        "tag_version": vals.get("TAG_RULES_VERSION", 0),
+    }
+
+
+def _parse_porcelain_paths(raw_stdout: str) -> list[str]:
+    files: list[str] = []
+    for ln in (raw_stdout or "").splitlines():
+        if len(ln) < 4:
+            continue
+        path_part = ln[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        path_part = path_part.strip('"')
+        if path_part:
+            files.append(path_part)
+    return files
+
+
 def _read_app_version(root: Path) -> str:
+    pp_ver = ""
     pp = root / "pyproject.toml"
     if pp.is_file():
         try:
             data = tomllib.loads(pp.read_text(encoding="utf-8"))
-            ver = str(data.get("project", {}).get("version", "") or "").strip()
-            if ver:
-                return ver
+            pp_ver = str(data.get("project", {}).get("version", "") or "").strip()
         except Exception:
-            pass
+            pp_ver = ""
+    vj_ver = ""
     ver_json = root / ".docvault_version.json"
     if ver_json.is_file():
         try:
             data = json.loads(ver_json.read_text(encoding="utf-8") or "{}")
-            ver = str(data.get("version", "") or "").strip()
-            if ver:
-                return ver
+            vj_ver = str(data.get("version", "") or "").strip()
         except Exception:
-            pass
-    return "0.1.0"
+            vj_ver = ""
+    if pp_ver and vj_ver:
+        return vj_ver if _semver_tuple(vj_ver) > _semver_tuple(pp_ver) else pp_ver
+    return pp_ver or vj_ver or "0.1.0"
 
 
 def _semver_tuple(ver: str) -> tuple[int, ...]:
@@ -331,17 +463,22 @@ def _parse_github_release(repo_slug: str) -> dict[str, Any]:
                             break
         if not sha256_hex:
             body_txt = str(data.get("body") or "")
-            m = re.search(r"sha256[:\s`]+([0-9a-fA-F]{64})", body_txt)
+            m = re.search(rf"(?im)\b([0-9a-f]{{64}})`?\s+\*?`?{re.escape(zip_name)}`?\b", body_txt)
             if m:
                 sha256_hex = m.group(1).lower()
 
-        body_lines = [ln.strip() for ln in str(data.get("body") or "").splitlines() if ln.strip()][:10]
+        raw_body = str(data.get("body") or "")
+        body_lines = [ln.strip() for ln in raw_body.splitlines() if ln.strip()][:10]
+        from .modules.release_manifest import parse_pipeline_manifest_from_release
+
+        remote_pipeline = parse_pipeline_manifest_from_release(raw_body)
         return {
             "tag_name": tag_name,
             "zip_url": zip_url,
             "zip_name": zip_name,
             "sha256": sha256_hex,
             "changelog": body_lines,
+            "remote_pipeline": remote_pipeline,
             "html_url": str(data.get("html_url") or ""),
         }
 
@@ -478,20 +615,17 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
         except Exception:
             cached = {}
 
-    has_git = (repo / ".git").exists() and shutil.which("git") is not None
-    if has_git:
-        inside = _git_run(["rev-parse", "--is-inside-work-tree"], repo)
-        has_git = inside.returncode == 0 and inside.stdout.strip().lower() == "true"
+    has_git = _has_working_git(repo)
 
     if has_git:
         branch = _git_run(["rev-parse", "--abbrev-ref", "HEAD"], repo).stdout.strip() or "HEAD"
         detached_head = branch == "HEAD"
         commit = _git_run(["rev-parse", "--short", "HEAD"], repo).stdout.strip()
-        dirty_lines = [
-            ln for ln in _git_run(["status", "--porcelain", "--untracked-files=no"], repo).stdout.splitlines() if ln.strip()
-        ]
-        dirty_tracked = len(dirty_lines) > 0
-        remote_url = _git_run(["remote", "get-url", "origin"], repo).stdout.strip()
+        porcelain_out = _git_run(["status", "--porcelain", "--untracked-files=no"], repo).stdout
+        dirty_files = _parse_porcelain_paths(porcelain_out)
+        dirty_tracked = len(dirty_files) > 0
+        remote_url = _redact_url_credentials(_git_run(["remote", "get-url", "origin"], repo).stdout.strip())
+        local_pipe = _local_pipeline_versions(repo)
 
         if not remote_url:
             res = {
@@ -503,11 +637,21 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
                 "detached_head": detached_head,
                 "upstream": "",
                 "current_version": current_version,
+                "remote_version": "",
                 "current_commit": commit,
                 "remote_commit": "",
                 "dirty_tracked": dirty_tracked,
+                "dirty_files": dirty_files[:50],
+                "remote_changed_files": [],
+                "conflicting_files": [],
+                "local_pipeline": local_pipe,
+                "remote_pipeline": {},
+                "pipeline_changes": [],
+                "update_kind": "up_to_date",
                 "update_available": False,
                 "can_auto_update": False,
+                "can_autostash_update": False,
+                "knowledge_base_protected": True,
                 "commits_behind": 0,
                 "commits_ahead": 0,
                 "changelog": [],
@@ -532,17 +676,22 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
                 p = _git_run(["fetch", "--prune", "--quiet", "origin"], repo, timeout=20)
                 if p.returncode != 0:
                     fetch_ok = False
-                    fetch_err = (p.stderr or p.stdout or "git fetch failed").strip()
+                    fetch_err = _redact_url_credentials((p.stderr or p.stdout or "git fetch failed").strip())
             except Exception as exc:
                 fetch_ok = False
-                fetch_err = str(exc)
+                fetch_err = _redact_url_credentials(str(exc))
         elif cached.get("checked_at") and cached.get("mode") == "git":
             try:
                 prev_dt = datetime.fromisoformat(str(cached["checked_at"]))
                 if prev_dt.tzinfo is None:
                     prev_dt = prev_dt.replace(tzinfo=timezone.utc)
                 age_sec = (datetime.now(timezone.utc) - prev_dt).total_seconds()
-                if age_sec < interval_sec and cached.get("current_commit") == commit:
+                if (
+                    age_sec < interval_sec
+                    and cached.get("current_commit") == commit
+                    and "update_kind" in cached
+                    and cached.get("dirty_tracked") == dirty_tracked
+                ):
                     return _relocalize_cached_update(
                         cached,
                         loc,
@@ -557,10 +706,18 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
         commits_behind = 0
         commits_ahead = 0
         remote_commit = ""
+        remote_version = ""
         changelog: list[str] = []
+        remote_changed_files: list[str] = []
+        conflicting_files: list[str] = []
+        remote_pipe: dict[str, int] = {}
+        pipeline_changes: list[str] = []
         suggest_reanalyze = False
         if upstream:
             remote_commit = _git_run(["rev-parse", "--short", upstream], repo).stdout.strip()
+            rem_pp = _git_run(["show", f"{upstream}:pyproject.toml"], repo, timeout=10)
+            if rem_pp.returncode == 0 and rem_pp.stdout:
+                remote_version = _extract_pyproject_version(rem_pp.stdout)
             b_proc = _git_run(["rev-list", "--count", f"HEAD..{upstream}"], repo)
             a_proc = _git_run(["rev-list", "--count", f"{upstream}..HEAD"], repo)
             if b_proc.returncode == 0 and b_proc.stdout.strip().isdigit():
@@ -570,10 +727,44 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             if commits_behind > 0:
                 log_out = _git_run(["log", "--oneline", "-n", "10", f"HEAD..{upstream}"], repo).stdout.splitlines()
                 changelog = [ln.strip() for ln in log_out if ln.strip()]
-                diff_files = _git_run(["diff", "--name-only", f"HEAD..{upstream}"], repo).stdout.splitlines()
-                suggest_reanalyze = any(f.strip() in {"src/parser.py", "src/db.py"} for f in diff_files)
+                diff_files = [
+                    f.strip()
+                    for f in _git_run(["diff", "--name-only", f"HEAD..{upstream}"], repo).stdout.splitlines()
+                    if f.strip()
+                ]
+                remote_changed_files = diff_files[:50]
+                untracked_collisions = sorted(set(_untracked_code_files(repo)) & set(diff_files))
+                if untracked_collisions:
+                    dirty_files = sorted(set(dirty_files) | set(untracked_collisions))
+                    dirty_tracked = len(dirty_files) > 0
+                conflicting_files = sorted(set(dirty_files) & set(diff_files))
+                remote_pipe = _remote_pipeline_versions(repo, upstream)
+                for key in ("schema_version", "parse_version", "chunk_version", "tag_version"):
+                    lv = int(local_pipe.get(key, 0) or 0)
+                    rv = int(remote_pipe.get(key, 0) or 0)
+                    if rv > lv:
+                        pipeline_changes.append(f"{key}: {lv} -> {rv}")
+                        if key != "schema_version":
+                            suggest_reanalyze = True
+                if not suggest_reanalyze and "src/parser.py" in diff_files:
+                    # Also detect per-format PARSE_FORMAT_VERSIONS dict bump inside src/parser.py
+                    p_diff = _git_run(["diff", f"HEAD..{upstream}", "--", "src/parser.py"], repo).stdout
+                    if "PARSE_FORMAT_VERSIONS" in p_diff and any(
+                        ln.startswith("+") and not ln.startswith("+++") and ":" in ln and "." in ln
+                        for ln in p_diff.splitlines()
+                    ):
+                        pipeline_changes.append("parse_format_versions updated")
+                        suggest_reanalyze = True
 
         can_auto = bool(fetch_ok and not detached_head and not dirty_tracked and commits_ahead == 0 and upstream)
+        can_autostash = bool(
+            fetch_ok and not detached_head and dirty_tracked and commits_ahead == 0 and upstream and commits_behind > 0
+        )
+        update_kind = (
+            "up_to_date"
+            if commits_behind == 0
+            else ("pipeline_upgrade" if pipeline_changes else "software_only")
+        )
         if not fetch_ok:
             msg = f"Failed to check GitHub: {fetch_err}"
         elif detached_head:
@@ -595,11 +786,21 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             "detached_head": detached_head,
             "upstream": upstream,
             "current_version": current_version,
+            "remote_version": remote_version,
             "current_commit": commit,
             "remote_commit": remote_commit,
             "dirty_tracked": dirty_tracked,
+            "dirty_files": dirty_files[:50],
+            "remote_changed_files": remote_changed_files,
+            "conflicting_files": conflicting_files,
+            "local_pipeline": local_pipe,
+            "remote_pipeline": remote_pipe,
+            "pipeline_changes": pipeline_changes,
+            "update_kind": update_kind,
             "update_available": bool(fetch_ok and commits_behind > 0),
             "can_auto_update": can_auto,
+            "can_autostash_update": can_autostash,
+            "knowledge_base_protected": True,
             "commits_behind": commits_behind,
             "commits_ahead": commits_ahead,
             "changelog": changelog,
@@ -673,8 +874,8 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
     try:
         rel = _parse_github_release(slug)
     except Exception as exc:
-        err = str(exc)
-        return {
+        err = _redact_url_credentials(str(exc))
+        err_res = {
             "ok": False,
             "mode": "release_zip",
             "has_git": False,
@@ -690,13 +891,29 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
             "vault_locked": vault_locked,
             "fetch_error": err,
             "error": err,
+            "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "locale": loc,
             "message": f"Failed to check GitHub Releases ({slug}): {err}",
         }
+        try:
+            cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(err_res, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        return err_res
 
     remote_tag = rel["tag_name"]
     is_newer = bool(remote_tag and _semver_tuple(remote_tag) > _semver_tuple(current_version))
     has_sha = bool(rel.get("sha256"))
+    local_pipe = _local_pipeline_versions(repo)
+    remote_pipe = dict(rel.get("remote_pipeline") or {})
+    from .modules.release_manifest import compare_pipeline_manifests
+
+    pipeline_changes, update_kind, suggest_re = compare_pipeline_manifests(
+        local_pipe,
+        remote_pipe,
+        is_newer=is_newer,
+    )
     res = {
         "ok": True,
         "mode": "release_zip",
@@ -707,11 +924,16 @@ def check_github_updates(cfg: HarnessConfig, *, fetch: bool = True, locale: str 
         "remote_version": remote_tag,
         "zip_url": rel["zip_url"],
         "expected_sha256": rel["sha256"],
+        "local_pipeline": local_pipe,
+        "remote_pipeline": remote_pipe,
+        "pipeline_changes": pipeline_changes,
+        "update_kind": update_kind,
+        "knowledge_base_protected": True,
         "update_available": is_newer,
         "can_auto_update": is_newer and has_sha,
         "commits_behind": 1 if is_newer else 0,
         "changelog": rel["changelog"],
-        "suggest_reanalyze": is_newer,
+        "suggest_reanalyze": suggest_re,
         "restart_required": restart_required,
         "schema_version": schema_ver,
         "vault_locked": vault_locked,
@@ -811,8 +1033,8 @@ def _restore_db_and_config_backup(cfg: HarnessConfig, backup_meta: dict[str, Any
         return
     if cfg.encrypt_vault and db_bak.name.endswith(".db.enc"):
         passphrase = cfg.resolve_master_key()
+        aad_kind = str(backup_meta.get("aad_kind") or "sqlite_backup")
         if passphrase:
-            aad_kind = str(backup_meta.get("aad_kind") or "sqlite_backup")
             raw_bytes = _decrypt_backup_bytes(db_bak.read_bytes(), passphrase, primary_kind=aad_kind)
             sess = get_active_vault_session(cfg)
             if sess is not None:
@@ -820,7 +1042,12 @@ def _restore_db_and_config_backup(cfg: HarnessConfig, backup_meta: dict[str, Any
             else:
                 enc_db = cfg.db_path.with_name(cfg.db_path.name + ".enc")
                 _atomic_write_bytes(enc_db, encrypt_bytes(raw_bytes, passphrase, kind="sqlite_db"))
+        elif aad_kind == "sqlite_db":
+            enc_db = cfg.db_path.with_name(cfg.db_path.name + ".enc")
+            _atomic_write_bytes(enc_db, db_bak.read_bytes(), mode=0o600)
     elif db_bak.name.endswith(".db"):
+        for suf in ("-wal", "-shm"):
+            Path(str(cfg.db_path) + suf).unlink(missing_ok=True)
         shutil.copy2(db_bak, cfg.db_path)
 
 
@@ -959,18 +1186,29 @@ def _run_post_update_subprocess(cfg: HarnessConfig, *, install_deps: bool = Fals
     return proc.returncode == 0, out.strip()
 
 
+def _restore_untracked_collisions(repo: Path, bak_dir: Path | None, moved_rels: list[str]) -> None:
+    if bak_dir is None or not bak_dir.is_dir():
+        return
+    for rel in moved_rels:
+        src = bak_dir / rel
+        dst = (repo / rel).resolve()
+        if src.is_file() and dst.is_relative_to(repo.resolve()):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    shutil.rmtree(bak_dir, ignore_errors=True)
+
+
 def apply_safe_github_update(
     cfg: HarnessConfig,
     *,
     target_zip_url: str | None = None,
     expected_sha256: str | None = None,
     locale: str | None = None,
+    autostash: bool = False,
 ) -> dict[str, Any]:
     """Safely update DocVault via git fast-forward or SHA-256-verified Release ZIP with full rollback."""
     loc = resolve_locale(preferred=locale, cfg=cfg)
     repo = cfg.root_dir
-    seal_active_vault_session(cfg, force=False)
-    backup_meta = create_pre_update_backup(cfg, tag="pre_update")
 
     if target_zip_url:
         chk: dict[str, Any] = {
@@ -981,6 +1219,7 @@ def apply_safe_github_update(
             "zip_url": target_zip_url,
             "expected_sha256": expected_sha256 or "",
             "remote_version": "custom-zip",
+            "suggest_reanalyze": True,
         }
     else:
         chk = check_github_updates(cfg, fetch=True, locale=loc)
@@ -988,7 +1227,7 @@ def apply_safe_github_update(
             return {
                 "ok": False,
                 "updated": False,
-                "backup_path": backup_meta.get("db_backup", ""),
+                "backup_path": "",
                 "error": chk.get("fetch_error") or chk.get("message") or "Ошибка проверки обновлений.",
             }
 
@@ -997,9 +1236,9 @@ def apply_safe_github_update(
         return {
             "ok": True,
             "updated": False,
-            "backup_path": backup_meta.get("db_backup", ""),
+            "backup_path": "",
             "schema_version": chk.get("schema_version"),
-            "message": f"Создан резервный снимок БД. {chk.get('message', '')}",
+            "message": str(chk.get("message", "")),
         }
 
     if mode == "git":
@@ -1007,21 +1246,21 @@ def apply_safe_github_update(
             return {
                 "ok": False,
                 "updated": False,
-                "backup_path": backup_meta.get("db_backup", ""),
+                "backup_path": "",
                 "error": "Репозиторий в состоянии Detached HEAD. Переключитесь на ветку (например git checkout main).",
             }
-        if chk.get("dirty_tracked"):
+        if chk.get("dirty_tracked") and not autostash:
             return {
                 "ok": False,
                 "updated": False,
-                "backup_path": backup_meta.get("db_backup", ""),
+                "backup_path": "",
                 "error": i18n_t("updater_dirty", loc),
             }
         if int(chk.get("commits_ahead") or 0) > 0:
             return {
                 "ok": False,
                 "updated": False,
-                "backup_path": backup_meta.get("db_backup", ""),
+                "backup_path": "",
                 "error": "В локальной ветке есть неотправленные коммиты (commits_ahead > 0). Автообновление остановлено.",
             }
         if int(chk.get("commits_behind") or 0) == 0:
@@ -1031,19 +1270,63 @@ def apply_safe_github_update(
             return {
                 "ok": True,
                 "updated": False,
-                "backup_path": backup_meta.get("db_backup", ""),
+                "backup_path": "",
                 "schema_version": chk.get("schema_version"),
                 "message": i18n_t("updater_up_to_date", loc),
             }
 
-        pyproject_before = _file_sha256(repo / "pyproject.toml")
+        seal_active_vault_session(cfg, force=False)
+        backup_meta = create_pre_update_backup(cfg, tag="pre_update")
+
+        deps_before = _extract_pyproject_deps(repo / "pyproject.toml")
         prev_commit = _git_run(["rev-parse", "HEAD"], repo).stdout.strip()
         old_ver = _read_app_version(repo) or prev_commit[:7]
         branch = str(chk.get("branch") or "main")
+
+        stashed_ref = ""
+        untracked_bak_dir: Path | None = None
+        moved_untracked: list[str] = []
+        if chk.get("dirty_tracked") and autostash:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            tracked_dirty = _parse_porcelain_paths(
+                _git_run(["status", "--porcelain", "--untracked-files=no"], repo).stdout
+            )
+            if tracked_dirty:
+                stash_msg = f"docvault_pre_update_{stamp}"
+                st_proc = _git_run(["stash", "push", "-m", stash_msg], repo, timeout=30)
+                if st_proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "updated": False,
+                        "backup_path": backup_meta.get("db_backup", ""),
+                        "error": f"Не удалось сохранить локальные правки в git stash: {(st_proc.stderr or st_proc.stdout).strip()}",
+                    }
+                stashed_ref = stash_msg
+            upstream = str(chk.get("upstream") or f"origin/{branch}")
+            diff_files = [
+                f.strip()
+                for f in _git_run(["diff", "--name-only", f"HEAD..{upstream}"], repo).stdout.splitlines()
+                if f.strip()
+            ]
+            untracked_collisions = sorted(set(_untracked_code_files(repo)) & set(diff_files))
+            if untracked_collisions:
+                untracked_bak_dir = cfg.backups_dir / f"untracked_pre_update_{stamp}"
+                untracked_bak_dir.mkdir(parents=True, exist_ok=True)
+                for rel in untracked_collisions:
+                    src_f = (repo / rel).resolve()
+                    if src_f.is_file() and src_f.is_relative_to(repo.resolve()):
+                        dst_b = untracked_bak_dir / rel
+                        dst_b.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(src_f), str(dst_b))
+                        moved_untracked.append(rel)
+
         pull_proc = _git_run(["pull", "--ff-only", "origin", branch], repo, timeout=90)
         if pull_proc.returncode != 0:
             if prev_commit:
                 _git_run(["reset", "--hard", prev_commit], repo)
+            if stashed_ref:
+                _git_run(["stash", "pop"], repo)
+            _restore_untracked_collisions(repo, untracked_bak_dir, moved_untracked)
             _restore_db_and_config_backup(cfg, backup_meta)
             return {
                 "ok": False,
@@ -1059,12 +1342,15 @@ def apply_safe_github_update(
             shutil.copy2(cfg_bak, cfg.config_path)
         reloaded_cfg = HarnessConfig.load(cfg.config_path)
 
-        pyproject_after = _file_sha256(repo / "pyproject.toml")
-        deps_changed = bool(pyproject_after and pyproject_after != pyproject_before)
+        deps_after = _extract_pyproject_deps(repo / "pyproject.toml")
+        deps_changed = bool(deps_after and deps_after != deps_before)
         post_ok, post_out = _run_post_update_subprocess(reloaded_cfg, install_deps=deps_changed)
         if not post_ok:
             if prev_commit:
                 _git_run(["reset", "--hard", prev_commit], repo)
+            if stashed_ref:
+                _git_run(["stash", "pop"], repo)
+            _restore_untracked_collisions(repo, untracked_bak_dir, moved_untracked)
             _restore_db_and_config_backup(cfg, backup_meta)
             return {
                 "ok": False,
@@ -1082,15 +1368,19 @@ def apply_safe_github_update(
             mode="git",
             suggest_reanalyze=bool(chk.get("suggest_reanalyze")),
         )
+        stashed_any = bool(stashed_ref or moved_untracked)
+        stash_note = f" Локальные правки кода сохранены ({stashed_ref or untracked_bak_dir})." if stashed_any else ""
         return {
             "ok": True,
             "updated": True,
             "mode": "git",
             "new_commit": new_commit,
             "backup_path": backup_meta.get("db_backup", ""),
+            "stashed_local_changes": stashed_any,
+            "stash_ref": stashed_ref,
             "restart_required": True,
             "suggest_reanalyze": bool(chk.get("suggest_reanalyze")),
-            "message": f"Обновлено до {new_commit}. Бэкап сохранён. Перезапустите DocVault для применения нового кода.",
+            "message": f"Обновлено до {new_commit}. Бэкап сохранён.{stash_note} Перезапустите DocVault для применения нового кода.",
         }
 
     # Mode B: release_zip
@@ -1099,7 +1389,7 @@ def apply_safe_github_update(
             "ok": True,
             "updated": False,
             "mode": "release_zip",
-            "backup_path": backup_meta.get("db_backup", ""),
+            "backup_path": "",
             "schema_version": chk.get("schema_version"),
             "message": f"{i18n_t('updater_up_to_date', loc)} ({chk.get('current_version', '')})",
         }
@@ -1110,9 +1400,12 @@ def apply_safe_github_update(
         return {
             "ok": False,
             "updated": False,
-            "backup_path": backup_meta.get("db_backup", ""),
+            "backup_path": "",
             "error": "Для релиза не указан URL архива или SHA-256 контрольная сумма.",
         }
+
+    seal_active_vault_session(cfg, force=False)
+    backup_meta = create_pre_update_backup(cfg, tag="pre_update")
 
     prev_ver = _read_app_version(repo)
     with tempfile.TemporaryDirectory(prefix="dv_update_") as tmp_s:
@@ -1120,7 +1413,7 @@ def apply_safe_github_update(
         snap_dir = tmp_dir / "code_snapshot"
         _snapshot_code_files(repo, snap_dir)
         zip_file = tmp_dir / "release.zip"
-        pyproject_before = _file_sha256(repo / "pyproject.toml")
+        deps_before = _extract_pyproject_deps(repo / "pyproject.toml")
 
         try:
             _validate_github_download_url(zip_url)
@@ -1146,11 +1439,11 @@ def apply_safe_github_update(
                             out_fh.write(chunk)
             _safe_extract_release_zip(zip_file, repo, sha_hex)
             cfg_bak = Path(str(backup_meta.get("config_backup") or ""))
-            if cfg_bak.is_file():
+            if cfg_bak.is_file() and not cfg.config_path.is_file():
                 shutil.copy2(cfg_bak, cfg.config_path)
             reloaded_cfg = HarnessConfig.load(cfg.config_path)
-            pyproject_after = _file_sha256(repo / "pyproject.toml")
-            deps_changed = bool(pyproject_after and pyproject_after != pyproject_before)
+            deps_after = _extract_pyproject_deps(repo / "pyproject.toml")
+            deps_changed = bool(deps_after and deps_after != deps_before)
             post_ok, post_out = _run_post_update_subprocess(reloaded_cfg, install_deps=deps_changed)
             if not post_ok:
                 raise RuntimeError(f"Post-update failed: {post_out}")
@@ -1166,12 +1459,13 @@ def apply_safe_github_update(
             }
 
     new_version = str(chk.get("remote_version") or _read_app_version(repo))
+    suggest_re = bool(chk.get("suggest_reanalyze", True))
     mark_restart_required(
         reloaded_cfg,
         from_version=prev_ver,
         to_version=new_version,
         mode="release_zip",
-        suggest_reanalyze=True,
+        suggest_reanalyze=suggest_re,
     )
     return {
         "ok": True,
@@ -1180,7 +1474,7 @@ def apply_safe_github_update(
         "new_version": new_version,
         "backup_path": backup_meta.get("db_backup", ""),
         "restart_required": True,
-        "suggest_reanalyze": True,
+        "suggest_reanalyze": suggest_re,
         "message": f"Релиз {chk.get('remote_version', '')} установлен. Перезапустите DocVault.",
     }
 

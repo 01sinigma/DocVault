@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import inspect
 import io
@@ -11,6 +12,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -29,6 +31,7 @@ from .config import (
     check_sensitive_system_path,
     folder_fold_key,
     normalize_folder_path,
+    resolve_path,
     sanitize_windows_filename,
     to_portable_relpath,
 )
@@ -76,6 +79,21 @@ _ZIP_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _ZIP_MAX_RATIO = 100
 _ZIP_MAX_DEPTH = 3
 _MAX_RECURSION_DEPTH = 3
+_MAX_RECURSION_BUDGET = 150
+
+
+def _fmt_console_ref(name_or_path: str | Path, cfg: Any) -> str:
+    if bool(getattr(cfg, "strict_privacy_redaction", True)):
+        return opaque_file_ref(name_or_path)
+    return str(name_or_path)
+
+
+def _fmt_console_meta(val: str, cfg: Any) -> str:
+    if not val:
+        return ""
+    if bool(getattr(cfg, "strict_privacy_redaction", True)):
+        return f"[META:{hashlib.sha256(val.encode('utf-8', 'replace')).hexdigest()[:8]}]"
+    return val
 _TEMP_UPLOAD_SUFFIXES = (".crdownload", ".part", ".tmp", ".download", ".partial")
 _IGNORED_FILENAMES = {".ds_store", "thumbs.db", "desktop.ini", "_как_загружать.txt", "_how_to_upload.txt"}
 _IGNORED_SERVICE_DIRS = {
@@ -101,28 +119,102 @@ def _norm_write_key(path: Path) -> str:
         return str(path)
 
 
+def _archive_write_marker_path(path: Path) -> Path | None:
+    """Locate a cross-process write-suppression marker inside <archive>/.uploading/.writes/."""
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        resolved = path
+    archive_root: Path | None = None
+    for parent in (resolved, *resolved.parents):
+        if parent.name == "archive":
+            archive_root = parent
+            break
+    if archive_root is None:
+        return None
+    key = _norm_write_key(path)
+    digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:20]
+    return archive_root / ".uploading" / ".writes" / f"{digest}.lock"
+
+
+def _write_archive_marker(marker: Path | None, expires_wall: float) -> None:
+    if marker is None:
+        return
+    try:
+        # Only create marker dir when archive root itself exists
+        archive_root = marker.parent.parent.parent
+        if not archive_root.is_dir():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{expires_wall:.3f}", encoding="ascii")
+        try:
+            os.chmod(marker, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
 @contextmanager
 def mark_archive_write(path: Path, grace_sec: float = 2.5) -> Iterator[None]:
-    """Suppress archive watchdog re-ingestion while DocVault writes or moves a managed file."""
+    """Suppress archive watchdog re-ingestion (in-process & cross-process) while DocVault writes a managed file."""
     key = _norm_write_key(path)
+    marker = _archive_write_marker_path(path)
+    enter_ttl = max(1.0, float(grace_sec)) + 30.0
     with _ACTIVE_ARCHIVE_WRITES_LOCK:
-        _ACTIVE_ARCHIVE_WRITES[key] = time.monotonic() + max(1.0, float(grace_sec)) + 30.0
+        _ACTIVE_ARCHIVE_WRITES[key] = time.monotonic() + enter_ttl
+    _write_archive_marker(marker, time.time() + enter_ttl)
     try:
         yield
     finally:
+        exit_ttl = max(0.5, float(grace_sec))
         with _ACTIVE_ARCHIVE_WRITES_LOCK:
-            _ACTIVE_ARCHIVE_WRITES[key] = time.monotonic() + max(0.5, float(grace_sec))
+            _ACTIVE_ARCHIVE_WRITES[key] = time.monotonic() + exit_ttl
+        _write_archive_marker(marker, time.time() + exit_ttl)
 
 
 def _is_active_archive_write(path: Path) -> bool:
     key = _norm_write_key(path)
-    now = time.monotonic()
+    now_mono = time.monotonic()
     with _ACTIVE_ARCHIVE_WRITES_LOCK:
-        stale = [k for k, exp in _ACTIVE_ARCHIVE_WRITES.items() if exp <= now]
+        stale = [k for k, exp in _ACTIVE_ARCHIVE_WRITES.items() if exp <= now_mono]
         for k in stale:
             _ACTIVE_ARCHIVE_WRITES.pop(k, None)
         exp = _ACTIVE_ARCHIVE_WRITES.get(key)
-        return exp is not None and exp > now
+        if exp is not None and exp > now_mono:
+            return True
+
+    marker = _archive_write_marker_path(path)
+    if marker is None:
+        return False
+    now_wall = time.time()
+    active = False
+    try:
+        if marker.is_file():
+            raw = marker.read_text(encoding="ascii", errors="ignore").strip()
+            exp_wall = float(raw) if raw else 0.0
+            if exp_wall > now_wall:
+                active = True
+            else:
+                marker.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    # Opportunistically prune stale cross-process markers
+    try:
+        writes_dir = marker.parent
+        if writes_dir.is_dir():
+            for item in list(writes_dir.iterdir())[:32]:
+                if item == marker or item.suffix != ".lock":
+                    continue
+                try:
+                    val = float(item.read_text(encoding="ascii", errors="ignore").strip() or "0")
+                    if val <= now_wall:
+                        item.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    item.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return active
 
 
 def wait_for_active_ingests(timeout: float = 15.0) -> bool:
@@ -230,6 +322,12 @@ def _safe_topic_folder(archive_dir: Path, topic: str, *, max_depth: int = 4) -> 
 _BIRTHDATE_CUE_RE = re.compile(
     r"(?i)\b(?:birthdate|birth_date|date\s+of\s+birth|dob|geboren|geburtsdatum)\b|дата\s+рождения",
 )
+_PRINT_TIMESTAMP_LINE_RE = re.compile(
+    r"(?i)(?:https?://|about:blank|\bpage\s+\d+\s+of\s+\d+\b|\b\d{1,2}/\d{1,2}/\d{2,4},?\s+\d{1,2}:\d{2}\s*(?:am|pm)?\b)"
+)
+_DOC_DATE_LABEL_RE = re.compile(
+    r"(?i)(?<!\w)(?:от|дата(?:\s+документа|\s+составления|\s+выставления)?|составлен[ао]?|date|dated|issued(?:\s+on)?|invoice\s+date|datum|vom|ausgestellt\s+am|fait\s+le|fecha)(?!\w)"
+)
 _HEADER_DATE_CUE_RE = re.compile(
     r"(?i)(?:\b(?:published|date|datum|issued|stand|issn|copyright)\b|\(c\)|дата)"
 )
@@ -258,23 +356,47 @@ def _normalize_date_entity(ent: dict[str, Any]) -> str:
     norm = str(ent.get("normalized_value") or "").strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm):
         return norm
-    m = re.match(r"^(\d{2})[./-](\d{2})[./-](\d{4})$", str(ent.get("value") or "").strip())
+    m = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", str(ent.get("value") or "").strip())
     if m:
-        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+        return f"{int(m.group(3)):04d}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
     return ""
+
+
+def _matching_date_lines(ent: dict[str, Any], text_lines: list[str]) -> list[str]:
+    raw_val = str(ent.get("value") or "").strip()
+    norm_val = str(ent.get("normalized_value") or "").strip()
+    probes = [p for p in (raw_val, norm_val) if len(p) >= 6]
+    if not probes or not text_lines:
+        return []
+    return [line for line in text_lines if any(p in line for p in probes)]
 
 
 def _is_birthdate_entity(ent: dict[str, Any], text_lines: list[str]) -> bool:
     ctx = str(ent.get("context") or ent.get("snippet") or "")
     if ctx and _BIRTHDATE_CUE_RE.search(ctx):
         return True
-    raw_val = str(ent.get("value") or "").strip()
-    norm_val = str(ent.get("normalized_value") or "").strip()
-    probes = [p for p in (raw_val, norm_val) if len(p) >= 6]
-    if not probes or not text_lines:
-        return False
-    for line in text_lines:
-        if any(p in line for p in probes) and _BIRTHDATE_CUE_RE.search(line):
+    for line in _matching_date_lines(ent, text_lines):
+        if _BIRTHDATE_CUE_RE.search(line):
+            return True
+    return False
+
+
+def _is_print_timestamp_entity(ent: dict[str, Any], text_lines: list[str]) -> bool:
+    ctx = str(ent.get("context") or ent.get("snippet") or "")
+    if ctx and _PRINT_TIMESTAMP_LINE_RE.search(ctx):
+        return True
+    matched = _matching_date_lines(ent, text_lines)
+    if matched and all(_PRINT_TIMESTAMP_LINE_RE.search(line) for line in matched):
+        return True
+    return False
+
+
+def _is_labeled_doc_date(ent: dict[str, Any], text_lines: list[str]) -> bool:
+    ctx = str(ent.get("context") or ent.get("snippet") or "")
+    if ctx and _DOC_DATE_LABEL_RE.search(ctx) and not _PRINT_TIMESTAMP_LINE_RE.search(ctx):
+        return True
+    for line in _matching_date_lines(ent, text_lines):
+        if _DOC_DATE_LABEL_RE.search(line) and not _PRINT_TIMESTAMP_LINE_RE.search(line):
             return True
     return False
 
@@ -301,22 +423,36 @@ def extract_best_doc_date_with_source(
     *,
     first_pages_text: str = "",
 ) -> tuple[str, str]:
-    """Extract normalized YYYY-MM-DD document date preferring page-1 dates and headers over body/birth dates."""
+    """Extract normalized YYYY-MM-DD document date preferring labeled page-1 dates over print/birth noise."""
     text_lines = [ln for ln in first_pages_text.splitlines() if ln.strip()] if first_pages_text else []
-    candidates: list[tuple[int, str]] = []
+    page1_lines = (
+        [ln for ln in first_pages_text.split("\f", 1)[0].splitlines() if ln.strip()]
+        if first_pages_text
+        else []
+    )
+    candidates: list[tuple[int, str, bool]] = []
     for ent in entities:
         if ent.get("entity_type") != "date":
             continue
         norm = _normalize_date_entity(ent)
         if not norm:
             continue
-        if _is_birthdate_entity(ent, text_lines):
-            continue
         pg = int(ent.get("page_num") or 1)
-        candidates.append((pg, norm))
+        scope_lines = page1_lines if (pg == 1 and page1_lines) else text_lines
+        if _is_birthdate_entity(ent, scope_lines):
+            continue
+        if _is_print_timestamp_entity(ent, scope_lines):
+            continue
+        labeled = _is_labeled_doc_date(ent, scope_lines)
+        candidates.append((pg, norm, labeled))
 
-    # 1. Full date on page 1
-    for pg, norm in candidates:
+    # 1a. Labeled document date on page 1
+    for pg, norm, labeled in candidates:
+        if pg == 1 and labeled:
+            return norm, "content"
+
+    # 1b. Unlabeled full date on page 1
+    for pg, norm, _labeled in candidates:
         if pg == 1:
             return norm, "content"
 
@@ -325,14 +461,17 @@ def extract_best_doc_date_with_source(
     if hdr_date:
         return hdr_date, "content"
 
-    # 3. Full date on pages 2-3
-    for pg, norm in candidates:
+    # 3. Full date on pages 2-3 (labeled first, then unlabeled)
+    for pg, norm, labeled in candidates:
+        if 2 <= pg <= 3 and labeled:
+            return norm, "content"
+    for pg, norm, _labeled in candidates:
         if 2 <= pg <= 3:
             return norm, "content"
 
     # 4. Earliest-page remaining full date
     if candidates:
-        candidates.sort(key=lambda pair: pair[0])
+        candidates.sort(key=lambda triple: (triple[0], 0 if triple[2] else 1))
         return candidates[0][1], "content"
 
     try:
@@ -774,11 +913,16 @@ def _ingest_zip(
     privacy_level: str = "standard",
     defer_obsidian_export: bool = False,
     _recursion_depth: int = 0,
+    _recursion_budget: list[int] | None = None,
 ) -> dict[str, Any]:
     del privacy_level
+    budget = _recursion_budget if _recursion_budget is not None else [0]
     if _recursion_depth > _MAX_RECURSION_DEPTH:
         log_event(cfg.logs_dir, "ingest", "recursion_depth_exceeded", {"filename": zip_path.name, "depth": _recursion_depth}, level="WARNING")
         return {"status": "skipped", "reason": "max_recursion_depth", "filename": zip_path.name, "children": []}
+    if budget[0] >= _MAX_RECURSION_BUDGET:
+        log_event(cfg.logs_dir, "ingest", "recursion_budget_exceeded", {"filename": zip_path.name, "budget": budget[0]}, level="WARNING")
+        return {"status": "skipped", "reason": "max_recursion_budget", "filename": zip_path.name, "children": []}
     if zip_path.stat().st_size == 0:
         with _INGEST_THREAD_LOCK:
             return _quarantine_file(zip_path, cfg, db, "Пустой ZIP-архив (0 байт)", move_from_inbox=move_from_inbox)
@@ -865,8 +1009,11 @@ def _ingest_zip(
                         forced_topic=item_topic,
                         defer_obsidian_export=True,
                         _recursion_depth=_recursion_depth + 1,
+                        _recursion_budget=budget,
                     )
                     results.append(res)
+                    if res.get("reason") == "max_recursion_budget":
+                        break
 
         with _INGEST_THREAD_LOCK:
             arch_zip_dir = cfg.archive_dir / "_archives"
@@ -1044,21 +1191,36 @@ def ingest_file(
     precomputed_sha256: str | None = None,
     channel: str = "inbox",
     _recursion_depth: int = 0,
+    _recursion_budget: list[int] | None = None,
 ) -> dict[str, Any]:
     """Ingest a single file with parallel Stage-1 compute and serialized Stage-2 vault commit."""
     global _ACTIVE_INGEST_COUNT
     del privacy_level
     eff_channel = str(channel or "inbox").strip() or "inbox"
     ext = file_path.suffix.lower()
+    budget = _recursion_budget if _recursion_budget is not None else [0]
     if _recursion_depth > _MAX_RECURSION_DEPTH:
         _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="max_recursion_depth")
         return {"status": "skipped", "reason": "max_recursion_depth", "path": str(file_path)}
-    if not file_path.exists() or not file_path.is_file():
+    if _recursion_depth > 0:
+        if budget[0] >= _MAX_RECURSION_BUDGET:
+            _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="max_recursion_budget")
+            return {"status": "skipped", "reason": "max_recursion_budget", "path": str(file_path)}
+        budget[0] += 1
+    try:
+        lst = os.lstat(file_path)
+    except OSError:
         _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="not_found")
         return {"status": "skipped", "reason": "not_found", "path": str(file_path)}
-    if file_path.is_symlink():
+    if stat.S_ISLNK(lst.st_mode):
         _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="symlink_blocked")
         return {"status": "blocked", "reason": "symlink_blocked", "path": str(file_path)}
+    if not stat.S_ISREG(lst.st_mode):
+        _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="not_found")
+        return {"status": "skipped", "reason": "not_found", "path": str(file_path)}
+    if lst.st_nlink > 1:
+        _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="hardlink_blocked")
+        return {"status": "blocked", "reason": "hardlink_blocked", "path": str(file_path)}
     if ext not in SUPPORTED_EXTENSIONS:
         _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="unsupported_ext")
         return {"status": "skipped", "reason": f"unsupported_ext:{ext}", "path": str(file_path)}
@@ -1066,13 +1228,10 @@ def ingest_file(
     with _INFLIGHT_COND:
         _ACTIVE_INGEST_COUNT += 1
     claimed_doc_id = ""
+    stage_td: tempfile.TemporaryDirectory[str] | None = None
     try:
         # Check 0-byte files BEFORE sha256_file so empty corrupt PDFs/DOCXs go to quarantine instead of _duplicates
-        try:
-            fsize = file_path.stat().st_size
-        except OSError as exc:
-            _record_intake_ledger(cfg, db, channel=eff_channel, status="error", file_name=file_path.name, ext=ext, reason_code=type(exc).__name__)
-            return {"status": "skipped", "reason": _safe_exc_summary(exc), "path": str(file_path)}
+        fsize = int(lst.st_size)
         if fsize == 0:
             _record_intake_ledger(cfg, db, channel=eff_channel, status="error", file_name=file_path.name, ext=ext, reason_code="empty_file")
             with _INGEST_THREAD_LOCK:
@@ -1094,6 +1253,7 @@ def ingest_file(
                 forced_topic=forced_topic,
                 defer_obsidian_export=defer_obsidian_export,
                 _recursion_depth=_recursion_depth,
+                _recursion_budget=budget,
             )
             if move_from_inbox:
                 with _INGEST_THREAD_LOCK:
@@ -1101,10 +1261,50 @@ def ingest_file(
             return res_z
 
         t_start = time.monotonic()
+
+        # Single O_NOFOLLOW open + fstat verification + immutable staging snapshot defeats TOCTOU/symlink-swap
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(file_path), open_flags)
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
+                _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="symlink_blocked")
+                return {"status": "blocked", "reason": "symlink_blocked", "path": str(file_path)}
+            _record_intake_ledger(cfg, db, channel=eff_channel, status="error", file_name=file_path.name, ext=ext, reason_code=type(exc).__name__)
+            return {"status": "skipped", "reason": _safe_exc_summary(exc), "path": str(file_path)}
+
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1 or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                os.close(fd)
+                _record_intake_ledger(cfg, db, channel=eff_channel, status="skipped", file_name=file_path.name, ext=ext, reason_code="toctou_blocked")
+                return {"status": "blocked", "reason": "symlink_blocked" if fst.st_nlink <= 1 else "hardlink_blocked", "path": str(file_path)}
+            stage_td = tempfile.TemporaryDirectory(prefix="dv_stage_")
+            staged_name = sanitize_windows_filename(file_path.name, max_len=140) or f"file{ext}"
+            staged_path = Path(stage_td.name) / staged_name
+            h = hashlib.sha256()
+            staged_bytes = 0
+            with os.fdopen(fd, "rb") as src_fh, staged_path.open("wb") as dst_fh:
+                while True:
+                    chunk = src_fh.read(262144)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    dst_fh.write(chunk)
+                    staged_bytes += len(chunk)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+        fsize = staged_bytes
+        verified_sha = h.hexdigest()
         doc_id = (
             precomputed_sha256.strip().lower()
-            if precomputed_sha256 and precomputed_sha256.strip()
-            else sha256_file(file_path)
+            if precomputed_sha256 and precomputed_sha256.strip() and precomputed_sha256.strip().lower() == verified_sha
+            else verified_sha
         )
 
         # Claim in-flight doc_id so concurrent workers never double-parse the same payload
@@ -1121,8 +1321,100 @@ def ingest_file(
                 _INFLIGHT_COND.wait(timeout=0.5)
 
         if dup_now:
+            restored_from_trash = False
+            restored_filename = file_path.name
             with _INGEST_THREAD_LOCK:
-                if move_from_inbox and (
+                if db.is_document_trashed(doc_id):
+                    db.restore_documents([doc_id], actor=f"reingest:{eff_channel}")
+                    passport = db.get_document_passport(doc_id) or {}
+                    locked_fields = {str(x) for x in (passport.get("locked_fields") or [])}
+                    cur_topic = str(passport.get("topic") or cfg.default_topic)
+                    eff_topic = cur_topic
+                    if forced_topic and "topic" not in locked_fields:
+                        eff_topic = cfg.resolve_existing_topic(forced_topic)
+                    arch_root = cfg.archive_dir.resolve()
+                    arch_abs: Path | None = None
+                    arch_rel = str(passport.get("archive_path") or "")
+                    if arch_rel:
+                        cand = resolve_path(arch_rel, cfg.root_dir)
+                        try:
+                            if not cand.is_symlink():
+                                cand_res = cand.resolve()
+                                if cand_res.is_relative_to(arch_root):
+                                    arch_abs = cand_res
+                        except OSError:
+                            arch_abs = None
+
+                    final_arch: Path | None = arch_abs
+                    if final_arch is None or not final_arch.is_file():
+                        dest_dir = _safe_topic_folder(cfg.archive_dir, eff_topic, max_depth=cfg.folder_max_depth)
+                        target_name = str(passport.get("filename") or "").strip() or build_canonical_filename(
+                            file_path.name,
+                            eff_topic,
+                            doc_date=str(passport.get("doc_date") or "") or None,
+                            topic_mode=cfg.filename_topic_mode,
+                            max_rel_path_len=cfg.max_rel_path_len,
+                        )
+                        target_name = sanitize_windows_filename(target_name, max_len=130)
+                        cand_dest = dest_dir / target_name
+                        if cand_dest.exists():
+                            p_t = Path(target_name)
+                            cand_dest = dest_dir / f"{p_t.stem[:96]}_{doc_id[:8]}{p_t.suffix}"
+                        with mark_archive_write(cand_dest):
+                            _atomic_copy_to(staged_path, cand_dest)
+                        final_arch = cand_dest
+                    elif forced_topic and "topic" not in locked_fields and eff_topic != cur_topic:
+                        new_name = build_canonical_filename(
+                            str(passport.get("original_filename") or passport.get("filename") or file_path.name),
+                            eff_topic,
+                            doc_date=str(passport.get("doc_date") or "") or None,
+                            topic_mode=cfg.filename_topic_mode,
+                            max_rel_path_len=cfg.max_rel_path_len,
+                        )
+                        final_arch = move_to_topic_folder(
+                            final_arch,
+                            cfg.archive_dir,
+                            eff_topic,
+                            doc_id,
+                            target_name=new_name,
+                            max_depth=cfg.folder_max_depth,
+                        )
+
+                    if final_arch is not None:
+                        new_rel = to_portable_relpath(final_arch, cfg.root_dir)
+                        restored_filename = final_arch.name
+                        if (
+                            eff_topic != cur_topic
+                            or new_rel != arch_rel
+                            or final_arch.name != str(passport.get("filename") or "")
+                        ):
+                            db.update_document_analysis(
+                                doc_id=doc_id,
+                                topic=eff_topic,
+                                quality_tier=str(passport.get("quality_tier") or "raw:no_llm"),
+                                quality_warning=str(passport.get("quality_warning") or ""),
+                                actor=f"reingest:{eff_channel}",
+                                new_archive_path=new_rel,
+                                new_filename=final_arch.name,
+                                analysis_status=str(passport.get("analysis_status") or "raw"),
+                            )
+
+                    if move_from_inbox:
+                        try:
+                            src_res = file_path.resolve()
+                            if (
+                                (final_arch is None or src_res != final_arch.resolve())
+                                and (
+                                    _is_inside_any_inbox(file_path, cfg)
+                                    or src_res.is_relative_to(cfg.quarantine_dir.resolve())
+                                )
+                            ):
+                                file_path.unlink(missing_ok=True)
+                                _cleanup_source_after_move(file_path, cfg, db=db)
+                        except OSError:
+                            pass
+                    restored_from_trash = True
+                elif move_from_inbox and (
                     _is_inside_any_inbox(file_path, cfg)
                     or file_path.resolve().is_relative_to(cfg.archive_dir.resolve())
                     or file_path.resolve().is_relative_to(cfg.quarantine_dir.resolve())
@@ -1133,6 +1425,23 @@ def ingest_file(
                     with mark_archive_write(dup_dest):
                         shutil.move(str(file_path), str(dup_dest))
                     _cleanup_source_after_move(file_path, cfg, db=db)
+            if restored_from_trash:
+                _record_intake_ledger(
+                    cfg,
+                    db,
+                    channel=eff_channel,
+                    status="ingested",
+                    file_name=file_path.name,
+                    ext=ext,
+                    doc_id=doc_id,
+                    reason_code="restored_from_trash",
+                )
+                return {
+                    "status": "restored",
+                    "doc_id": doc_id,
+                    "filename": restored_filename,
+                    "restored_from_trash": True,
+                }
             _record_intake_ledger(cfg, db, channel=eff_channel, status="duplicate", file_name=file_path.name, ext=ext, doc_id=doc_id, reason_code="duplicate_sha256")
             return {"status": "duplicate", "doc_id": doc_id, "filename": file_path.name}
 
@@ -1144,7 +1453,7 @@ def ingest_file(
         t_parse = time.monotonic()
         try:
             with guard.large_file_gate(fsize, plan.large_file_mb, plan.large_file_concurrency):
-                parsed = parser.parse(file_path, password=password)
+                parsed = parser.parse(staged_path, password=password)
         except Exception as exc:
             parse_ms = round((time.monotonic() - t_parse) * 1000.0, 2)
             log_stage(cfg.logs_dir, "ingest", "parse", "error", doc_id=doc_id, ext=ext, duration_ms=parse_ms, details={"reason_code": type(exc).__name__})
@@ -1219,7 +1528,7 @@ def ingest_file(
             vlm_page_nums = [int(p["page_num"]) for p in parsed.pages if p.get("needs_vlm_ocr")]
             if vlm_page_nums:
                 images_by_page, blank_pages_map = render_pdf_pages_to_bytes(
-                    file_path,
+                    staged_path,
                     vlm_page_nums,
                     password=password or "",
                 )
@@ -1241,7 +1550,7 @@ def ingest_file(
 
         visual_hash = ""
         if ext in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}:
-            visual_hash = compute_image_dhash(file_path)
+            visual_hash = compute_image_dhash(staged_path)
         elif ext == ".pdf":
             if 1 in images_by_page:
                 try:
@@ -1260,7 +1569,7 @@ def ingest_file(
                     import pypdfium2 as pdfium
 
                     with _PDFIUM_LOCK:
-                        pdf_doc = pdfium.PdfDocument(str(file_path), password=password or None)
+                        pdf_doc = pdfium.PdfDocument(str(staged_path), password=password or None)
                         page = None
                         bitmap = None
                         try:
@@ -1442,7 +1751,7 @@ def ingest_file(
                     orig_safe_name = sanitize_windows_filename(orig_name, max_len=110)
                     orig_copy = orig_dest_dir / f"{doc_id[:8]}_{orig_safe_name}"
                     if not orig_copy.exists():
-                        _atomic_copy_to(file_path, orig_copy)
+                        _atomic_copy_to(staged_path, orig_copy)
                         created_orig = orig_copy
                     rel_original = to_portable_relpath(orig_copy, cfg.root_dir)
 
@@ -1466,7 +1775,7 @@ def ingest_file(
                 created_archive: Path | None = None
                 if archived_path.resolve() != file_path.resolve():
                     with mark_archive_write(archived_path):
-                        _atomic_copy_to(file_path, archived_path)
+                        _atomic_copy_to(staged_path, archived_path)
                     created_archive = archived_path
                 final_filename = archived_path.name
 
@@ -1539,6 +1848,24 @@ def ingest_file(
                 written_parsed: list[Path] = []
 
                 # Commit SQLite mutations and parsed cache writes together inside db.batch_write()
+                auto_display_title = ""
+                if cfg.is_module_enabled("smart_titles"):
+                    try:
+                        from .modules.smart_titles import generate_display_title
+
+                        auto_display_title = generate_display_title(
+                            filename=final_filename,
+                            original_filename=orig_name,
+                            doc_type=parsed.doc_type,
+                            topic=resolved_topic,
+                            summary=auto_summary,
+                            subject=parsed.subject,
+                            doc_date=doc_date,
+                            entities=parsed.entities,
+                        )
+                    except Exception:
+                        auto_display_title = ""
+
                 try:
                     with db.batch_write():
                         db.ensure_folder(resolved_topic, created_by="system")
@@ -1582,6 +1909,7 @@ def ingest_file(
                             prompt_injection_risk=parsed.prompt_injection_risk,
                             extraction_profile=extraction_profile,
                             searchable_pdf_applied=searchable_pdf_applied,
+                            display_title=auto_display_title,
                         )
                         add_pages_kwargs: dict[str, Any] = {
                             "doc_id": doc_id,
@@ -1824,21 +2152,23 @@ def ingest_file(
                                     break
                                 c_idx += 1
                         att_path.write_bytes(att_bytes)
-                        child_results.append(
-                            ingest_file(
-                                att_path,
-                                cfg,
-                                db,
-                                parser,
-                                embedder,
-                                move_from_inbox=True,
-                                parent_doc_id=doc_id,
-                                forced_topic=resolved_topic,
-                                defer_obsidian_export=True,
-                                channel="email_attachment",
-                                _recursion_depth=_recursion_depth + 1,
-                            )
+                        child_res = ingest_file(
+                            att_path,
+                            cfg,
+                            db,
+                            parser,
+                            embedder,
+                            move_from_inbox=True,
+                            parent_doc_id=doc_id,
+                            forced_topic=resolved_topic,
+                            defer_obsidian_export=True,
+                            channel="email_attachment",
+                            _recursion_depth=_recursion_depth + 1,
+                            _recursion_budget=budget,
                         )
+                        child_results.append(child_res)
+                        if child_res.get("reason") == "max_recursion_budget":
+                            break
 
         if not defer_obsidian_export and cfg.auto_export_obsidian:
             try:
@@ -1877,6 +2207,11 @@ def ingest_file(
             "near_duplicates": near_dups,
         }
     finally:
+        if stage_td is not None:
+            try:
+                stage_td.cleanup()
+            except Exception:
+                pass
         with _INFLIGHT_COND:
             if claimed_doc_id:
                 _INFLIGHT_DOC_IDS.discard(claimed_doc_id)
@@ -1928,6 +2263,44 @@ def retry_quarantine_file(
     if res.get("status") != "quarantined" and err_file.exists():
         err_file.unlink(missing_ok=True)
     return res
+
+
+def delete_quarantine_file(filename: str, cfg: HarnessConfig) -> dict[str, Any]:
+    """Safely remove a quarantined file (and its .error.txt sidecar) strictly inside data/quarantine/."""
+    raw = str(filename or "").strip()
+    if not raw or "/" in raw or "\\" in raw or raw in {".", ".."} or raw.startswith(".") or raw.endswith(".error.txt"):
+        return {"ok": False, "deleted": False, "error": "Invalid quarantine filename"}
+    q_dir = cfg.quarantine_dir.resolve()
+    q_dir.mkdir(parents=True, exist_ok=True)
+    cand = q_dir / raw
+    if cand.is_symlink():
+        return {"ok": False, "deleted": False, "error": "Symlinks are not allowed in quarantine"}
+    resolved = cand.resolve()
+    if not resolved.is_relative_to(q_dir) or resolved == q_dir:
+        return {"ok": False, "deleted": False, "error": "Path escapes quarantine directory"}
+    deleted = False
+    if resolved.is_file():
+        resolved.unlink(missing_ok=True)
+        deleted = True
+    err_sidecar = resolved.with_name(f"{resolved.name}.error.txt")
+    if err_sidecar.is_file() and not err_sidecar.is_symlink() and err_sidecar.resolve().is_relative_to(q_dir):
+        err_sidecar.unlink(missing_ok=True)
+    if deleted:
+        log_stage(cfg.logs_dir, "ingest", "quarantine_delete", "ok", ext=resolved.suffix.lower())
+    return {"ok": True, "deleted": deleted, "filename": raw}
+
+
+def clear_quarantine_files(cfg: HarnessConfig, *, empty_only: bool = False) -> dict[str, Any]:
+    """Remove quarantined files (all or only 0-byte empty files) safely inside data/quarantine/."""
+    deleted_files: list[str] = []
+    for item in list_quarantine_files(cfg):
+        if empty_only and int(item.get("size_bytes") or 0) > 0:
+            continue
+        fname = str(item.get("filename") or "")
+        res = delete_quarantine_file(fname, cfg)
+        if res.get("deleted"):
+            deleted_files.append(fname)
+    return {"ok": True, "deleted_count": len(deleted_files), "deleted_files": deleted_files}
 
 
 def build_pipeline(cfg: HarnessConfig | None = None) -> tuple[HarnessConfig, HarnessDB, DocumentParser, LocalEmbedder]:
@@ -2077,10 +2450,10 @@ def ingest_pending_inbox(cfg: HarnessConfig | None = None) -> list[dict[str, Any
                 forced_topic=topic_hint,
                 defer_obsidian_export=True,
             )
-            print(f"[ingest] {res.get('status')}: {item.name} -> {res.get('topic', '')}")
+            print(f"[ingest] {res.get('status')}: {_fmt_console_ref(item.name, c)} -> {_fmt_console_meta(str(res.get('topic', '')), c)}")
             return res
         except Exception as exc:
-            print(f"[ingest:error] {item.name}: {exc}")
+            print(f"[ingest:error] {_fmt_console_ref(item.name, c)}: {type(exc).__name__}")
             log_event(c.logs_dir, "ingest", "inbox_item_error", {"filename": item.name, "error": str(exc)}, level="WARNING")
             with _INGEST_THREAD_LOCK:
                 return _quarantine_file(item, c, db, _safe_exc_summary(exc), move_from_inbox=True)
@@ -2619,11 +2992,11 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
                     forced_topic=None,
                     defer_obsidian_export=True,
                 )
-                print(f"[watch:archive] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+                print(f"[watch:archive] {res.get('status')}: {_fmt_console_ref(p.name, cur_c)} -> {_fmt_console_meta(str(res.get('topic', '')), cur_c)}")
                 if res.get("status") in {"ingested", "zip_unpacked"}:
                     _schedule_obsidian_export()
             except Exception as exc:
-                print(f"[watch:archive:error] {p.name}: {exc}")
+                print(f"[watch:archive:error] {_fmt_console_ref(p.name, cur_c)}: {type(exc).__name__}")
                 log_event(cur_c.logs_dir, "watch", "archive_item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
             return
 
@@ -2642,11 +3015,11 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
                     defer_obsidian=True,
                 )
                 if res is not None:
-                    print(f"[watch:synced] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+                    print(f"[watch:synced] {res.get('status')}: {_fmt_console_ref(p.name, cur_c)} -> {_fmt_console_meta(str(res.get('topic', '')), cur_c)}")
                     if res.get("status") in {"ingested", "zip_unpacked"}:
                         _schedule_obsidian_export()
             except Exception as exc:
-                print(f"[watch:synced:error] {p.name}: {exc}")
+                print(f"[watch:synced:error] {_fmt_console_ref(p.name, cur_c)}: {type(exc).__name__}")
                 log_event(cur_c.logs_dir, "watch", "synced_item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
             return
 
@@ -2671,11 +3044,11 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
                 forced_topic=topic_hint,
                 defer_obsidian_export=True,
             )
-            print(f"[watch] {res.get('status')}: {p.name} -> {res.get('topic', '')}")
+            print(f"[watch] {res.get('status')}: {_fmt_console_ref(p.name, cur_c)} -> {_fmt_console_meta(str(res.get('topic', '')), cur_c)}")
             if res.get("status") in {"ingested", "zip_unpacked"}:
                 _schedule_obsidian_export()
         except Exception as exc:
-            print(f"[watch:error] {p.name}: {exc}")
+            print(f"[watch:error] {_fmt_console_ref(p.name, cur_c)}: {type(exc).__name__}")
             log_event(cur_c.logs_dir, "watch", "item_error", {"filename": p.name, "error": str(exc)}, level="WARNING")
             with _INGEST_THREAD_LOCK:
                 _quarantine_file(p, cur_c, cur_db, _safe_exc_summary(exc), move_from_inbox=True)
@@ -2910,7 +3283,7 @@ def watch_inbox(cfg: HarnessConfig | None = None, stop_event: threading.Event | 
     last_cfg_mtime_ns = _file_mtime_ns(c.config_path)
     last_cal_mtime_ns = _file_mtime_ns(_calibration_path(c))
     last_fallback_scan = time.monotonic()
-    print(f"[watch] Monitoring inboxes (workers={current_workers}, archive_watch={c.auto_watch_archive}): {', '.join(watched_inbox)}")
+    print(f"[watch] Monitoring inboxes (workers={current_workers}, archive_watch={c.auto_watch_archive}, dirs={len(watched_inbox)})")
     old_executors: list[ThreadPoolExecutor] = []
     try:
         interval = max(0.5, float(c.raw.get("server", {}).get("watch_interval_sec", 2)))

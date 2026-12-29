@@ -1,4 +1,4 @@
-config_version = 8
+config_version = 9
 
 [ui]
 language = "auto"
@@ -345,3 +345,18 @@ qr_upload_ttl_sec = 600
 
 [logging]
 strict_privacy_redaction = true
+
+[modules]
+smart_titles = true
+orphan_triage = true
+semantic_graph = true
+audio_local = true
+github_update_modal = true
+
+[audio]
+backend = "auto"
+model_size = "small"
+language = "auto"
+compute_type = "int8"
+max_duration_sec = 7200
+cache_dir = "models/whisper"

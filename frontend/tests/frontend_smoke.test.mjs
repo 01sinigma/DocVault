@@ -32,7 +32,7 @@ function walkTsFiles(dir) {
   return results.sort();
 }
 
-async function loadTsExport(filePath, exportName) {
+async function loadTsModule(filePath) {
   const source = fs.readFileSync(filePath, 'utf8');
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: {
@@ -41,7 +41,11 @@ async function loadTsExport(filePath, exportName) {
     },
   });
   const encoded = Buffer.from(outputText, 'utf8').toString('base64');
-  const mod = await import(`data:text/javascript;base64,${encoded}`);
+  return import(`data:text/javascript;base64,${encoded}`);
+}
+
+async function loadTsExport(filePath, exportName) {
+  const mod = await loadTsModule(filePath);
   const exported = mod[exportName];
   assert.ok(exported && typeof exported === 'object', `Expected export "${exportName}" in ${filePath}`);
   return exported;
@@ -223,5 +227,68 @@ describe('DocVault frontend smoke checks', () => {
         `Entry bundle ${chunk} is ${sizeBytes} bytes, exceeding ${MAX_ENTRY_BYTES} byte regression limit`,
       );
     }
+  });
+
+  it('verifies graphLabels formatting, anti-collision priority, and clampPaneValue helpers', async () => {
+    const graphLabels = await loadTsModule(path.join(SRC_DIR, 'utils', 'graphLabels.ts'));
+    assert.equal(graphLabels.extractFileExtBadge('Contract_2025_Rent.pdf'), 'PDF');
+    assert.equal(graphLabels.extractFileExtBadge('invoice.docx'), 'DOCX');
+    assert.equal(graphLabels.extractFileExtBadge('README'), '');
+
+    assert.equal(
+      graphLabels.formatGraphNodeLabel('2025_Rent__Contract_Signed.pdf', 'document', 30),
+      '2025 Rent Contract Signed',
+    );
+    assert.equal(
+      graphLabels.formatGraphNodeLabel('Very_Long_Document_Name_Exceeding_Limit.pdf', 'document', 18),
+      'Very Long Documen…',
+    );
+    assert.equal(graphLabels.formatGraphNodeLabel('ACME GmbH', 'entity', 30), 'ACME GmbH');
+
+    const visible = graphLabels.computeVisibleLabelIds(
+      [
+        { id: 'low', x: 100, y: 100, width: 80, height: 20, priority: 10 },
+        { id: 'high', x: 104, y: 102, width: 80, height: 20, priority: 90 },
+        { id: 'forced', x: 102, y: 101, width: 80, height: 20, priority: 1, alwaysShow: true },
+        { id: 'far', x: 400, y: 300, width: 80, height: 20, priority: 5 },
+      ],
+      6,
+    );
+    assert.equal(visible.has('forced'), true, 'alwaysShow label must remain visible');
+    assert.equal(visible.has('high'), false, 'overlapping lower-priority label after forced box must be hidden');
+    assert.equal(visible.has('low'), false, 'overlapping low-priority label must be hidden');
+    assert.equal(visible.has('far'), true, 'non-overlapping label must remain visible');
+
+    const visibleNoForced = graphLabels.computeVisibleLabelIds(
+      [
+        { id: 'a', x: 100, y: 100, width: 80, height: 20, priority: 10 },
+        { id: 'b', x: 110, y: 104, width: 80, height: 20, priority: 50 },
+      ],
+      6,
+    );
+    assert.deepEqual([...visibleNoForced], ['b']);
+
+    const paneSource = fs.readFileSync(path.join(SRC_DIR, 'hooks', 'usePaneSizes.ts'), 'utf8');
+    const stripped = paneSource.replace(/^import\s+.*?;$/m, '');
+    const { outputText } = ts.transpileModule(stripped, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    const paneHooks = await import(`data:text/javascript;base64,${Buffer.from(outputText, 'utf8').toString('base64')}`);
+    assert.equal(paneHooks.clampPaneValue(100, 200, 500), 200);
+    assert.equal(paneHooks.clampPaneValue(999, 200, 500), 500);
+    assert.equal(paneHooks.clampPaneValue(350, 200, 500), 350);
+    assert.equal(paneHooks.clampPaneValue(Number.NaN, 200, 500), 200);
+
+    const chunkRecovery = await loadTsModule(path.join(SRC_DIR, 'utils', 'chunkRecovery.ts'));
+    assert.equal(
+      chunkRecovery.isChunkLoadError(new TypeError('Failed to fetch dynamically imported module: http://127.0.0.1/a.js')),
+      true,
+    );
+    assert.equal(chunkRecovery.isChunkLoadError(new Error('Loading chunk 123 failed')), true);
+    assert.equal(chunkRecovery.isChunkLoadError({ name: 'ChunkLoadError', message: 'boom' }), true);
+    assert.equal(chunkRecovery.isChunkLoadError(new Error('Regular runtime bug')), false);
   });
 });

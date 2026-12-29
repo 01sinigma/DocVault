@@ -16,6 +16,8 @@ from .vault_ipc import register_ipc_event_listener
 
 
 _EventItem = tuple[str, dict[str, Any], str]
+_EOF_EVENT = "__eof__"
+_TERMINAL_STATE_KINDS = frozenset({"system_restarting", "system_shutting_down"})
 
 
 def _enqueue_drop_oldest(queue: asyncio.Queue[_EventItem], item: _EventItem) -> None:
@@ -38,6 +40,25 @@ class EventBus:
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[_EventItem]]] = []
         self._max_queue_size = max(1, int(max_queue_size))
         self._keepalive_sec = float(keepalive_sec)
+        self._closing = threading.Event()
+
+    def reset(self) -> None:
+        self._closing.clear()
+
+    def close_all(self) -> None:
+        """Signal all active SSE subscribers to wake up and terminate cleanly."""
+        self._closing.set()
+        eof_item: _EventItem = (_EOF_EVENT, {}, "")
+        with self._lock:
+            self._prune_closed_locked()
+            subs = list(self._subscribers)
+        for loop, queue in subs:
+            if loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(_enqueue_drop_oldest, queue, eof_item)
+            except RuntimeError:
+                pass
 
     def _prune_closed_locked(self) -> None:
         self._subscribers = [(lp, q) for lp, q in self._subscribers if not lp.is_closed()]
@@ -54,19 +75,31 @@ class EventBus:
         self,
         event_filter: Callable[[str, dict[str, Any]], bool] | None = None,
     ) -> AsyncIterator[str]:
+        if self._closing.is_set():
+            return
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[_EventItem] = asyncio.Queue(maxsize=self._max_queue_size)
         sub = (loop, queue)
         with self._lock:
             self._subscribers.append(sub)
         try:
-            while True:
+            while not self._closing.is_set():
                 try:
                     event_type, data, frame = await asyncio.wait_for(queue.get(), timeout=self._keepalive_sec)
+                    if event_type == _EOF_EVENT:
+                        break
                     if event_filter is not None and not event_filter(event_type, data):
                         continue
                     yield frame
+                    if (
+                        event_type == "state_changed"
+                        and isinstance(data, dict)
+                        and data.get("kind") in _TERMINAL_STATE_KINDS
+                    ):
+                        break
                 except asyncio.TimeoutError:
+                    if self._closing.is_set():
+                        break
                     yield ": ping\n\n"
         finally:
             with self._lock:

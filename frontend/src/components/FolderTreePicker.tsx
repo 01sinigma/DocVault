@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Pencil, Search, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, Pencil, Search, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { FolderNode } from '../types';
 
@@ -11,6 +11,7 @@ interface Props {
   showAllOption?: boolean;
   onCreateFolder?: (parentPath: string) => void;
   onRenameFolder?: (path: string) => void;
+  onDeleteFolder?: (node: FolderNode) => void;
 }
 
 function normalizeNodePath(raw: string): string {
@@ -25,6 +26,7 @@ export function FolderTreePicker({
   showAllOption = true,
   onCreateFolder,
   onRenameFolder,
+  onDeleteFolder,
 }: Props) {
   const { t, topicLabel } = useI18n();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -273,11 +275,12 @@ export function FolderTreePicker({
                 <button
                   type="button"
                   title={t('createSubfolderInTitle', { path: fullDisplay })}
+                  aria-label={t('createSubfolderInTitle', { path: fullDisplay })}
                   onClick={(e) => {
                     e.stopPropagation();
                     onCreateFolder(node.path);
                   }}
-                  className="hidden rounded p-1 hover:bg-black/10 group-focus-within:inline-flex group-hover:inline-flex"
+                  className={`${isSel ? 'inline-flex' : 'hidden group-focus-within:inline-flex group-hover:inline-flex dv-touch-reveal'} rounded p-1 hover:bg-black/10`}
                 >
                   <FolderPlus className="h-3 w-3" />
                 </button>
@@ -286,13 +289,29 @@ export function FolderTreePicker({
                 <button
                   type="button"
                   title={t('renameFolderTitle', { path: fullDisplay })}
+                  aria-label={t('renameFolderTitle', { path: fullDisplay })}
                   onClick={(e) => {
                     e.stopPropagation();
                     onRenameFolder(node.path);
                   }}
-                  className="hidden rounded p-1 hover:bg-black/10 group-focus-within:inline-flex group-hover:inline-flex"
+                  className={`${isSel ? 'inline-flex' : 'hidden group-focus-within:inline-flex group-hover:inline-flex dv-touch-reveal'} rounded p-1 hover:bg-black/10`}
                 >
                   <Pencil className="h-3 w-3" />
+                </button>
+              )}
+              {onDeleteFolder && (
+                <button
+                  type="button"
+                  title={t('deleteFolderTitle', { path: fullDisplay })}
+                  aria-label={t('deleteFolderTitle', { path: fullDisplay })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteFolder(node);
+                  }}
+                  className={`${isSel ? 'inline-flex' : 'hidden group-focus-within:inline-flex group-hover:inline-flex dv-touch-reveal'} rounded p-1 dv-hover`}
+                  style={{ color: 'var(--danger)' }}
+                >
+                  <Trash2 className="h-3 w-3" />
                 </button>
               )}
 

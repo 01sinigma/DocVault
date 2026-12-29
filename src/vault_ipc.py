@@ -10,6 +10,7 @@ import secrets
 import socket
 import stat
 import struct
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -35,6 +36,45 @@ def _ipc_dir(cfg: Any) -> Path:
     return Path(cfg.db_path).parent / ".ipc"
 
 
+def _restrict_windows_acl(path: Path, *, is_dir: bool = False) -> None:
+    """Best-effort NTFS ACL hardening on Windows so other local OS users cannot read IPC tokens."""
+    if os.name != "nt":
+        return
+    try:
+        user = os.environ.get("USERNAME", "").strip()
+        domain = os.environ.get("USERDOMAIN", "").strip()
+        principal = f"{domain}\\{user}" if (domain and user) else user
+        if not principal:
+            proc_w = subprocess.run(
+                ["whoami"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            principal = (proc_w.stdout or "").strip()
+        if not principal:
+            return
+        perm = "(OI)(CI)F" if is_dir else "F"
+        subprocess.run(
+            [
+                "icacls",
+                str(path),
+                "/inheritance:r",
+                "/grant:r",
+                f"{principal}:{perm}",
+                f"*S-1-5-32-544:{perm}",
+            ],
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return
+
+
 def _ensure_private_dir(path: Path) -> None:
     if os.name == "nt":
         if path.is_symlink():
@@ -42,6 +82,7 @@ def _ensure_private_dir(path: Path) -> None:
         if path.exists() and not path.is_dir():
             raise PermissionError(f"IPC path is not a directory: {path}")
         path.mkdir(parents=True, exist_ok=True)
+        _restrict_windows_acl(path, is_dir=True)
         return
     if path.is_symlink():
         raise PermissionError(f"IPC directory must not be a symlink: {path}")
@@ -303,11 +344,13 @@ class VaultCoordinatorServer:
 
             token = secrets.token_hex(32)
             _atomic_write_bytes(self._token_path, token.encode("utf-8"), mode=0o600)
+            _restrict_windows_acl(self._token_path, is_dir=False)
             _atomic_write_bytes(
                 self._info_path,
                 json.dumps(info, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                 mode=0o600,
             )
+            _restrict_windows_acl(self._info_path, is_dir=False)
             _atomic_write_bytes(self._pid_path, str(os.getpid()).encode("utf-8"), mode=0o600)
         except Exception:
             if sock is not None:
@@ -345,10 +388,15 @@ class VaultCoordinatorServer:
             key, src = resolve_master_key_with_source(self.cfg, allow_ipc=False)
             return {"ok": bool(key), "key": key, "source": src}
         if cmd == "set_session_key":
+            from .crypto_vault import verify_vault_passphrase
+
             key = str(req.get("key") or "")
-            if key:
-                set_session_master_key(self.cfg, key)
-            return {"ok": bool(key)}
+            if not key:
+                return {"ok": False, "error": "empty_key"}
+            if getattr(self.cfg, "encrypt_vault", False) and not verify_vault_passphrase(self.cfg, key):
+                return {"ok": False, "error": "invalid_passphrase"}
+            set_session_master_key(self.cfg, key)
+            return {"ok": True}
         if cmd == "clear_session_key":
             manual_lock = bool(req.get("manual_lock", False))
             clear_session_master_key(self.cfg, manual_lock=manual_lock)

@@ -11,6 +11,7 @@ from typing import Any
 
 from .evidence import build_compact_evidence
 from .logging_utils import log_stage
+from .parser import extract_currency_code
 from .security_guard import scan_prompt_injection
 
 ALL_LINT_CHECKS: tuple[str, ...] = (
@@ -31,6 +32,12 @@ _INVOICE_MARKERS = ("invoice", "receipt", "rechnung", "счет", "счёт", "f
 _ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _DMY_DATE_RE = re.compile(r"\b(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})\b")
 _NUM_RE = re.compile(r"-?\d[\d.,\s\u00a0]*")
+_LABELED_EXPIRY_RE = re.compile(
+    r"(?i)(?<!\w)(?:действует\s+до|срок\s+действия\s+до|valid\s+until|expires\s+on|expiry\s+date|expiration\s+date|gültig\s+bis|vertragsende|laufzeit\s+bis)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[./\-]\d{1,2}[./\-]\d{4})"
+)
+_LABELED_DUE_RE = re.compile(
+    r"(?i)(?<!\w)(?:срок\s+оплаты|оплатить\s+до|due\s+date|payment\s+due|payable\s+by|zahlbar\s+bis|fällig\s+am|zahlungsziel|échéance|vencimiento)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[./\-]\d{1,2}[./\-]\d{4})"
+)
 
 
 def _compute_source_hash(docs: list[dict[str, Any]]) -> str:
@@ -103,7 +110,7 @@ def _get_dossier_safe(db: Any, entity_key: str) -> dict[str, Any] | None:
                 """
                 SELECT id, title, topic, content, doc_id, kind, entity_key, source_doc_ids_json, source_hash, updated_at
                 FROM notebooks
-                WHERE kind = 'dossier' AND LOWER(entity_key) = LOWER(?)
+                WHERE kind = 'dossier' AND u_lower(entity_key) = u_lower(?)
                 ORDER BY updated_at DESC
                 LIMIT 1
                 """,
@@ -146,19 +153,19 @@ def _fetch_docs_for_dossier(db: Any, entity_key: str, doc_ids: list[str] | None)
             WHERE COALESCE(d.deleted_at, '') = ''
               AND COALESCE(d.is_active, 1) = 1
               AND (
-                    LOWER(COALESCE(d.sender, '')) LIKE ?
-                 OR LOWER(COALESCE(d.recipient, '')) LIKE ?
-                 OR LOWER(COALESCE(d.subject, '')) LIKE ?
+                    u_lower(COALESCE(d.sender, '')) LIKE ?
+                 OR u_lower(COALESCE(d.recipient, '')) LIKE ?
+                 OR u_lower(COALESCE(d.subject, '')) LIKE ?
                  OR EXISTS (
                         SELECT 1 FROM document_tags t
                         WHERE t.doc_id = d.doc_id
                           AND COALESCE(t.status, 'auto') != 'rejected'
-                          AND (LOWER(COALESCE(t.normalized_value, '')) LIKE ? OR LOWER(COALESCE(t.value, '')) LIKE ?)
+                          AND (u_lower(COALESCE(t.normalized_value, '')) LIKE ? OR u_lower(COALESCE(t.value, '')) LIKE ?)
                     )
                  OR EXISTS (
                         SELECT 1 FROM entities e
                         WHERE e.doc_id = d.doc_id
-                          AND (LOWER(COALESCE(e.normalized_value, '')) LIKE ? OR LOWER(COALESCE(e.value, '')) LIKE ?)
+                          AND (u_lower(COALESCE(e.normalized_value, '')) LIKE ? OR u_lower(COALESCE(e.value, '')) LIKE ?)
                     )
               )
             """,
@@ -211,7 +218,7 @@ def compile_dossier_context(
     evidence_refs: list[dict[str, Any]] = []
     totals_lines: list[str] = []
     conflict_lines: list[str] = []
-    money_by_ref: dict[str, set[float]] = defaultdict(set)
+    money_by_ref: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
 
     for d in docs:
         did = str(d["doc_id"])
@@ -239,13 +246,20 @@ def compile_dossier_context(
         doc_money = [
             t for t in d_tags if str(t.get("tag_type") or "") == "money" and str(t.get("value") or "").strip()
         ]
+        doc_max_by_curr: dict[str, float] = {}
+        for mt in doc_money:
+            val_s = str(mt.get("value") or "").strip()
+            amt = _parse_amount(str(mt.get("normalized_value") or val_s))
+            if amt is not None:
+                curr = extract_currency_code(val_s)
+                if curr not in doc_max_by_curr or amt > doc_max_by_curr[curr]:
+                    doc_max_by_curr[curr] = amt
         for mt in doc_money[:3]:
             val_s = str(mt.get("value") or "").strip()
             totals_lines.append(f"- Money `{val_s}` — `{label}` ([ev]({ev['u']}))")
-            amt = _parse_amount(str(mt.get("normalized_value") or val_s))
-            if amt is not None:
-                for rf in doc_refs:
-                    money_by_ref[rf].add(amt)
+        for rf in sorted(set(doc_refs)):
+            for curr, max_amt in doc_max_by_curr.items():
+                money_by_ref[(rf, curr)][did] = max_amt
         for rf in sorted(set(doc_refs))[:3]:
             totals_lines.append(f"- Ref `{rf}` — `{label}` ([ev]({ev['u']}))")
         if str(d.get("prompt_injection_risk") or "").lower() in {"medium", "high"}:
@@ -255,9 +269,11 @@ def compile_dossier_context(
         if str(d.get("superseded_by") or ""):
             conflict_lines.append(f"- Superseded by `{d['superseded_by']}`: `{label}` ([ev]({ev['u']}))")
 
-    for rf, amounts in sorted(money_by_ref.items()):
-        if len(amounts) > 1:
-            conflict_lines.append(f"- Differing amounts for ref `{rf}`: {sorted(amounts)}")
+    for (rf, curr), doc_amts in sorted(money_by_ref.items()):
+        uniq_amts = sorted(set(doc_amts.values()))
+        if len(uniq_amts) > 1:
+            curr_sfx = f" ({curr})" if curr else ""
+            conflict_lines.append(f"- Differing amounts for ref `{rf}`{curr_sfx}: {uniq_amts}")
 
     md_lines = [
         f"# {eff_title}",
@@ -366,7 +382,9 @@ def lint_archive(
             """
             SELECT doc_id, filename, original_filename, topic, doc_type, doc_date, superseded_by,
                    is_active, deleted_at, analysis_status, extraction_profile, prompt_injection_risk,
-                   archive_path, updated_at
+                   archive_path, updated_at,
+                   COALESCE(is_standalone, 0) AS is_standalone,
+                   COALESCE(summary, '') AS summary
             FROM documents
             WHERE COALESCE(deleted_at, '') = ''
               AND COALESCE(is_active, 1) = 1
@@ -391,18 +409,33 @@ def lint_archive(
             for r in t_rows:
                 tags_by_doc[str(r["doc_id"])].append(dict(r))
 
-        # 1. contradicting_amounts
+        page1_text_cache: dict[str, str] = {}
+
+        def _get_page1_text(did: str) -> str:
+            if did not in page1_text_cache:
+                pr = conn.execute(
+                    "SELECT text FROM pages WHERE doc_id = ? AND page_num = 1 LIMIT 1",
+                    (did,),
+                ).fetchone()
+                page1_text_cache[did] = str(pr["text"] or "") if pr else ""
+            return page1_text_cache[did]
+
+        # 1. contradicting_amounts (currency- and total-aware)
         if "contradicting_amounts" in active_checks:
-            primary_money: dict[str, tuple[float, str, int]] = {}
+            money_by_doc_curr: dict[str, dict[str, tuple[float, str, int]]] = defaultdict(dict)
             ref_groups: dict[str, set[str]] = defaultdict(set)
             for did, tags in tags_by_doc.items():
                 for t in tags:
                     tt = str(t.get("tag_type") or "")
-                    val = str(t.get("normalized_value") or t.get("value") or "").strip()
-                    if tt == "money" and did not in primary_money:
+                    raw_val = str(t.get("value") or "").strip()
+                    val = str(t.get("normalized_value") or raw_val).strip()
+                    if tt == "money":
                         amt = _parse_amount(val)
                         if amt is not None:
-                            primary_money[did] = (amt, str(t.get("value") or val), int(t.get("page_num") or 1))
+                            curr = extract_currency_code(raw_val)
+                            prev = money_by_doc_curr[did].get(curr)
+                            if prev is None or amt > prev[0]:
+                                money_by_doc_curr[did][curr] = (amt, raw_val or val, int(t.get("page_num") or 1))
                     elif tt in {"doc_number", "invoice_no", "contract_no"} and len(val) >= 4:
                         ref_groups[val.upper()].add(did)
 
@@ -433,18 +466,31 @@ def lint_archive(
                 if pair in checked_pairs:
                     continue
                 checked_pairs.add(pair)
-                m1 = primary_money.get(pair[0])
-                m2 = primary_money.get(pair[1])
-                if m1 and m2 and abs(m1[0] - m2[0]) > 0.01:
-                    _add_finding(
-                        "contradicting_amounts",
-                        "warning",
-                        f"Conflicting amounts for ref {reason}: {m1[1]} vs {m2[1]}",
-                        doc_id=pair[0],
-                        page_num=m1[2],
-                        related_doc_id=pair[1],
-                        shared_ref=reason,
-                    )
+                map1 = money_by_doc_curr.get(pair[0]) or {}
+                map2 = money_by_doc_curr.get(pair[1]) or {}
+                if not map1 or not map2:
+                    continue
+                shared_currs = sorted(set(map1.keys()) & set(map2.keys()))
+                comp_pairs: list[tuple[tuple[float, str, int], tuple[float, str, int]]] = [
+                    (map1[c], map2[c]) for c in shared_currs
+                ]
+                if not comp_pairs and len(map1) == 1 and len(map2) == 1:
+                    c1 = next(iter(map1.keys()))
+                    c2 = next(iter(map2.keys()))
+                    if not c1 or not c2:
+                        comp_pairs.append((map1[c1], map2[c2]))
+                for m1, m2 in comp_pairs:
+                    if abs(m1[0] - m2[0]) > 0.01:
+                        _add_finding(
+                            "contradicting_amounts",
+                            "warning",
+                            f"Conflicting amounts for ref {reason}: {m1[1]} vs {m2[1]}",
+                            doc_id=pair[0],
+                            page_num=m1[2],
+                            related_doc_id=pair[1],
+                            shared_ref=reason,
+                        )
+                        break
 
         # 2. expired_active_contracts
         if "expired_active_contracts" in active_checks:
@@ -453,6 +499,7 @@ def lint_archive(
                     continue
                 if not _doc_matches_markers(doc, "contract_agreement", _CONTRACT_MARKERS):
                     continue
+                found_expiry = False
                 for t in tags_by_doc.get(did, []):
                     if str(t.get("tag_type") or "") not in _EXPIRY_TAG_TYPES:
                         continue
@@ -466,7 +513,22 @@ def lint_archive(
                             page_num=int(t.get("page_num") or 1),
                             expiry_date=iso,
                         )
+                        found_expiry = True
                         break
+                if not found_expiry:
+                    blob = f"{doc.get('summary') or ''}\n{_get_page1_text(did)}"
+                    m_exp = _LABELED_EXPIRY_RE.search(blob)
+                    if m_exp:
+                        iso = _parse_iso_date(m_exp.group(1))
+                        if iso and iso < today_iso:
+                            _add_finding(
+                                "expired_active_contracts",
+                                "warning",
+                                f"Active contract expired on {iso} ({doc.get('filename', did)})",
+                                doc_id=did,
+                                page_num=1,
+                                expiry_date=iso,
+                            )
 
         # 3. overdue_invoices
         if "overdue_invoices" in active_checks:
@@ -497,6 +559,7 @@ def lint_archive(
                             break
                 if is_paid:
                     continue
+                found_due = False
                 for t in d_tags:
                     if str(t.get("tag_type") or "") not in _DUE_TAG_TYPES:
                         continue
@@ -510,7 +573,22 @@ def lint_archive(
                             page_num=int(t.get("page_num") or 1),
                             due_date=iso,
                         )
+                        found_due = True
                         break
+                if not found_due:
+                    blob = f"{doc.get('summary') or ''}\n{_get_page1_text(did)}"
+                    m_due = _LABELED_DUE_RE.search(blob)
+                    if m_due:
+                        iso = _parse_iso_date(m_due.group(1))
+                        if iso and iso < today_iso:
+                            _add_finding(
+                                "overdue_invoices",
+                                "warning",
+                                f"Invoice due date {iso} has passed without paid marker",
+                                doc_id=did,
+                                page_num=1,
+                                due_date=iso,
+                            )
 
         # 4. orphan_documents
         if "orphan_documents" in active_checks:
@@ -527,6 +605,8 @@ def lint_archive(
                 linked_ids.add(str(r["target_doc_id"]))
             for did, doc in sorted(active_docs.items()):
                 if str(doc.get("analysis_status") or "") != "verified_agent":
+                    continue
+                if int(doc.get("is_standalone") or 0) == 1:
                     continue
                 arch_low = str(doc.get("archive_path") or "").casefold()
                 topic_low = str(doc.get("topic") or "").casefold()

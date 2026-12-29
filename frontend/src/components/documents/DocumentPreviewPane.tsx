@@ -29,17 +29,22 @@ import {
   Table2,
   Tag,
   Trash2,
+  Unlock,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { apiDownloadFile, apiGet, apiPost, getActiveLocaleHeader } from '../../api';
+import { usePersistedPaneSize } from '../../hooks/usePaneSizes';
 import { useI18n } from '../../i18n';
-import type { CompareOcrResult, DocDetail, DocInnerTab, StatusInfo, TagDefinition } from '../../types';
+import type { CompareOcrResult, DocDetail, DocInnerTab, NotifyFn, StatusInfo, TagDefinition } from '../../types';
 import { parseBbox, type BBox } from '../../utils/bbox';
 import { formatBytes, readSessionTokenCookie } from '../../utils/upload';
+import { Modal } from '../Modal';
+import { ResizableHandle } from '../ResizableHandle';
 import { ReviewStatusBadge } from '../ReviewStatusBadge';
 import { SafeMarkdown } from '../SafeMarkdown';
+import { AUDIO_EXT_SET, AudioPlayerPane } from '../modules/AudioPlayerPane';
 
 export type DetailSubTab = DocInnerTab | 'preview';
 
@@ -67,10 +72,18 @@ interface ProtectedPageImageProps {
   alt: string;
   className?: string;
   highlightBbox?: BBox | null;
+  onClearHighlight?: () => void;
   onUnavailable?: () => void;
 }
 
-function ProtectedPageImage({ src, alt, className = '', highlightBbox = null, onUnavailable }: ProtectedPageImageProps) {
+function ProtectedPageImage({
+  src,
+  alt,
+  className = '',
+  highlightBbox = null,
+  onClearHighlight,
+  onUnavailable,
+}: ProtectedPageImageProps) {
   const { t } = useI18n();
   const [objectUrl, setObjectUrl] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
@@ -155,7 +168,6 @@ function ProtectedPageImage({ src, alt, className = '', highlightBbox = null, on
       />
       {highlightBbox && (
         <div
-          aria-hidden="true"
           className="pointer-events-none absolute rounded-sm border-2"
           style={{
             left: `${highlightBbox[0] * 100}%`,
@@ -165,7 +177,23 @@ function ProtectedPageImage({ src, alt, className = '', highlightBbox = null, on
             borderColor: 'var(--accent)',
             background: 'rgba(37, 99, 235, 0.18)',
           }}
-        />
+        >
+          {onClearHighlight && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onClearHighlight();
+              }}
+              aria-label={t('clearHighlightAria')}
+              title={t('clearHighlightAria')}
+              className="pointer-events-auto absolute -top-2.5 -right-2.5 flex h-5 w-5 items-center justify-center rounded-full border shadow-sm"
+              style={{ borderColor: 'var(--accent)', background: 'var(--surface)', color: 'var(--accent)' }}
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -185,17 +213,20 @@ interface Props {
   onBackToList?: () => void;
   onChangeInnerTab: (tab: DetailSubTab) => void;
   onSelectDoc: (docId: string, page?: number, bbox?: BBox | null) => void;
+  onShowInGraph?: (docId: string) => void;
   onOpenNative: (docId: string, prefer?: 'archive' | 'original') => Promise<void>;
   onReveal: (docId: string, prefer?: 'archive' | 'original') => Promise<void>;
   onOpenMoveModal: (detail: DocDetail) => void;
   onMarkVerified: (docId: string) => Promise<void>;
   onRequestRecheck: (docId: string) => Promise<void>;
+  onUnlockFields?: (docId: string, fields?: string[]) => Promise<void>;
+  onCompareDoc?: (docId: string) => void;
   onRequestDelete: (docId: string) => void;
   onSavePageOcr: (docId: string, pageNum: number, markdownText: string, clearVlmFlag: boolean) => Promise<boolean>;
   onReloadDetail: (docId: string) => Promise<void>;
   onRefreshArchive?: () => Promise<void>;
   onEnsureMarkdownLoaded: (docId: string) => void;
-  notify: (msg: string, kind?: 'info' | 'ok' | 'err') => void;
+  notify: NotifyFn;
 }
 
 export function DocumentPreviewPane({
@@ -212,11 +243,14 @@ export function DocumentPreviewPane({
   onBackToList,
   onChangeInnerTab,
   onSelectDoc,
+  onShowInGraph,
   onOpenNative,
   onReveal,
   onOpenMoveModal,
   onMarkVerified,
   onRequestRecheck,
+  onUnlockFields,
+  onCompareDoc,
   onRequestDelete,
   onSavePageOcr,
   onReloadDetail,
@@ -229,11 +263,31 @@ export function DocumentPreviewPane({
   const [newTagType, setNewTagType] = useState('doc_number');
   const [newTagVal, setNewTagVal] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [locksOpen, setLocksOpen] = useState(false);
+  const [unlockBusy, setUnlockBusy] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
+  const [recheckBusy, setRecheckBusy] = useState(false);
+  const [supersedeBusy, setSupersedeBusy] = useState(false);
+  const [tagActionBusy, setTagActionBusy] = useState(false);
+  const [relActionBusy, setRelActionBusy] = useState<number | null>(null);
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [splitMode, setSplitMode] = useState<'blank' | 'ranges'>('blank');
+  const [splitRangesText, setSplitRangesText] = useState('');
+  const [splitRangesErr, setSplitRangesErr] = useState('');
 
   const [previewPageNum, setPreviewPageNum] = useState(1);
-  const [previewZoomed, setPreviewZoomed] = useState(false);
+  const [previewZoom, setPreviewZoom] = useState<number>(0); // 0 = Fit, 0.5..3.0 = zoom factor
+  const [previewDragging, setPreviewDragging] = useState(false);
+  const [isXlDesktop, setIsXlDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true,
+  );
+  const previewSplit = usePersistedPaneSize('preview_split_pct', 50, 28, 72);
   const [previewRenderUnavailable, setPreviewRenderUnavailable] = useState(false);
+  const previewScrollRef = useRef<HTMLDivElement>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+  const panStartRef = useRef<{ x: number; y: number; scrollLeft: number; scrollTop: number; moved: boolean } | null>(null);
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const [bboxHighlight, setBboxHighlight] = useState<{ page: number; bbox: BBox } | null>(() =>
     focusBbox ? { page: Math.max(1, focusPageNum || 1), bbox: focusBbox } : null,
   );
@@ -251,10 +305,12 @@ export function DocumentPreviewPane({
 
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const menuRef = useRef<HTMLDivElement>(null);
+  const locksRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setPageSearchQ('');
     setMenuOpen(false);
+    setLocksOpen(false);
     setEditingOcrPage(null);
     setOcrDraft('');
     setOcrDirty(false);
@@ -278,8 +334,16 @@ export function DocumentPreviewPane({
   }, [previewPageNum]);
 
   useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1280px)');
+    const onChange = () => setIsXlDesktop(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
     if (!menuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (!menuRef.current?.contains(e.target as Node | null)) {
         setMenuOpen(false);
       }
@@ -287,13 +351,68 @@ export function DocumentPreviewPane({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMenuOpen(false);
     };
-    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKey);
     };
   }, [menuOpen]);
+
+  useEffect(() => {
+    if (!locksOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!locksRef.current?.contains(e.target as Node | null)) {
+        setLocksOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLocksOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [locksOpen]);
+
+  const totalPages = Math.max(1, detail?.pages?.length || detail?.page_count || 1);
+  const clampedPreviewPage = Math.min(totalPages, Math.max(1, previewPageNum));
+
+  // Keyboard shortcuts when Preview tab is active
+  useEffect(() => {
+    if (innerTab !== 'preview' || !detail) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const el = document.activeElement as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) {
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setPreviewRenderUnavailable(false);
+        setPreviewPageNum((p) => Math.max(1, p - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setPreviewRenderUnavailable(false);
+        setPreviewPageNum((p) => Math.min(totalPages, p + 1));
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setPreviewZoom((z) => Math.min(3, Math.round(((z === 0 ? 1 : z) + 0.25) * 100) / 100));
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setPreviewZoom((z) => {
+          const next = Math.round(((z === 0 ? 1 : z) - 0.25) * 100) / 100;
+          return next <= 0.5 ? 0.5 : next;
+        });
+      } else if (e.key === '0') {
+        e.preventDefault();
+        setPreviewZoom(0);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [innerTab, detail, totalPages]);
 
   useEffect(() => {
     if (!detail || focusPageNum <= 1 || innerTab !== 'markdown') return;
@@ -378,21 +497,61 @@ export function DocumentPreviewPane({
     }
   }
 
-  async function handleSplitPdf() {
+  function parseSplitRanges(raw: string, maxPages: number): Array<[number, number]> | null {
+    const parts = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return null;
+    const out: Array<[number, number]> = [];
+    for (const part of parts) {
+      const m = part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+      if (!m) return null;
+      const start = Number(m[1]);
+      const end = m[2] ? Number(m[2]) : start;
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > maxPages) {
+        return null;
+      }
+      out.push([start, end]);
+    }
+    return out;
+  }
+
+  async function handleSplitPdfSubmit(e: React.FormEvent) {
+    e.preventDefault();
     if (!detail || scanOpBusy) return;
+    let payload: { auto_blank_split: boolean; ranges?: Array<[number, number]> };
+    if (splitMode === 'ranges') {
+      const parsed = parseSplitRanges(splitRangesText, totalPages);
+      if (!parsed) {
+        setSplitRangesErr(t('splitPdfRangesInvalid', { total: totalPages }));
+        return;
+      }
+      payload = { auto_blank_split: false, ranges: parsed };
+    } else {
+      payload = { auto_blank_split: true };
+    }
+    setSplitRangesErr('');
     setScanOpBusy('split');
     try {
       const res = await apiPost<{
         ok?: boolean;
+        parts_count?: number;
+        results?: unknown[];
         created_doc_ids?: string[];
         parts?: unknown[];
         count?: number;
         split_count?: number;
-      }>(`/api/documents/${encodeURIComponent(detail.doc_id)}/split`, {
-        auto_blank_split: true,
-      });
+      }>(`/api/documents/${encodeURIComponent(detail.doc_id)}/split`, payload);
       const count =
-        res.created_doc_ids?.length ?? res.parts?.length ?? res.split_count ?? res.count ?? 0;
+        res.parts_count ??
+        res.results?.length ??
+        res.created_doc_ids?.length ??
+        res.parts?.length ??
+        res.split_count ??
+        res.count ??
+        0;
+      setSplitModalOpen(false);
       notify(count > 0 ? t('splitPdfOk', { count }) : t('splitPdfNoBlank'), count > 0 ? 'ok' : 'info');
       await onReloadDetail(detail.doc_id);
       if (onRefreshArchive) await onRefreshArchive();
@@ -400,6 +559,23 @@ export function DocumentPreviewPane({
       notify(err instanceof Error ? err.message : String(err), 'err');
     } finally {
       setScanOpBusy(null);
+    }
+  }
+
+  async function handleClearSuperseded() {
+    if (!detail || supersedeBusy) return;
+    setSupersedeBusy(true);
+    try {
+      await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/supersede`, {
+        clear: true,
+      });
+      notify(t('supersededClearedOk'), 'ok');
+      await onReloadDetail(detail.doc_id);
+      if (onRefreshArchive) await onRefreshArchive();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      setSupersedeBusy(false);
     }
   }
 
@@ -509,10 +685,16 @@ export function DocumentPreviewPane({
     return cleaned.length > 560 ? `${cleaned.slice(0, 560)}…` : cleaned;
   }, [detail]);
 
-  const totalPages = Math.max(1, detail?.pages?.length || detail?.page_count || 1);
-  const clampedPreviewPage = Math.min(totalPages, Math.max(1, previewPageNum));
   const activePreviewPageObj = (detail?.pages || []).find((p) => p.page_num === clampedPreviewPage);
   const docExt = detail ? getFileExt(detail.archive_path || detail.filename) : '';
+  const isAudioDoc = Boolean(detail && AUDIO_EXT_SET.has(docExt));
+  const audioEnabled = status?.modules?.audio_local !== false;
+  const displayTitleClean = (detail?.display_title || '').trim();
+  useEffect(() => {
+    if (isAudioDoc && audioEnabled && innerTab === 'preview' && detail && !markdownLoaded && !loadingMarkdown) {
+      onEnsureMarkdownLoaded(detail.doc_id);
+    }
+  }, [isAudioDoc, audioEnabled, innerTab, detail, markdownLoaded, loadingMarkdown, onEnsureMarkdownLoaded]);
   const canRenderPage = Boolean(
     detail && (activePreviewPageObj?.screenshot_url || RENDERABLE_PAGE_EXTS.has(docExt)),
   );
@@ -525,6 +707,19 @@ export function DocumentPreviewPane({
       ? `${baseRenderUrl}${baseRenderUrl.includes('?') ? '&' : '?'}v=${renderRev}`
       : baseRenderUrl
     : '';
+  const vlmPagesList = useMemo(() => {
+    if (!detail) return [];
+    const fromPages = (detail.pages || []).filter((p) => p.needs_vlm_ocr).map((p) => p.page_num);
+    const fromMeta = Array.isArray(detail.needs_vlm_pages) ? detail.needs_vlm_pages : [];
+    return Array.from(new Set([...fromPages, ...fromMeta])).sort((a, b) => a - b);
+  }, [detail]);
+
+  const nextVlmPage = useMemo(() => {
+    if (vlmPagesList.length === 0) return null;
+    const higher = vlmPagesList.find((p) => p > clampedPreviewPage);
+    return higher ?? vlmPagesList[0];
+  }, [vlmPagesList, clampedPreviewPage]);
+
   const activeHighlightBbox =
     bboxHighlight && bboxHighlight.page === clampedPreviewPage ? bboxHighlight.bbox : null;
   const injectionRisk = (detail?.prompt_injection_risk || '').toLowerCase();
@@ -571,8 +766,13 @@ export function DocumentPreviewPane({
                   className="cursor-pointer break-words text-base font-semibold hover:underline"
                   title={t('docHeadlineTitle')}
                 >
-                  {detail.filename}
+                  {displayTitleClean || detail.filename}
                 </h1>
+                {displayTitleClean && displayTitleClean !== detail.filename && (
+                  <div className="mt-0.5 break-all font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {detail.filename}
+                  </div>
+                )}
                 {detail.original_filename && detail.original_filename !== detail.filename && (
                   <div className="mt-0.5 break-words text-xs" style={{ color: 'var(--text-muted)' }}>
                     {t('origFileLine')} <strong style={{ color: 'var(--text)' }}>{detail.original_filename}</strong>
@@ -605,14 +805,85 @@ export function DocumentPreviewPane({
                   </span>
                 )}
                 {detail.locked_fields && detail.locked_fields.length > 0 && (
-                  <span
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
-                    style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
-                    title={t('lockedBadgeTitle', { fields: detail.locked_fields.join(', ') })}
-                  >
-                    <Lock className="h-3 w-3" />
-                    {t('lockedBadge', { count: detail.locked_fields.length })}
-                  </span>
+                  <div ref={locksRef} className="relative">
+                    <button
+                      type="button"
+                      aria-expanded={locksOpen}
+                      aria-haspopup="dialog"
+                      onClick={() => setLocksOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium transition-colors"
+                      style={{
+                        borderColor: locksOpen ? 'var(--accent)' : 'var(--border)',
+                        background: locksOpen ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                        color: locksOpen ? 'var(--accent)' : 'var(--text-muted)',
+                      }}
+                      title={t('lockedBadgeTitle', { fields: detail.locked_fields.join(', ') })}
+                    >
+                      <Lock className="h-3 w-3" />
+                      {t('lockedBadge', { count: detail.locked_fields.length })}
+                    </button>
+                    {locksOpen && (
+                      <div
+                        className="absolute right-0 z-30 mt-1 w-60 rounded-xl border p-2.5 text-xs shadow-xl"
+                        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+                      >
+                        <div className="mb-1.5 text-[11px] font-semibold" style={{ color: 'var(--text)' }}>
+                          {t('lockedFieldsSectionLabel')}
+                        </div>
+                        <div className="space-y-1">
+                          {detail.locked_fields.map((field) => (
+                            <div
+                              key={field}
+                              className="flex items-center justify-between gap-2 rounded border px-2 py-1"
+                              style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+                            >
+                              <code className="text-[11px]">{field}</code>
+                              {onUnlockFields && (
+                                <button
+                                  type="button"
+                                  disabled={unlockBusy}
+                                  onClick={async () => {
+                                    setUnlockBusy(true);
+                                    try {
+                                      await onUnlockFields(detail.doc_id, [field]);
+                                      if ((detail.locked_fields?.length ?? 0) <= 1) setLocksOpen(false);
+                                    } finally {
+                                      setUnlockBusy(false);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-0.5 text-[11px] font-medium underline disabled:opacity-40"
+                                  style={{ color: 'var(--accent)' }}
+                                >
+                                  <Unlock className="h-3 w-3" />
+                                  {t('unlockFieldBtn')}
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        {onUnlockFields && detail.locked_fields.length > 1 && (
+                          <button
+                            type="button"
+                            disabled={unlockBusy}
+                            onClick={async () => {
+                              setUnlockBusy(true);
+                              try {
+                                await onUnlockFields(detail.doc_id, detail.locked_fields);
+                                setLocksOpen(false);
+                              } finally {
+                                setUnlockBusy(false);
+                              }
+                            }}
+                            className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                            style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
+                          >
+                            <Unlock className="h-3 w-3" />
+                            {t('unlockAllFieldsBtn')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -622,7 +893,7 @@ export function DocumentPreviewPane({
                 type="button"
                 onClick={() => void onOpenNative(detail.doc_id, 'archive')}
                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium text-white"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-solid)' }}
                 title={t('openOnPcBtnTitle')}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -651,6 +922,38 @@ export function DocumentPreviewPane({
 
               <button
                 type="button"
+                disabled={recheckBusy}
+                onClick={async () => {
+                  const isVerified = detail.analysis_status === 'verified_agent';
+                  if (isVerified) {
+                    setRecheckBusy(true);
+                    try {
+                      await onRequestRecheck(detail.doc_id);
+                    } finally {
+                      setRecheckBusy(false);
+                    }
+                  }
+                  const prompt = t('aiReviewSinglePromptTemplate', {
+                    name: detail.filename,
+                    docId: detail.doc_id,
+                  });
+                  try {
+                    await navigator.clipboard.writeText(prompt);
+                    notify(t('aiReviewPromptCopiedOk'), 'ok');
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : String(err), 'err');
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium disabled:opacity-50"
+                style={{ borderColor: 'var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                title={t('aiReviewCopyQueueTitle')}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {detail.analysis_status === 'verified_agent' ? t('aiReviewRecheckCopyBtn') : t('aiReviewCopyDocBtn')}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => onOpenMoveModal(detail)}
                 className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
                 style={{ borderColor: 'var(--border)' }}
@@ -658,6 +961,32 @@ export function DocumentPreviewPane({
                 <Pencil className="h-3.5 w-3.5" />
                 {t('folderSummaryBtn')}
               </button>
+
+              {onCompareDoc && (
+                <button
+                  type="button"
+                  onClick={() => onCompareDoc(detail.doc_id)}
+                  className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
+                  title={t('compareModalTitle')}
+                >
+                  <GitCompare className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                  {t('compareVersionsBtn')}
+                </button>
+              )}
+
+              {onShowInGraph && (
+                <button
+                  type="button"
+                  onClick={() => onShowInGraph(detail.doc_id)}
+                  className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium"
+                  style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--accent)' }}
+                  title={t('showInGraphBtn')}
+                >
+                  <Network className="h-3.5 w-3.5" />
+                  {t('showInGraphBtn')}
+                </button>
+              )}
 
               <div ref={menuRef} className="relative">
                 <button
@@ -756,11 +1085,17 @@ export function DocumentPreviewPane({
                     <button
                       type="button"
                       role="menuitem"
-                      onClick={() => {
+                      disabled={recheckBusy}
+                      onClick={async () => {
                         setMenuOpen(false);
-                        void onRequestRecheck(detail.doc_id);
+                        setRecheckBusy(true);
+                        try {
+                          await onRequestRecheck(detail.doc_id);
+                        } finally {
+                          setRecheckBusy(false);
+                        }
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-black/5"
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-black/5 disabled:opacity-40"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
                       {t('recheckAiBtn')}
@@ -786,11 +1121,116 @@ export function DocumentPreviewPane({
               </div>
             </div>
 
+            {(!detail.is_active || Boolean(detail.superseded_by)) && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)', color: 'var(--warn)' }}
+              >
+                <div className="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t('supersededBannerText')}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {detail.superseded_by && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectDoc(detail.superseded_by!, 1, null)}
+                      className="rounded-md px-2.5 py-1 text-[11px] font-medium text-white"
+                      style={{ background: 'var(--accent-solid)' }}
+                    >
+                      {t('openNewerVersionBtn')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={supersedeBusy}
+                    onClick={() => void handleClearSuperseded()}
+                    className="rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-40"
+                    style={{ borderColor: 'var(--border)', background: 'var(--surface)', color: 'var(--text)' }}
+                  >
+                    {t('restoreActiveVersionBtn')}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {detail.summary && (
               <p className="rounded-lg border p-2.5 text-xs leading-relaxed" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                 {detail.summary}
               </p>
             )}
+
+            {detail.last_ai_diff && (() => {
+              const diff = detail.last_ai_diff;
+              const cf = new Set(diff.changed_fields || []);
+              const rows: Array<{ label: string; before: string; after: string }> = [];
+              if (cf.has('topic') || (diff.prev_topic && diff.prev_topic !== diff.topic)) {
+                rows.push({
+                  label: t('aiDiffFieldFolder'),
+                  before: diff.prev_topic ? topicLabel(diff.prev_topic) : '—',
+                  after: diff.topic ? topicLabel(diff.topic) : '—',
+                });
+              }
+              if (cf.has('filename') || (diff.prev_filename && diff.prev_filename !== diff.filename)) {
+                rows.push({
+                  label: t('aiDiffFieldFilename'),
+                  before: diff.prev_filename || '—',
+                  after: diff.filename || '—',
+                });
+              }
+              if (cf.has('doc_date') || (diff.prev_doc_date !== diff.doc_date && (diff.prev_doc_date || diff.doc_date))) {
+                rows.push({
+                  label: t('aiDiffFieldDate'),
+                  before: diff.prev_doc_date || '—',
+                  after: diff.doc_date || '—',
+                });
+              }
+              if (cf.has('summary') || (diff.prev_summary !== diff.summary && diff.summary)) {
+                rows.push({
+                  label: t('aiDiffFieldSummary'),
+                  before: diff.prev_summary ? `${diff.prev_summary.slice(0, 90)}${diff.prev_summary.length > 90 ? '…' : ''}` : '—',
+                  after: diff.summary ? `${diff.summary.slice(0, 120)}${diff.summary.length > 120 ? '…' : ''}` : '—',
+                });
+              }
+              if (cf.has('analysis_status') && diff.prev_analysis_status !== diff.analysis_status) {
+                rows.push({
+                  label: t('aiDiffFieldStatus'),
+                  before: diff.prev_analysis_status || 'raw',
+                  after: diff.analysis_status || 'verified_agent',
+                });
+              }
+              return (
+                <div
+                  className="rounded-lg border p-2.5 text-[11px]"
+                  style={{ borderColor: 'var(--ok)', background: 'var(--ok-bg)' }}
+                >
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2 font-semibold" style={{ color: 'var(--ok)' }}>
+                    <span className="inline-flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {t('aiDiffCardTitle')}
+                    </span>
+                    <span className="font-mono text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                      {diff.actor} · {(diff.checked_at || '').slice(0, 16).replace('T', ' ')}
+                    </span>
+                  </div>
+                  {rows.length === 0 ? (
+                    <div style={{ color: 'var(--text-muted)' }}>{t('aiDiffNoMetaChanges')}</div>
+                  ) : (
+                    <div className="space-y-1">
+                      {rows.map((r) => (
+                        <div key={r.label} className="flex flex-wrap items-baseline gap-1.5 leading-snug">
+                          <span className="font-semibold" style={{ color: 'var(--text)' }}>{r.label}:</span>
+                          <span className="line-through opacity-75" style={{ color: 'var(--text-muted)' }}>{r.before}</span>
+                          <span style={{ color: 'var(--ok)' }}>→</span>
+                          <span className="font-medium" style={{ color: 'var(--text)' }}>{r.after}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap gap-1 border-b pb-2 text-xs" style={{ borderColor: 'var(--border)' }}>
@@ -934,11 +1374,23 @@ export function DocumentPreviewPane({
                   </div>
                   <div>
                     <dt className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{t('passportOcrVlm')}</dt>
-                    <dd className="font-medium">
-                      {es?.ocr_backend || status?.ocr_backend || 'ocria-nano'} ·{' '}
-                      {detail.needs_vlm_pages_count > 0
-                        ? t('passportVlmCount', { count: detail.needs_vlm_pages_count })
-                        : t('passportTextComplete')}
+                    <dd className="flex flex-wrap items-center gap-2 font-medium">
+                      <span>
+                        {es?.ocr_backend || status?.ocr_backend || 'ocria-nano'} ·{' '}
+                        {detail.needs_vlm_pages_count > 0
+                          ? t('passportVlmCount', { count: detail.needs_vlm_pages_count })
+                          : t('passportTextComplete')}
+                      </span>
+                      {nextVlmPage !== null && (
+                        <button
+                          type="button"
+                          onClick={() => jumpToPreviewRegion(nextVlmPage, null)}
+                          className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)', color: 'var(--warn)' }}
+                        >
+                          {t('nextVlmPageBtn', { page: nextVlmPage })}
+                        </button>
+                      )}
                     </dd>
                   </div>
                   {detail.sender && (
@@ -1323,7 +1775,20 @@ export function DocumentPreviewPane({
                       {t('vlmNeedsReviewBadge')}
                     </span>
                   )}
-                  {typeof activePreviewPageObj?.ocr_quality_score === 'number' && (
+                  {nextVlmPage !== null && (vlmPagesList.length > 1 || nextVlmPage !== clampedPreviewPage) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewRenderUnavailable(false);
+                        setPreviewPageNum(nextVlmPage);
+                      }}
+                      className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                      style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)', color: 'var(--warn)' }}
+                    >
+                      {t('nextVlmPageBtn', { page: nextVlmPage })}
+                    </button>
+                  )}
+                  {typeof activePreviewPageObj?.ocr_quality_score === 'number' && activePreviewPageObj.ocr_quality_score >= 0 && (
                     <span
                       className="rounded px-2 py-0.5 text-[11px] font-medium"
                       style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
@@ -1361,7 +1826,10 @@ export function DocumentPreviewPane({
                       <button
                         type="button"
                         disabled={scanOpBusy !== null}
-                        onClick={() => void handleSplitPdf()}
+                        onClick={() => {
+                          setSplitRangesErr('');
+                          setSplitModalOpen(true);
+                        }}
                         className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-50"
                         style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
                       >
@@ -1394,15 +1862,46 @@ export function DocumentPreviewPane({
                       </button>
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setPreviewZoomed((z) => !z)}
-                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px]"
-                    style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
-                  >
-                    {previewZoomed ? <ZoomOut className="h-3.5 w-3.5" /> : <ZoomIn className="h-3.5 w-3.5" />}
-                    {previewZoomed ? '100%' : 'Fit'}
-                  </button>
+                  <div className="inline-flex items-center gap-0.5 rounded border p-0.5" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewZoom((z) => {
+                          const base = z === 0 ? 1 : z;
+                          return Math.max(0.5, Math.round((base - 0.25) * 100) / 100);
+                        })
+                      }
+                      aria-label={t('zoomOutAria')}
+                      title={t('zoomOutAria')}
+                      className="rounded p-1 hover:bg-black/10"
+                    >
+                      <ZoomOut className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewZoom(0)}
+                      aria-label={t('zoomResetAria')}
+                      title={t('zoomResetAria')}
+                      className="min-w-11 rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-black/10"
+                      style={{ color: 'var(--text)' }}
+                    >
+                      {previewZoom === 0 ? 'Fit' : `${Math.round(previewZoom * 100)}%`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewZoom((z) => {
+                          const base = z === 0 ? 1 : z;
+                          return Math.min(3, Math.round((base + 0.25) * 100) / 100);
+                        })
+                      }
+                      aria-label={t('zoomInAria')}
+                      title={t('zoomInAria')}
+                      className="rounded p-1 hover:bg-black/10"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => startOcrEdit(clampedPreviewPage, activePreviewPageObj?.text)}
@@ -1478,7 +1977,7 @@ export function DocumentPreviewPane({
                     <div className="flex flex-wrap items-center gap-2 font-semibold">
                       <GitCompare className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
                       <span>{t('compareOcrBtn')}</span>
-                      {compareOcrData && (
+                      {compareOcrData && compareOcrData.ocr_quality_score >= 0 && (
                         <>
                           <span
                             className="rounded px-1.5 py-0.5 text-[10px] font-medium"
@@ -1561,17 +2060,141 @@ export function DocumentPreviewPane({
                 </div>
               )}
 
-              <div className="grid gap-4 xl:grid-cols-2">
-                <div className="overflow-auto rounded-xl border p-2" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
-                  {canRenderPage && !previewRenderUnavailable ? (
-                    <div className={previewZoomed ? '' : 'flex justify-center'}>
-                      <ProtectedPageImage
-                        src={activeRenderUrl}
-                        alt={t('pageCardHeader', { num: clampedPreviewPage })}
-                        highlightBbox={activeHighlightBbox}
-                        onUnavailable={() => setPreviewRenderUnavailable(true)}
-                        className={previewZoomed ? 'block w-max max-w-none bg-white' : 'block max-h-[640px] w-auto max-w-full bg-white'}
-                      />
+              <div className="flex flex-col gap-3 xl:flex-row xl:items-stretch xl:gap-0">
+                <div
+                  ref={previewScrollRef}
+                  onWheel={(e) => {
+                    if (!e.ctrlKey && !e.metaKey) return;
+                    e.preventDefault();
+                    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+                    setPreviewZoom((z) => {
+                      const base = z === 0 ? 1 : z;
+                      const next = Math.max(0.5, Math.min(3, Math.round(base * factor * 100) / 100));
+                      return next;
+                    });
+                  }}
+                  onDoubleClick={() => {
+                    setPreviewZoom((z) => (z === 0 ? 1.75 : 0));
+                  }}
+                  onPointerDown={(e) => {
+                    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                    if (activePointersRef.current.size === 2) {
+                      const pts = Array.from(activePointersRef.current.values());
+                      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                      pinchStartRef.current = { dist, zoom: previewZoom === 0 ? 1 : previewZoom };
+                      panStartRef.current = null;
+                      swipeStartRef.current = null;
+                      setPreviewDragging(false);
+                      return;
+                    }
+                    if (previewZoom > 0 && previewScrollRef.current) {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      panStartRef.current = {
+                        x: e.clientX,
+                        y: e.clientY,
+                        scrollLeft: previewScrollRef.current.scrollLeft,
+                        scrollTop: previewScrollRef.current.scrollTop,
+                        moved: false,
+                      };
+                      setPreviewDragging(true);
+                    } else if (previewZoom === 0 && e.pointerType === 'touch') {
+                      swipeStartRef.current = { x: e.clientX, y: e.clientY };
+                    }
+                  }}
+                  onPointerMove={(e) => {
+                    if (activePointersRef.current.has(e.pointerId)) {
+                      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                    }
+                    if (activePointersRef.current.size === 2 && pinchStartRef.current) {
+                      const pts = Array.from(activePointersRef.current.values());
+                      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                      if (pinchStartRef.current.dist > 10) {
+                        const nextZoom = Math.max(
+                          0.5,
+                          Math.min(3, Math.round(pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist) * 100) / 100),
+                        );
+                        setPreviewZoom(nextZoom);
+                      }
+                      return;
+                    }
+                    if (panStartRef.current && previewScrollRef.current) {
+                      const dx = e.clientX - panStartRef.current.x;
+                      const dy = e.clientY - panStartRef.current.y;
+                      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) panStartRef.current.moved = true;
+                      previewScrollRef.current.scrollLeft = panStartRef.current.scrollLeft - dx;
+                      previewScrollRef.current.scrollTop = panStartRef.current.scrollTop - dy;
+                    }
+                  }}
+                  onPointerUp={(e) => {
+                    activePointersRef.current.delete(e.pointerId);
+                    if (activePointersRef.current.size < 2) {
+                      pinchStartRef.current = null;
+                    }
+                    if (panStartRef.current) {
+                      try {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      } catch {
+                        // Already released
+                      }
+                      panStartRef.current = null;
+                      setPreviewDragging(false);
+                    }
+                    if (swipeStartRef.current && previewZoom === 0) {
+                      const dx = e.clientX - swipeStartRef.current.x;
+                      const dy = e.clientY - swipeStartRef.current.y;
+                      if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                        setPreviewRenderUnavailable(false);
+                        if (dx < 0) setPreviewPageNum((p) => Math.min(totalPages, p + 1));
+                        else setPreviewPageNum((p) => Math.max(1, p - 1));
+                      }
+                      swipeStartRef.current = null;
+                    }
+                  }}
+                  onPointerCancel={(e) => {
+                    activePointersRef.current.delete(e.pointerId);
+                    pinchStartRef.current = null;
+                    panStartRef.current = null;
+                    swipeStartRef.current = null;
+                    setPreviewDragging(false);
+                  }}
+                  className={`min-w-0 overflow-auto rounded-xl border p-2 select-none ${
+                    previewZoom > 0 ? (previewDragging ? 'cursor-grabbing' : 'cursor-grab') : ''
+                  }`}
+                  style={{
+                    borderColor: 'var(--border)',
+                    background: 'var(--bg)',
+                    width: isXlDesktop ? `${previewSplit.size}%` : '100%',
+                    touchAction: previewZoom > 0 ? 'none' : 'pan-y',
+                  }}
+                >
+                  {isAudioDoc && audioEnabled ? (
+                    <AudioPlayerPane
+                      docId={detail.doc_id}
+                      filename={detail.filename}
+                      markdown={detail.full_markdown || ''}
+                    />
+                  ) : canRenderPage && !previewRenderUnavailable ? (
+                    <div className={previewZoom > 0 ? 'inline-block min-w-full' : 'flex justify-center'}>
+                      <div
+                        style={
+                          previewZoom > 0
+                            ? { width: `${Math.round(previewZoom * 100)}%`, maxWidth: 'none' }
+                            : undefined
+                        }
+                      >
+                        <ProtectedPageImage
+                          src={activeRenderUrl}
+                          alt={t('pageCardHeader', { num: clampedPreviewPage })}
+                          highlightBbox={activeHighlightBbox}
+                          onClearHighlight={() => setBboxHighlight(null)}
+                          onUnavailable={() => setPreviewRenderUnavailable(true)}
+                          className={
+                            previewZoom > 0
+                              ? 'block h-auto w-full max-w-none bg-white pointer-events-none'
+                              : 'block max-h-[640px] w-auto max-w-full bg-white pointer-events-none'
+                          }
+                        />
+                      </div>
                     </div>
                   ) : (
                     <div className="flex min-h-56 flex-col items-center justify-center gap-2 p-6 text-center" style={{ color: 'var(--text-muted)' }}>
@@ -1580,7 +2203,7 @@ export function DocumentPreviewPane({
                         type="button"
                         onClick={() => void onOpenNative(detail.doc_id, 'archive')}
                         className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white"
-                        style={{ background: 'var(--accent)' }}
+                        style={{ background: 'var(--accent-solid)' }}
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                         {t('openOnPcBtn')}
@@ -1589,7 +2212,21 @@ export function DocumentPreviewPane({
                   )}
                 </div>
 
-                <div className="rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                {isXlDesktop && (
+                  <ResizableHandle
+                    orientation="vertical"
+                    unit="percent"
+                    value={previewSplit.size}
+                    min={28}
+                    max={72}
+                    step={4}
+                    onChange={previewSplit.setSize}
+                    onReset={previewSplit.reset}
+                    ariaLabel={t('resizePreviewSplitAria')}
+                  />
+                )}
+
+                <div className="min-w-0 flex-1 rounded-xl border p-3.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                   <div className="mb-2 flex items-center justify-between border-b pb-2" style={{ borderColor: 'var(--border)' }}>
                     <span className="font-semibold">{t('pageCardHeader', { num: clampedPreviewPage })}</span>
                     {editingOcrPage !== clampedPreviewPage && (
@@ -1641,7 +2278,7 @@ export function DocumentPreviewPane({
                           disabled={ocrSaving}
                           onClick={() => void submitOcrEdit(clampedPreviewPage)}
                           className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-                          style={{ background: 'var(--accent)' }}
+                          style={{ background: 'var(--accent-solid)' }}
                         >
                           {ocrSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                           {t('savePageOcr')}
@@ -1695,6 +2332,7 @@ export function DocumentPreviewPane({
                       <button
                         type="button"
                         onClick={() => setPageSearchQ('')}
+                        aria-label={t('docPickerClearAria')}
                         className="absolute top-1.5 right-2 rounded p-0.5 hover:bg-black/10"
                       >
                         <X className="h-3 w-3" />
@@ -1739,7 +2377,7 @@ export function DocumentPreviewPane({
                           {t('vlmNeedsReviewBadge')}
                         </span>
                       )}
-                      {typeof p.ocr_quality_score === 'number' && (
+                      {typeof p.ocr_quality_score === 'number' && p.ocr_quality_score >= 0 && (
                         <span
                           className="rounded px-2 py-0.5 text-[11px] font-medium"
                           style={{ background: 'var(--surface-alt)', color: 'var(--text-muted)' }}
@@ -1775,13 +2413,20 @@ export function DocumentPreviewPane({
                   </div>
 
                   {p.screenshot_url && (
-                    <div className="mb-3 overflow-hidden rounded-lg border" style={{ borderColor: 'var(--border)' }}>
+                    <button
+                      type="button"
+                      onClick={() => jumpToPreviewRegion(p.page_num, null)}
+                      title={t('previewTab')}
+                      aria-label={t('openScreenshotPreviewAria', { num: p.page_num })}
+                      className="mb-3 block w-full overflow-hidden rounded-lg border transition-opacity hover:opacity-95"
+                      style={{ borderColor: 'var(--border)' }}
+                    >
                       <ProtectedPageImage
                         src={p.screenshot_url}
                         alt={t('pageCardHeader', { num: p.page_num })}
                         className="max-h-72 w-full bg-white object-contain"
                       />
-                    </div>
+                    </button>
                   )}
 
                   {editingOcrPage === p.page_num ? (
@@ -1814,7 +2459,7 @@ export function DocumentPreviewPane({
                           disabled={ocrSaving}
                           onClick={() => void submitOcrEdit(p.page_num)}
                           className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium text-white disabled:opacity-50"
-                          style={{ background: 'var(--accent)' }}
+                          style={{ background: 'var(--accent-solid)' }}
                         >
                           {ocrSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                           {t('savePageOcr')}
@@ -1878,7 +2523,8 @@ export function DocumentPreviewPane({
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      if (!newTagVal.trim()) return;
+                      if (!newTagVal.trim() || tagActionBusy) return;
+                      setTagActionBusy(true);
                       try {
                         await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/tags`, {
                           tag_type: newTagType,
@@ -1889,6 +2535,8 @@ export function DocumentPreviewPane({
                         await onReloadDetail(detail.doc_id);
                       } catch (err) {
                         notify(err instanceof Error ? err.message : String(err), 'err');
+                      } finally {
+                        setTagActionBusy(false);
                       }
                     }}
                     className="flex flex-wrap items-center gap-2"
@@ -1914,9 +2562,9 @@ export function DocumentPreviewPane({
                     />
                     <button
                       type="submit"
-                      disabled={!newTagVal.trim()}
+                      disabled={tagActionBusy || !newTagVal.trim()}
                       className="rounded px-2.5 py-1 font-medium text-white disabled:opacity-40"
-                      style={{ background: 'var(--accent)' }}
+                      style={{ background: 'var(--accent-solid)' }}
                     >
                       {t('addBtn')}
                     </button>
@@ -1924,15 +2572,20 @@ export function DocumentPreviewPane({
 
                   <button
                     type="button"
+                    disabled={tagActionBusy}
                     onClick={async () => {
+                      if (tagActionBusy) return;
+                      setTagActionBusy(true);
                       try {
                         await apiPost(`/api/documents/${encodeURIComponent(detail.doc_id)}/tags/verify-all`);
                         await onReloadDetail(detail.doc_id);
                       } catch (err) {
                         notify(err instanceof Error ? err.message : String(err), 'err');
+                      } finally {
+                        setTagActionBusy(false);
                       }
                     }}
-                    className="inline-flex items-center gap-1 rounded border px-2.5 py-1 font-medium"
+                    className="inline-flex items-center gap-1 rounded border px-2.5 py-1 font-medium disabled:opacity-40"
                     style={{ borderColor: 'var(--border)', background: 'var(--ok-bg)', color: 'var(--ok)' }}
                   >
                     <Check className="h-3.5 w-3.5" />
@@ -1963,15 +2616,20 @@ export function DocumentPreviewPane({
                         {tg.status !== 'verified' && (
                           <button
                             type="button"
+                            disabled={tagActionBusy}
                             onClick={async () => {
+                              if (tagActionBusy) return;
+                              setTagActionBusy(true);
                               try {
                                 await apiPost(`/api/tags/${tg.id}/review`, { status: 'verified' });
                                 await onReloadDetail(detail.doc_id);
                               } catch (err) {
                                 notify(err instanceof Error ? err.message : String(err), 'err');
+                              } finally {
+                                setTagActionBusy(false);
                               }
                             }}
-                            className="rounded border px-2 py-0.5 text-[11px]"
+                            className="rounded border px-2 py-0.5 text-[11px] disabled:opacity-40"
                             style={{ borderColor: 'var(--border)', color: 'var(--ok)' }}
                             aria-label={t('verifyBtn')}
                           >
@@ -1981,15 +2639,20 @@ export function DocumentPreviewPane({
                         {tg.status !== 'rejected' && (
                           <button
                             type="button"
+                            disabled={tagActionBusy}
                             onClick={async () => {
+                              if (tagActionBusy) return;
+                              setTagActionBusy(true);
                               try {
                                 await apiPost(`/api/tags/${tg.id}/review`, { status: 'rejected' });
                                 await onReloadDetail(detail.doc_id);
                               } catch (err) {
                                 notify(err instanceof Error ? err.message : String(err), 'err');
+                              } finally {
+                                setTagActionBusy(false);
                               }
                             }}
-                            className="rounded border px-2 py-0.5 text-[11px]"
+                            className="rounded border px-2 py-0.5 text-[11px] disabled:opacity-40"
                             style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
                             aria-label={t('rejectBtn')}
                           >
@@ -2075,15 +2738,20 @@ export function DocumentPreviewPane({
                           {rel.status !== 'verified' && (
                             <button
                               type="button"
+                              disabled={relActionBusy !== null}
                               onClick={async () => {
+                                if (relActionBusy !== null) return;
+                                setRelActionBusy(rel.relation_id!);
                                 try {
                                   await apiPost(`/api/relations/${rel.relation_id}/review`, { action: 'verify' });
                                   await onReloadDetail(detail.doc_id);
                                 } catch (err) {
                                   notify(err instanceof Error ? err.message : String(err), 'err');
+                                } finally {
+                                  setRelActionBusy(null);
                                 }
                               }}
-                              className="inline-flex items-center gap-1 rounded border px-2 py-0.5"
+                              className="inline-flex items-center gap-1 rounded border px-2 py-0.5 disabled:opacity-40"
                               style={{ borderColor: 'var(--border)', color: 'var(--ok)' }}
                             >
                               <Sparkles className="h-3 w-3" />
@@ -2092,15 +2760,20 @@ export function DocumentPreviewPane({
                           )}
                           <button
                             type="button"
+                            disabled={relActionBusy !== null}
                             onClick={async () => {
+                              if (relActionBusy !== null) return;
+                              setRelActionBusy(rel.relation_id!);
                               try {
                                 await apiPost(`/api/relations/${rel.relation_id}/review`, { action: 'reject' });
                                 await onReloadDetail(detail.doc_id);
                               } catch (err) {
                                 notify(err instanceof Error ? err.message : String(err), 'err');
+                              } finally {
+                                setRelActionBusy(null);
                               }
                             }}
-                            className="rounded border px-2 py-0.5"
+                            className="rounded border px-2 py-0.5 disabled:opacity-40"
                             style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
                           >
                             {t('rejectBtn')}
@@ -2183,6 +2856,82 @@ export function DocumentPreviewPane({
           )}
         </div>
       )}
+      {/* Split PDF Options Modal */}
+      <Modal
+        open={splitModalOpen}
+        onClose={() => setSplitModalOpen(false)}
+        title={t('splitPdfModalTitle')}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSplitPdfSubmit} className="space-y-3 p-4 text-xs sm:p-5">
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center gap-2 font-medium">
+              <input
+                type="radio"
+                name="split-mode"
+                checked={splitMode === 'blank'}
+                onChange={() => {
+                  setSplitMode('blank');
+                  setSplitRangesErr('');
+                }}
+              />
+              <span>{t('splitPdfAutoBlankOpt')}</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 font-medium">
+              <input
+                type="radio"
+                name="split-mode"
+                checked={splitMode === 'ranges'}
+                onChange={() => setSplitMode('ranges')}
+              />
+              <span>{t('splitPdfCustomRangesOpt')}</span>
+            </label>
+          </div>
+          {splitMode === 'ranges' && (
+            <div className="space-y-1.5 pl-5">
+              <input
+                type="text"
+                autoFocus
+                value={splitRangesText}
+                onChange={(e) => {
+                  setSplitRangesText(e.target.value);
+                  setSplitRangesErr('');
+                }}
+                placeholder={t('splitPdfRangesPlaceholder')}
+                className="w-full rounded-lg border px-3 py-1.5 font-mono text-xs outline-none"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg)', color: 'var(--text)' }}
+              />
+              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {t('splitPdfRangesHint', { total: totalPages })}
+              </p>
+              {splitRangesErr && (
+                <div role="alert" className="rounded px-2 py-1 text-[11px] font-medium" style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}>
+                  {splitRangesErr}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setSplitModalOpen(false)}
+              className="rounded-lg border px-3 py-1.5"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {t('cancelBtn')}
+            </button>
+            <button
+              type="submit"
+              disabled={scanOpBusy !== null}
+              className="inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 font-medium text-white disabled:opacity-40"
+              style={{ background: 'var(--accent-solid)' }}
+            >
+              {scanOpBusy === 'split' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />}
+              {t('splitPdfBtn')}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </section>
   );
 }

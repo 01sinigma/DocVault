@@ -9,6 +9,7 @@ import atexit
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -425,11 +426,26 @@ def set_session_master_key(cfg: Any, passphrase: str, *, persist_keyring: bool =
                 pass
 
 
+def _cleanup_temp_vlm_files() -> None:
+    """Remove temporary decrypted VLM page PNGs left in the OS temp directory."""
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        for f in tmp_root.glob("dv_vlm_*.png"):
+            if f.is_file():
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def clear_session_master_key(cfg: Any, *, manual_lock: bool = False) -> None:
     vid = _vault_scope_id(cfg)
     _UNLOCKED_KEYS.pop(vid, None)
     if manual_lock:
         set_manual_lock(cfg, True)
+        _cleanup_temp_vlm_files()
 
 
 def resolve_master_key_with_source(cfg: Any, *, allow_ipc: bool = True) -> tuple[str, str]:
@@ -482,17 +498,71 @@ def resolve_master_key_with_source(cfg: Any, *, allow_ipc: bool = True) -> tuple
 
 
 def verify_vault_passphrase(cfg: Any, passphrase: str) -> bool:
-    """Verify passphrase against encrypted DB without modifying keyring or in-memory unlocked keys."""
+    """Verify passphrase against encrypted DB or existing encrypted vault artifacts without mutating state."""
     if not passphrase:
         return False
     enc_db = _enc_sibling(cfg.db_path)
-    if not enc_db.is_file():
-        return True
-    try:
-        decrypt_bytes(enc_db.read_bytes(), passphrase, kind="sqlite_db")
-        return True
-    except VaultKeyError:
-        return False
+    if enc_db.is_file():
+        try:
+            decrypt_bytes(enc_db.read_bytes(), passphrase, kind="sqlite_db")
+            return True
+        except VaultKeyError:
+            return False
+
+    # Fail closed if harness.db.enc is absent while other encrypted vault artifacts exist on disk.
+    obs_dir = getattr(cfg, "obsidian_export_dir", None)
+    if obs_dir is not None:
+        obs_bundle = Path(obs_dir) / "vault_bundle.enc"
+        if obs_bundle.is_file():
+            try:
+                decrypt_bytes(
+                    obs_bundle.read_bytes(),
+                    passphrase,
+                    kind="obsidian_bundle",
+                    fallback_kinds=("generic",),
+                )
+                return True
+            except VaultKeyError:
+                return False
+
+    backups_dir = getattr(cfg, "backups_dir", None)
+    if backups_dir is not None and Path(backups_dir).is_dir():
+        for bkp in sorted(Path(backups_dir).glob("*.db.enc")):
+            if bkp.is_file():
+                try:
+                    decrypt_bytes(
+                        bkp.read_bytes(),
+                        passphrase,
+                        kind="sqlite_backup",
+                        fallback_kinds=("sqlite_db",),
+                    )
+                    return True
+                except VaultKeyError:
+                    return False
+
+    parsed_dir = getattr(cfg, "parsed_dir", None)
+    if parsed_dir is not None and Path(parsed_dir).is_dir():
+        for pf in sorted(Path(parsed_dir).glob("*.enc")):
+            if not pf.is_file():
+                continue
+            low = pf.name.lower()
+            primary = (
+                "parsed_text"
+                if low.endswith(".md.enc")
+                else ("parsed_json" if low.endswith(".json.enc") else "parsed_png")
+            )
+            try:
+                decrypt_bytes(
+                    pf.read_bytes(),
+                    passphrase,
+                    kind=primary,
+                    fallback_kinds=("parsed_text", "parsed_json", "parsed_png", "parsed_bin", "generic"),
+                )
+                return True
+            except VaultKeyError:
+                return False
+
+    return True
 
 
 def get_vault_key_status(cfg: Any) -> dict[str, Any]:
@@ -873,10 +943,18 @@ class VaultSession:
                         pass
                 self._write_encrypted_locked()
 
-    def seal(self, *, backups_dir: Path | None = None, keep_count: int = 3, force: bool = True) -> dict[str, Any]:
+    def seal(
+        self,
+        *,
+        backups_dir: Path | None = None,
+        keep_count: int = 3,
+        force: bool = True,
+        backup_prefix: str = "harness",
+    ) -> dict[str, Any]:
         """Encrypt in-memory DB back to .db.enc under lock, optionally write encrypted backup."""
         backup_enc: Path | None = None
         skipped_unchanged = False
+        clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", (backup_prefix or "harness").strip()) or "harness"
         try:
             with self._mem_lock:
                 with vault_file_lock(self.lock_path):
@@ -891,28 +969,35 @@ class VaultSession:
                             if self._dirty or not has_enc:
                                 self._write_encrypted_locked()
                             if backups_dir is not None:
-                                backups_dir.mkdir(parents=True, exist_ok=True)
-                                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                                backup_enc = backups_dir / f"harness_{stamp}.db.enc"
-                                idx = 1
-                                while backup_enc.exists():
-                                    backup_enc = backups_dir / f"harness_{stamp}_{idx}.db.enc"
-                                    idx += 1
-                                raw_bytes = self._conn.serialize()
-                                _atomic_write_bytes(
-                                    backup_enc,
-                                    encrypt_bytes(raw_bytes, self.passphrase, kind="sqlite_backup"),
-                                    mode=0o600,
-                                )
-                                for old_plain in backups_dir.glob("harness_*.db"):
-                                    old_plain.unlink(missing_ok=True)
-                                backups = sorted(
-                                    backups_dir.glob("harness_*.db.enc"),
-                                    key=lambda p: p.stat().st_mtime,
-                                    reverse=True,
-                                )
-                                for old in backups[max(1, keep_count) :]:
-                                    old.unlink(missing_ok=True)
+                                qc = "ok"
+                                try:
+                                    qc_row = self._conn.execute("PRAGMA quick_check;").fetchone()
+                                    qc = str(qc_row[0]) if qc_row else "error"
+                                except Exception:
+                                    qc = "error"
+                                if qc == "ok":
+                                    backups_dir.mkdir(parents=True, exist_ok=True)
+                                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                                    backup_enc = backups_dir / f"{clean_prefix}_{stamp}.db.enc"
+                                    idx = 1
+                                    while backup_enc.exists():
+                                        backup_enc = backups_dir / f"{clean_prefix}_{stamp}_{idx}.db.enc"
+                                        idx += 1
+                                    raw_bytes = self._conn.serialize()
+                                    _atomic_write_bytes(
+                                        backup_enc,
+                                        encrypt_bytes(raw_bytes, self.passphrase, kind="sqlite_backup"),
+                                        mode=0o600,
+                                    )
+                                    for old_plain in backups_dir.glob(f"{clean_prefix}_*.db"):
+                                        old_plain.unlink(missing_ok=True)
+                                    backups = sorted(
+                                        backups_dir.glob(f"{clean_prefix}_*.db.enc"),
+                                        key=lambda p: (p.stat().st_mtime_ns, p.name),
+                                        reverse=True,
+                                    )
+                                    for old in backups[max(1, keep_count) :]:
+                                        old.unlink(missing_ok=True)
                     self._remove_plain_db_files()
         finally:
             self._sync_active_session_key()
@@ -984,6 +1069,7 @@ def seal_active_vault_session(
     backups_dir: Path | None = None,
     keep_count: int = 3,
     force: bool = True,
+    backup_prefix: str = "harness",
 ) -> dict[str, Any] | None:
     """Seal the active VaultSession for cfg.db_path back to harness.db.enc if open."""
     if not getattr(cfg, "encrypt_vault", False):
@@ -996,7 +1082,7 @@ def seal_active_vault_session(
         sess = _ACTIVE_SESSIONS.get(key)
     if sess is None:
         return None
-    return sess.seal(backups_dir=backups_dir, keep_count=keep_count, force=force)
+    return sess.seal(backups_dir=backups_dir, keep_count=keep_count, force=force, backup_prefix=backup_prefix)
 
 
 def close_vault_sessions(*, seal: bool = True) -> None:
@@ -1015,6 +1101,7 @@ def close_vault_sessions(*, seal: bool = True) -> None:
     _derive_master_root_key.cache_clear()
     _UNLOCKED_KEYS.clear()
     _MANUALLY_LOCKED.clear()
+    _cleanup_temp_vlm_files()
 
 
 atexit.register(close_vault_sessions, seal=True)

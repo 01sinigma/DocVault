@@ -3,13 +3,18 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Brain,
+  CalendarClock,
   CheckSquare,
   FileText,
   FolderSync,
   Globe,
+  KeyRound,
   Loader2,
+  Maximize2,
+  Minimize2,
   Moon,
   Network,
+  Power,
   Radio,
   RefreshCw,
   Search,
@@ -17,14 +22,17 @@ import {
   Sparkles,
   Sun,
   Upload,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { ApiError, apiGet, apiPost, VaultLockedError } from './api';
 import { DocVaultLogo } from './components/DocVaultLogo';
+import { ViewErrorBoundary } from './components/ErrorBoundary';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { Modal } from './components/Modal';
 import { VaultUnlockBanner } from './components/VaultUnlockBanner';
 import { useLiveSync } from './hooks/useLiveSync';
+import { usePersistedBool } from './hooks/usePaneSizes';
 import { LOCALE_OPTIONS, normalizeLocaleCode, useI18n, type LocaleCode } from './i18n';
 import {
   collectDataTransferFiles,
@@ -41,6 +49,7 @@ import type {
   JobStatus,
   MemoryItem,
   NotebookItem,
+  NotifyAction,
   QuarantineItem,
   StatusInfo,
   TabId,
@@ -66,6 +75,18 @@ const TodosNotebooksView = lazy(() =>
 );
 const UploadStageModal = lazy(() =>
   import('./components/UploadStageModal').then((m) => ({ default: m.UploadStageModal })),
+);
+const GitHubUpdateModal = lazy(() =>
+  import('./components/modules/GitHubUpdateModal').then((m) => ({ default: m.GitHubUpdateModal })),
+);
+const RecoveryKeyModal = lazy(() =>
+  import('./components/modules/RecoveryKeyModal').then((m) => ({ default: m.RecoveryKeyModal })),
+);
+const DailyBriefModal = lazy(() =>
+  import('./components/modules/DailyBriefModal').then((m) => ({ default: m.DailyBriefModal })),
+);
+const CompareDocumentsModal = lazy(() =>
+  import('./components/modules/CompareDocumentsModal').then((m) => ({ default: m.CompareDocumentsModal })),
 );
 
 const DOCS_PAGE_SIZE = 200;
@@ -149,6 +170,17 @@ export function App() {
   const uploadBatchIdRef = useRef(0);
 
   const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [briefModalOpen, setBriefModalOpen] = useState(false);
+  const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
+  const [recoveryBannerDismissed, setRecoveryBannerDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem('docvault_recovery_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [compareModal, setCompareModal] = useState<{ oldDocId: string; newDocId: string } | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
   const [systemInitialSubTab, setSystemInitialSubTab] = useState<'quickstart' | 'folders' | 'vault' | 'diagnostics'>(
     'quickstart',
@@ -156,6 +188,8 @@ export function App() {
   const [systemSubTabNonce, setSystemSubTabNonce] = useState(0);
   const [hwRevision, setHwRevision] = useState(0);
   const [restarting, setRestarting] = useState(false);
+  const [shuttingDown, setShuttingDown] = useState(false);
+  const [serverStopped, setServerStopped] = useState(false);
   const [restartBusy, setRestartBusy] = useState(false);
   const [upgradeBusy, setUpgradeBusy] = useState(false);
   const [confirmFullRescanOpen, setConfirmFullRescanOpen] = useState(false);
@@ -172,7 +206,9 @@ export function App() {
   const [draggingOver, setDraggingOver] = useState(false);
   const dragDepthRef = useRef(0);
   const [scanBusy, setScanBusy] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; kind: 'info' | 'ok' | 'err' } | null>(null);
+  const [toast, setToast] = useState<{ msg: string; kind: 'info' | 'ok' | 'err'; action?: NotifyAction } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [fullWidth, setFullWidth] = usePersistedBool('full_width', false);
 
   const docsCountRef = useRef(0);
   docsCountRef.current = docs.length;
@@ -219,9 +255,19 @@ export function App() {
     }
   }, [selectedDocId, focusPageNum, focusBbox]);
 
-  const notify = useCallback((msg: string, kind: 'info' | 'ok' | 'err' = 'info') => {
-    setToast({ msg, kind });
-    globalThis.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
+  const notify = useCallback((msg: string, kind: 'info' | 'ok' | 'err' = 'info', action?: NotifyAction) => {
+    if (toastTimerRef.current !== null) {
+      globalThis.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast({ msg, kind, action });
+    toastTimerRef.current = globalThis.setTimeout(
+      () => {
+        toastTimerRef.current = null;
+        setToast((cur) => (cur?.msg === msg ? null : cur));
+      },
+      action ? 6500 : 4200,
+    );
   }, []);
 
   const openUploadWithItems = useCallback((rawItems: RawUploadItem[] = []) => {
@@ -356,9 +402,17 @@ export function App() {
   );
 
   const { connected: liveConnected, activeJobs } = useLiveSync({
-    enabled: true,
+    enabled: !restarting && !shuttingDown && !serverStopped,
     vaultLocked: Boolean(vaultStatus?.vault_locked),
     onStateChanged: (data) => {
+      if (data.kind === 'system_shutting_down') {
+        setShuttingDown(true);
+        return;
+      }
+      if (data.kind === 'system_restarting') {
+        setRestarting(true);
+        return;
+      }
       if (data.kind === 'system_update' && data.restart_required === true) {
         setRestartRequired(true);
       }
@@ -394,6 +448,7 @@ export function App() {
         'imap_sync',
         'mobile_upload',
         'scan_op',
+        'scan_ops',
         'dossier',
       ]);
       const forceDocs = docKinds.has(String(data.kind || ''));
@@ -423,6 +478,10 @@ export function App() {
       if (debounceRefreshRef.current !== null) {
         globalThis.clearTimeout(debounceRefreshRef.current);
       }
+      if (toastTimerRef.current !== null) {
+        globalThis.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       if (restartPollRef.current !== null) {
         globalThis.clearInterval(restartPollRef.current);
         restartPollRef.current = null;
@@ -442,9 +501,20 @@ export function App() {
           : { encrypt_vault: true, vault_locked: true, key_source: 'locked', has_key_in_memory: false, enc_db_exists: true },
       );
     };
+    const onDocNavigate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ docId?: string; page?: number; bboxRaw?: string | null }>).detail;
+      if (!detail?.docId) return;
+      const page = typeof detail.page === 'number' && detail.page > 0 ? detail.page : 1;
+      const bbox = parseBbox(detail.bboxRaw ?? null);
+      handleOpenDoc(detail.docId, page, bbox ? 'preview' : page > 1 ? 'markdown' : 'overview', bbox);
+    };
     window.addEventListener('docvault:locked', onLocked);
-    return () => window.removeEventListener('docvault:locked', onLocked);
-  }, []);
+    window.addEventListener('docvault:navigate', onDocNavigate);
+    return () => {
+      window.removeEventListener('docvault:locked', onLocked);
+      window.removeEventListener('docvault:navigate', onDocNavigate);
+    };
+  }, [handleOpenDoc]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -452,11 +522,21 @@ export function App() {
         if (vaultStatus?.vault_locked) return;
         e.preventDefault();
         setSearchModalOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (vaultStatus?.vault_locked || searchModalOpen || uploadModalOpen) return;
+        const el = document.activeElement as HTMLElement | null;
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) {
+          return;
+        }
+        e.preventDefault();
+        setSearchModalOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [vaultStatus?.vault_locked]);
+  }, [vaultStatus?.vault_locked, searchModalOpen, uploadModalOpen]);
 
   useEffect(() => {
     const resetDrag = () => {
@@ -471,6 +551,17 @@ export function App() {
     const onPaste = (e: ClipboardEvent) => {
       const files = Array.from(e.clipboardData?.files || []);
       if (files.length === 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inEditable = Boolean(
+        activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.isContentEditable),
+      );
+      const types = Array.from(e.clipboardData?.types || []);
+      if (inEditable && (types.includes('text/plain') || types.includes('text/html'))) {
+        return;
+      }
       e.preventDefault();
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const staged = files.map((file, i) => {
@@ -500,6 +591,18 @@ export function App() {
     setRestartBusy(true);
     let reloading = false;
     try {
+      let prevPid: number | null = null;
+      try {
+        const preHealth = await fetch('/api/health', { cache: 'no-store', credentials: 'same-origin' });
+        if (preHealth.ok) {
+          const hdata = (await preHealth.json()) as { pid?: number };
+          if (typeof hdata?.pid === 'number') {
+            prevPid = hdata.pid;
+          }
+        }
+      } catch {
+        prevPid = null;
+      }
       const res = await apiPost<{ ok: boolean; restarting: boolean; mode?: string; message?: string }>(
         '/api/system/restart',
         { force: false },
@@ -511,10 +614,11 @@ export function App() {
           globalThis.clearInterval(restartPollRef.current);
         }
         const startedAt = Date.now();
+        let sawDown = false;
         let inFlight = false;
         restartPollRef.current = globalThis.setInterval(() => {
           const elapsed = Date.now() - startedAt;
-          if (elapsed < 1200 || inFlight) return;
+          if (inFlight) return;
           if (elapsed >= 35000) {
             if (restartPollRef.current !== null) {
               globalThis.clearInterval(restartPollRef.current);
@@ -526,9 +630,16 @@ export function App() {
             return;
           }
           inFlight = true;
-          void fetch('/api/vault/status', { cache: 'no-store', credentials: 'same-origin' })
-            .then((r) => {
-              if (r.ok) {
+          void fetch('/api/health', { cache: 'no-store', credentials: 'same-origin' })
+            .then(async (r) => {
+              if (!r.ok) {
+                sawDown = true;
+                return;
+              }
+              const data = (await r.json().catch(() => ({}))) as { ok?: boolean; app?: string; pid?: number };
+              const isDocVault = data?.app === 'docvault' || data?.ok === true;
+              const pidChanged = prevPid !== null && typeof data?.pid === 'number' && data.pid !== prevPid;
+              if (isDocVault && (pidChanged || sawDown || elapsed >= 3000)) {
                 if (restartPollRef.current !== null) {
                   globalThis.clearInterval(restartPollRef.current);
                   restartPollRef.current = null;
@@ -537,12 +648,12 @@ export function App() {
               }
             })
             .catch(() => {
-              // Server is restarting; keep polling until it responds
+              sawDown = true;
             })
             .finally(() => {
               inFlight = false;
             });
-        }, 900);
+        }, 750);
         return;
       }
       notify(res.message || t('restartManualHint'), 'info');
@@ -555,6 +666,73 @@ export function App() {
     } finally {
       if (!reloading) {
         setRestartBusy(false);
+      }
+    }
+  }, [activeJobs.length, notify, t]);
+
+  const handleShutdownServer = useCallback(async () => {
+    if (activeJobs.length > 0) {
+      notify(t('restartBlockedActiveJobs'), 'err');
+      return;
+    }
+    setShuttingDown(true);
+    try {
+      const res = await apiPost<{ ok: boolean; shutting_down?: boolean; mode?: string; message?: string }>(
+        '/api/system/shutdown',
+        { force: false },
+      );
+      if (res.shutting_down) {
+        if (restartPollRef.current !== null) {
+          globalThis.clearInterval(restartPollRef.current);
+        }
+        const startedAt = Date.now();
+        let inFlight = false;
+        restartPollRef.current = globalThis.setInterval(() => {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed >= 15000) {
+            if (restartPollRef.current !== null) {
+              globalThis.clearInterval(restartPollRef.current);
+              restartPollRef.current = null;
+            }
+            setShuttingDown(false);
+            setServerStopped(true);
+            return;
+          }
+          if (inFlight) return;
+          inFlight = true;
+          void fetch('/api/health', { cache: 'no-store', credentials: 'same-origin' })
+            .then((r) => {
+              if (!r.ok) {
+                if (restartPollRef.current !== null) {
+                  globalThis.clearInterval(restartPollRef.current);
+                  restartPollRef.current = null;
+                }
+                setShuttingDown(false);
+                setServerStopped(true);
+              }
+            })
+            .catch(() => {
+              if (restartPollRef.current !== null) {
+                globalThis.clearInterval(restartPollRef.current);
+                restartPollRef.current = null;
+              }
+              setShuttingDown(false);
+              setServerStopped(true);
+            })
+            .finally(() => {
+              inFlight = false;
+            });
+        }, 600);
+        return;
+      }
+      setShuttingDown(false);
+      notify(res.message || t('serverStoppedBanner'), 'info');
+    } catch (err) {
+      setShuttingDown(false);
+      if (err instanceof ApiError && err.status === 409) {
+        notify(t('restartBlockedActiveJobs'), 'err');
+      } else {
+        notify(err instanceof Error ? err.message : String(err), 'err');
       }
     }
   }, [activeJobs.length, notify, t]);
@@ -648,7 +826,7 @@ export function App() {
         className="sticky top-0 z-30 border-b px-3 py-2.5 sm:px-5"
         style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2.5">
+        <div className={`mx-auto flex ${fullWidth ? 'max-w-none' : 'max-w-[1520px]'} flex-wrap items-center justify-between gap-2.5`}>
           <div className="flex items-center gap-2.5">
             <DocVaultLogo className="h-8 w-8 shrink-0" />
             <div>
@@ -672,6 +850,21 @@ export function App() {
                     <span className="hidden sm:inline">{t('liveSyncedBadge')}</span>
                   </span>
                 )}
+                {!liveConnected &&
+                  !vaultStatus?.vault_locked &&
+                  status !== null &&
+                  !restarting &&
+                  !shuttingDown &&
+                  !serverStopped && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                      style={{ background: 'var(--warn-bg)', color: 'var(--warn)' }}
+                      title={t('offlineReconnectingBadge')}
+                    >
+                      <WifiOff className="h-2.5 w-2.5" />
+                      <span className="hidden sm:inline">{t('offlineReconnectingBadge')}</span>
+                    </span>
+                  )}
                 {activeJobs.length > 0 && (
                   <span
                     role="progressbar"
@@ -691,7 +884,7 @@ export function App() {
                   </span>
                 )}
               </div>
-              <div className="hidden text-[11px] sm:block" style={{ color: 'var(--text-muted)' }}>
+              <div className="hidden text-[11px] xl:block" style={{ color: 'var(--text-muted)' }}>
                 {status?.stats?.needs_review ? t('queueAiPrefix', { count: status.stats.needs_review }) : ''}
                 {t('headerHint')}
               </div>
@@ -699,7 +892,7 @@ export function App() {
           </div>
 
           {/* 5 Tabs */}
-          <nav className="flex flex-wrap items-center gap-1" aria-label={t('mainNavAria')}>
+          <nav className="dv-no-scrollbar flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto" aria-label={t('mainNavAria')}>
             {tabs.map((tb) => {
               const Icon = tb.icon;
               const active = tab === tb.id;
@@ -708,7 +901,7 @@ export function App() {
                   key={tb.id}
                   type="button"
                   onClick={() => setTab(tb.id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors"
                   style={{
                     background: active ? 'var(--accent-soft)' : 'transparent',
                     color: active ? 'var(--accent)' : 'var(--text-muted)',
@@ -730,7 +923,27 @@ export function App() {
 
           {/* Actions + Global Search + 10-Language Switcher + Theme */}
           <div className="flex items-center gap-1.5">
-            {status?.update_available && !restartRequired && !restarting && (
+            {status?.modules?.github_update_modal !== false && !restartRequired && !restarting && (
+              <button
+                type="button"
+                onClick={() => setUpdateModalOpen(true)}
+                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-opacity hover:opacity-90"
+                style={{
+                  borderColor: status?.update_available ? 'var(--accent)' : 'var(--border)',
+                  background: status?.update_available ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                  color: status?.update_available ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+                title={t('updateAvailableTitle')}
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {status?.update_available
+                    ? t('updateAvailablePill', { version: status.update_remote_version || 'new' })
+                    : t('githubUpdateHeaderBtn', { version: status?.app_version || '1.4' })}
+                </span>
+              </button>
+            )}
+            {status?.modules?.github_update_modal === false && status?.update_available && !restartRequired && !restarting && (
               <button
                 type="button"
                 onClick={() => {
@@ -746,6 +959,24 @@ export function App() {
                 <span>{t('updateAvailablePill', { version: status.update_remote_version || 'new' })}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setBriefModalOpen(true)}
+              disabled={Boolean(vaultStatus?.vault_locked)}
+              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
+              title={t('dailyBriefTitle')}
+              aria-label={t('dailyBriefTitle')}
+            >
+              <CalendarClock className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+              <span className="hidden lg:inline">{t('dailyBriefBtn')}</span>
+              {((status?.stats?.needs_review || 0) + (status?.stats?.needs_vlm_pages || 0) > 0) && (
+                <span className="rounded-full px-1.5 text-[10px] font-bold" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                  {(status?.stats?.needs_review || 0) + (status?.stats?.needs_vlm_pages || 0)}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"
@@ -787,7 +1018,7 @@ export function App() {
               title={t('inboxBtnTitle')}
             >
               <FolderSync className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">INBOX</span>
+              <span className="hidden md:inline">{t('inboxBtnLabel')}</span>
               {(status?.pending_inbox_files || 0) > 0 && (
                 <span className="rounded-full px-1.5 text-[10px] font-bold text-white" style={{ background: 'var(--warn-solid)' }}>
                   {status?.pending_inbox_files}
@@ -818,6 +1049,22 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => setFullWidth((prev) => !prev)}
+              className="hidden rounded-lg border p-1.5 sm:inline-flex"
+              style={{
+                borderColor: fullWidth ? 'var(--accent)' : 'var(--border)',
+                background: fullWidth ? 'var(--accent-soft)' : 'var(--surface-alt)',
+                color: fullWidth ? 'var(--accent)' : 'var(--text)',
+              }}
+              aria-pressed={fullWidth}
+              aria-label={t('fullWidthToggleBtn')}
+              title={t('fullWidthToggleBtn')}
+            >
+              {fullWidth ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
               className="rounded-lg border p-1.5"
               style={{ borderColor: 'var(--border)', background: 'var(--surface-alt)', color: 'var(--text)' }}
@@ -830,7 +1077,7 @@ export function App() {
         </div>
       </header>
 
-      {/* Pending Restart Banner */}
+      {/* Pending Restart & Shutdown Banners */}
       {restarting && (
         <div
           role="status"
@@ -840,6 +1087,32 @@ export function App() {
           <div className="mx-auto flex max-w-[1480px] items-center gap-2 font-medium">
             <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
             <span>{t('restartingBanner')}</span>
+          </div>
+        </div>
+      )}
+
+      {shuttingDown && (
+        <div
+          role="status"
+          className="border-b px-4 py-2 text-xs"
+          style={{ background: 'var(--warn-bg)', borderColor: 'var(--border)', color: 'var(--warn)' }}
+        >
+          <div className="mx-auto flex max-w-[1480px] items-center gap-2 font-medium">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            <span>{t('shuttingDownBanner')}</span>
+          </div>
+        </div>
+      )}
+
+      {serverStopped && (
+        <div
+          role="alert"
+          className="border-b px-4 py-2 text-xs"
+          style={{ background: 'var(--danger-bg)', borderColor: 'var(--border)', color: 'var(--danger)' }}
+        >
+          <div className="mx-auto flex max-w-[1480px] items-center gap-2 font-medium">
+            <Power className="h-4 w-4 shrink-0" />
+            <span>{t('serverStoppedBanner')}</span>
           </div>
         </div>
       )}
@@ -879,6 +1152,54 @@ export function App() {
         </div>
       )}
 
+      {/* Recovery Key Onboarding Banner */}
+      {!restarting &&
+        !shuttingDown &&
+        !serverStopped &&
+        vaultStatus?.encrypt_vault &&
+        !vaultStatus.vault_locked &&
+        vaultStatus.recovery_key_backed_up === false &&
+        !recoveryBannerDismissed && (
+          <div
+            role="status"
+            className="border-b px-4 py-2 text-xs"
+            style={{ background: 'var(--warn-bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+          >
+            <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <KeyRound className="h-4 w-4 shrink-0" style={{ color: 'var(--warn)' }} />
+                <span>{t('recoveryKeyBannerText')}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRecoveryModalOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white"
+                  style={{ background: 'var(--accent-solid)' }}
+                >
+                  <KeyRound className="h-3 w-3" />
+                  {t('recoveryKeyOpenBtn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      sessionStorage.setItem('docvault_recovery_banner_dismissed', '1');
+                    } catch {
+                      // Ignore storage unavailability
+                    }
+                    setRecoveryBannerDismissed(true);
+                  }}
+                  aria-label={t('closeBtnAria')}
+                  className="rounded p-0.5 hover:opacity-80"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
       {/* Post-Update Archive Upgrade Banner */}
       {!restartRequired &&
         !restarting &&
@@ -890,7 +1211,7 @@ export function App() {
             className="border-b px-4 py-2.5 text-xs"
             style={{ background: 'var(--accent-soft)', borderColor: 'var(--border)', color: 'var(--text)' }}
           >
-            <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-3">
+            <div className="mx-auto flex max-w-[1480px] flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent)' }}>
                   <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -945,8 +1266,9 @@ export function App() {
         )}
 
       {/* Main Content */}
-      <main className="mx-auto w-full max-w-[1480px] flex-1 px-3 py-4 sm:px-5">
-        <Suspense fallback={<ViewLoadingFallback />}>
+      <main className={`mx-auto w-full ${fullWidth ? 'max-w-none' : 'max-w-[1520px]'} flex-1 px-3 py-4 sm:px-5`}>
+        <ViewErrorBoundary resetKey={tab}>
+          <Suspense fallback={<ViewLoadingFallback />}>
           {tab === 'docs' && (
             <DocumentsView
               docs={docs}
@@ -967,6 +1289,11 @@ export function App() {
                 setFocusBbox(bbox);
                 setDocInitialTab(bbox ? 'preview' : pg > 1 ? 'markdown' : 'overview');
               }}
+              onShowInGraph={(docId) => {
+                setSelectedDocId(docId);
+                setTab('graph');
+              }}
+              onOpenCompare={(oldId, newId = '') => setCompareModal({ oldDocId: oldId, newDocId: newId })}
               onOpenUpload={(initial = []) => openUploadWithItems(initial)}
               onRefresh={() => refreshData('docs', true)}
               notify={notify}
@@ -1018,12 +1345,17 @@ export function App() {
               hwRevision={hwRevision}
               activeJobs={activeJobs}
               restartBusy={restartBusy}
+              shutdownBusy={shuttingDown || serverStopped}
               onTriggerRestart={handleRestartServer}
+              onTriggerShutdown={handleShutdownServer}
+              onOpenDoc={(id, pg = 1) => handleOpenDoc(id, pg, pg > 1 ? 'markdown' : 'overview')}
+              onOpenRecoveryKey={() => setRecoveryModalOpen(true)}
               onRefresh={() => refreshData('system')}
               notify={notify}
             />
           )}
-        </Suspense>
+          </Suspense>
+        </ViewErrorBoundary>
       </main>
 
       {/* Large Fullscreen Drag-and-Drop Overlay */}
@@ -1060,29 +1392,31 @@ export function App() {
 
       {/* Upload Preview Manifest Modal */}
       {uploadModalOpen && (
-        <Suspense fallback={null}>
-          <UploadStageModal
-            incomingBatch={incomingUploadBatch}
-            folders={folders}
-            supportedExtensions={supportedExtensions}
-            defaultTopic={activeFolderPath}
-            onClose={() => {
-              setUploadModalOpen(false);
-              setIncomingUploadBatch(null);
-            }}
-            onCompleted={async (_cnt, lastDocId) => {
-              await refreshData('docs', true);
-              if (lastDocId) {
-                setSelectedDocId(lastDocId);
-                setFocusPageNum(1);
-                setFocusBbox(null);
-                setDocInitialTab('overview');
-                setTab('docs');
-              }
-            }}
-            notify={notify}
-          />
-        </Suspense>
+        <ViewErrorBoundary resetKey={uploadModalOpen ? 'open' : 'closed'}>
+          <Suspense fallback={null}>
+            <UploadStageModal
+              incomingBatch={incomingUploadBatch}
+              folders={folders}
+              supportedExtensions={supportedExtensions}
+              defaultTopic={activeFolderPath}
+              onClose={() => {
+                setUploadModalOpen(false);
+                setIncomingUploadBatch(null);
+              }}
+              onCompleted={async (_cnt, lastDocId) => {
+                await refreshData('docs', true);
+                if (lastDocId) {
+                  setSelectedDocId(lastDocId);
+                  setFocusPageNum(1);
+                  setFocusBbox(null);
+                  setDocInitialTab('overview');
+                  setTab('docs');
+                }
+              }}
+              notify={notify}
+            />
+          </Suspense>
+        </ViewErrorBoundary>
       )}
 
       {/* Global Search Modal (Cmd/Ctrl+K) */}
@@ -1091,14 +1425,76 @@ export function App() {
         folders={folders}
         initialTopic={activeFolderPath}
         onClose={() => setSearchModalOpen(false)}
-        onSelectHit={(docId, pageNum) =>
-          handleOpenDoc(docId, pageNum, pageNum > 1 ? 'markdown' : 'overview')
+        onSelectHit={(docId, pageNum, bbox = null) =>
+          handleOpenDoc(docId, pageNum, bbox ? 'preview' : pageNum > 1 ? 'markdown' : 'overview', bbox)
         }
       />
+
+      {updateModalOpen && (
+        <Suspense fallback={null}>
+          <GitHubUpdateModal
+            open={updateModalOpen}
+            onClose={() => setUpdateModalOpen(false)}
+            restartBusy={restartBusy}
+            onTriggerRestart={handleRestartServer}
+            onOpenUpgradePanel={() => {
+              setUpdateModalOpen(false);
+              setSystemInitialSubTab('diagnostics');
+              setSystemSubTabNonce((n) => n + 1);
+              setTab('system');
+            }}
+            notify={notify}
+          />
+        </Suspense>
+      )}
+
+      {recoveryModalOpen && (
+        <Suspense fallback={null}>
+          <RecoveryKeyModal
+            open={recoveryModalOpen}
+            backedUp={Boolean(vaultStatus?.recovery_key_backed_up)}
+            onClose={() => setRecoveryModalOpen(false)}
+            onAcknowledged={() => refreshData(tab, false)}
+            notify={notify}
+          />
+        </Suspense>
+      )}
+
+      {briefModalOpen && (
+        <Suspense fallback={null}>
+          <DailyBriefModal
+            open={briefModalOpen}
+            onClose={() => setBriefModalOpen(false)}
+            onOpenDoc={(docId, pg = 1, inner = pg > 1 ? 'markdown' : 'overview') => handleOpenDoc(docId, pg, inner, null)}
+            onRefreshArchive={() => refreshData(tab, true)}
+            notify={notify}
+          />
+        </Suspense>
+      )}
+
+      {compareModal && (
+        <Suspense fallback={null}>
+          <CompareDocumentsModal
+            open={Boolean(compareModal)}
+            documents={docs}
+            initialOldDocId={compareModal.oldDocId}
+            initialNewDocId={compareModal.newDocId}
+            onClose={() => setCompareModal(null)}
+            onSuperseded={async (_oldId, newId) => {
+              await refreshData('docs', true);
+              if (newId) {
+                handleOpenDoc(newId, 1, 'overview', null);
+              }
+            }}
+            notify={notify}
+          />
+        </Suspense>
+      )}
 
       {/* Vault Unlock Prompt */}
       {vaultStatus?.vault_locked && (
         <VaultUnlockBanner
+          encDbExists={vaultStatus.enc_db_exists}
           onUnlocked={() => refreshData(tab, true)}
           notify={notify}
         />
@@ -1148,7 +1544,7 @@ export function App() {
       {toast && (
         <div
           role={toast.kind === 'err' ? 'alert' : 'status'}
-          className="fixed right-4 bottom-4 z-50 max-w-sm rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg"
+          className="fixed right-4 bottom-4 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg"
           style={{
             background:
               toast.kind === 'err' ? 'var(--danger-bg)' : toast.kind === 'ok' ? 'var(--ok-bg)' : 'var(--surface)',
@@ -1156,7 +1552,39 @@ export function App() {
             borderColor: 'var(--border)',
           }}
         >
-          {toast.msg}
+          <span className="min-w-0 flex-1 break-words">{toast.msg}</span>
+          {toast.action && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = toast.action?.onClick;
+                if (toastTimerRef.current !== null) {
+                  globalThis.clearTimeout(toastTimerRef.current);
+                  toastTimerRef.current = null;
+                }
+                setToast(null);
+                fn?.();
+              }}
+              className="shrink-0 rounded border px-2 py-0.5 text-[11px] font-semibold underline"
+              style={{ borderColor: 'currentColor' }}
+            >
+              {toast.action.label}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={t('closeBtnAria')}
+            onClick={() => {
+              if (toastTimerRef.current !== null) {
+                globalThis.clearTimeout(toastTimerRef.current);
+                toastTimerRef.current = null;
+              }
+              setToast(null);
+            }}
+            className="shrink-0 rounded p-0.5 opacity-75 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
     </div>

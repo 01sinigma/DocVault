@@ -546,7 +546,10 @@ def test_hardening_endpoints_search_events_render_etag_sse_and_async_jobs(env) -
             "path": "/api/events/stream",
             "raw_path": b"/api/events/stream",
             "query_string": b"",
-            "headers": [(b"host", b"127.0.0.1:8765")],
+            "headers": [
+                (b"host", b"127.0.0.1:8765"),
+                (b"cookie", f"dv_token={web_ui.SESSION_TOKEN}".encode("ascii")),
+            ],
             "client": ("127.0.0.1", 54321),
             "server": ("127.0.0.1", 8765),
         }

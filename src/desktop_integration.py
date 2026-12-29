@@ -277,32 +277,91 @@ def build_ui_url(cfg: HarnessConfig, *, doc_id: str = "", page_num: int = 0) -> 
     return f"{base}/?{urllib.parse.urlencode(params)}"
 
 
-def _probe_http_endpoint(url: str, *, timeout: float = 0.5) -> int | None:
+def _probe_http_json(url: str, *, timeout: float = 0.5) -> tuple[int | None, dict[str, Any] | None]:
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status)
+            raw = resp.read(65536)
+            body: dict[str, Any] | None = None
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    body = parsed
+            except Exception:
+                body = None
+            return int(resp.status), body
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
+        body = None
+        try:
+            raw = exc.read(65536)
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = None
         try:
             exc.close()
         except Exception:
             pass
-        return code
+        return code, body
     except Exception:
-        return None
+        return None, None
+
+
+def _probe_docvault_health(cfg: HarnessConfig, *, timeout: float = 0.5) -> dict[str, Any]:
+    """Probe DocVault health and verify both DocVault identity and matching vault_id."""
+    base = ui_base_url(cfg)
+    code, body = _probe_http_json(f"{base}/api/health", timeout=timeout)
+    if code is None:
+        return {
+            "responding": False,
+            "is_docvault": False,
+            "same_vault": False,
+            "port_occupied_by_other": False,
+        }
+    if code == 200 and isinstance(body, dict) and (
+        body.get("app") == "docvault" or body.get("brand") == "DocVault"
+    ):
+        r_vid = str(body.get("vault_id") or "").strip()
+        l_vid = str(getattr(cfg, "vault_id", "") or "").strip()
+        same = (not r_vid) or (not l_vid) or (r_vid == l_vid)
+        return {
+            "responding": True,
+            "is_docvault": True,
+            "same_vault": same,
+            "port_occupied_by_other": not same,
+            "pid": body.get("pid"),
+            "vault_id": r_vid,
+        }
+    if code == 404:
+        st_code, st_body = _probe_http_json(f"{base}/api/status", timeout=timeout)
+        if st_code == 200 and isinstance(st_body, dict) and st_body.get("brand") == "DocVault":
+            return {
+                "responding": True,
+                "is_docvault": True,
+                "same_vault": True,
+                "port_occupied_by_other": False,
+            }
+        if st_code == 423 and isinstance(st_body, dict) and st_body.get("vault_locked") is True:
+            return {
+                "responding": True,
+                "is_docvault": True,
+                "same_vault": True,
+                "port_occupied_by_other": False,
+            }
+    return {
+        "responding": True,
+        "is_docvault": False,
+        "same_vault": False,
+        "port_occupied_by_other": True,
+    }
 
 
 def is_ui_server_running(cfg: HarnessConfig, *, timeout: float = 0.5) -> bool:
-    """Return True if DocVault Web UI HTTP server is responding (including 423 locked)."""
-    base = ui_base_url(cfg)
-    code = _probe_http_endpoint(f"{base}/api/health", timeout=timeout)
-    if code in {200, 423}:
-        return True
-    if code == 404:
-        fallback_code = _probe_http_endpoint(f"{base}/api/status", timeout=timeout)
-        return fallback_code in {200, 423}
-    return False
+    """Return True only if THIS DocVault archive's Web UI HTTP server is responding."""
+    probe = _probe_docvault_health(cfg, timeout=timeout)
+    return bool(probe["is_docvault"] and probe["same_vault"])
 
 
 def _resolve_launcher_python(root_dir: Path, *, prefer_windowless: bool = False) -> Path:
@@ -345,16 +404,34 @@ def _rotate_launcher_bg_log(log_file: Path) -> None:
 
 def ensure_ui_server_running(cfg: HarnessConfig, *, wait_timeout: float = 12.0) -> dict[str, Any]:
     """Start `src.launcher` detached in background if port is not already listening."""
-    if is_ui_server_running(cfg, timeout=0.4):
+    probe = _probe_docvault_health(cfg, timeout=0.4)
+    if probe["is_docvault"] and probe["same_vault"]:
         return {"running": True, "already_running": True, "started": False}
+    if probe["port_occupied_by_other"]:
+        return {
+            "running": False,
+            "already_running": False,
+            "started": False,
+            "port_conflict": True,
+            "error": f"Port {cfg.web_port} is already occupied by another service or DocVault vault. Change [server].web_port in config.toml.",
+        }
 
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     start_lock_path = cfg.logs_dir / ".launcher_start.lock"
     lock_wait = max(15.0, float(wait_timeout) + 5.0)
     try:
         with vault_file_lock(start_lock_path, timeout=lock_wait):
-            if is_ui_server_running(cfg, timeout=0.4):
+            probe = _probe_docvault_health(cfg, timeout=0.4)
+            if probe["is_docvault"] and probe["same_vault"]:
                 return {"running": True, "already_running": True, "started": False}
+            if probe["port_occupied_by_other"]:
+                return {
+                    "running": False,
+                    "already_running": False,
+                    "started": False,
+                    "port_conflict": True,
+                    "error": f"Port {cfg.web_port} is already occupied by another service or DocVault vault. Change [server].web_port in config.toml.",
+                }
 
             py_bin = _resolve_launcher_python(cfg.root_dir, prefer_windowless=True)
             env = os.environ.copy()
@@ -377,6 +454,11 @@ def ensure_ui_server_running(cfg: HarnessConfig, *, wait_timeout: float = 12.0) 
 
             try:
                 with log_file.open("ab") as lf:
+                    if os.name != "nt":
+                        try:
+                            os.chmod(log_file, 0o600)
+                        except OSError:
+                            pass
                     kwargs["stdout"] = lf
                     kwargs["stderr"] = lf
                     proc = subprocess.Popen([str(py_bin), "-m", "src.launcher"], **kwargs)
@@ -776,11 +858,19 @@ def create_desktop_shortcut(
             }
             (contents / "Info.plist").write_bytes(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML))
             launcher_sh = macos_dir / "DocVault"
+            root_q = _sh_single_quote(str(cfg.root_dir))
+            py_q = _sh_single_quote(str(py_bin))
+            logs_q = _sh_single_quote(str(cfg.logs_dir))
             launcher_sh.write_text(
                 "#!/usr/bin/env bash\n"
-                f"cd {_sh_single_quote(str(cfg.root_dir))} || exit 1\n"
-                f"export PYTHONUTF8=1 PYTHONPATH={_sh_single_quote(str(cfg.root_dir))} LITEPARSE_MODEL_DIR={_sh_single_quote(str(cfg.ocria_cache_dir))}\n"
-                f"{_sh_single_quote(str(py_bin))} -m src.desktop_integration --launch >/dev/null 2>&1 &\n",
+                f"if [ ! -d {root_q} ] || [ ! -x {py_q} ]; then\n"
+                '  osascript -e \'display alert "DocVault" message "DocVault folder was moved or renamed. Run ./install.sh in the new folder to refresh the Desktop shortcut." as critical\' >/dev/null 2>&1 || true\n'
+                "  exit 1\n"
+                "fi\n"
+                f"cd {root_q} || exit 1\n"
+                f"mkdir -p {logs_q} && chmod 700 {logs_q} 2>/dev/null || true\n"
+                f"export PYTHONUTF8=1 PYTHONPATH={root_q} LITEPARSE_MODEL_DIR={_sh_single_quote(str(cfg.ocria_cache_dir))}\n"
+                f"{py_q} -m src.desktop_integration --launch >>{logs_q}/launcher_bg.log 2>&1 &\n",
                 encoding="utf-8",
             )
             os.chmod(launcher_sh, 0o755)
